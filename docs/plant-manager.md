@@ -58,7 +58,13 @@ status: `awaiting`, `approved`, `revise` or `respec`.
 ticket stopped, and each section, ending with the three `fabricated pm
 decide` commands. Hand it over however you use your CLI, for example paste it
 into an interactive session or pass it as the first message. `fabricated pm
-brief <ticket>` prints it.
+brief <ticket>` prints it. The briefing is for this machine: it names local
+paths (the packet, the worktree). To paste it into a hosted CLI, a chat or an
+issue, use `fabricated pm brief <ticket> --shareable`: the factory's own roots
+become `<state>`, `<worktrees>` and `<checkout>`, the worktree line is dropped,
+and any other absolute path (the home directory, build directories in test
+output) becomes `<path>`. It is a convenience, not a guarantee: read what you
+share. Windows paths are not recognised.
 
 Bring your own with `[plant_manager] template = "path/to/briefing.md"`.
 `fabricated pm template` prints the built-in one to start from. Placeholders:

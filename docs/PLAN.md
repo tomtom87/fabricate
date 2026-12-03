@@ -395,8 +395,9 @@ and rejections go back to the coder and are revised in place, with every
 attempt kept; after the budget the ticket escalates for re-spec. The
 canary was exercised with a fake `gh` and a local bare remote; no real pull
 request has been opened. Not built: GitHub through the API without `gh`,
-other forges, merging the PR, a real coder adapter, and the outside
-watchdog for a crashed worker's orders (they stay `active`).
+other forges, merging the PR, and a real coder adapter. The outside
+watchdog for a crashed worker's orders is built (see
+[watchdog.md](watchdog.md), [F14](flow/F14-watchdog.md)).
 
 **M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
 smoke tests, and a TDD audit. Autonomy remains off until the gate is green.
@@ -416,7 +417,8 @@ fail when a source file is emptied). The report is written to
 the last audit is ready (`[readiness] require_ready`, default true). Not
 built: scaffolds beyond Python and Rust, mutation testing finer than emptying
 a file, any limit on the benchmark timings (no measured data), a re-audit
-trigger when the repo changes, and the watchdog for a hung build.
+trigger when the repo changes. The outside watchdog now flags a hung build
+(an order active past a threshold; [watchdog.md](watchdog.md)).
 
 ### Phase 3 — Operator experience
 

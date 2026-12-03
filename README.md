@@ -87,6 +87,14 @@ working piece, the event-driven daemon core (M1).
   none and needs no API key. `fabricated pm decide` records approve, revise
   (back to the coder) or respec as `pm.*` events, routed by config
   ([docs/plant-manager.md](docs/plant-manager.md), [F13](docs/flow/F13-plant-manager.md)).
+- **Outside watchdog: built.** The core has no timers, so a worker that dies
+  holding an order, or a build or reviewer that never returns, is found by
+  `fabricated watchdog`, run by an external health check. It reports orders
+  whose worker process is gone (pid and start time recorded, so a reused pid is
+  no alibi) or that ran past a threshold, writes `state/watchdog/report.json`,
+  announces `watchdog.stuck`, and with `--requeue` puts a dead worker's order
+  back. It never kills a process and never requeues a slow-but-alive worker
+  ([docs/watchdog.md](docs/watchdog.md), [F14](docs/flow/F14-watchdog.md)).
 - **Recipes (M11): built; telemetry is not.** A recipe pins Fabricate, tools,
   models and config files by version or hash, names a hardware tier, and
   carries a benchmark and canary it must pass. `fabricated recipe check`

@@ -70,6 +70,11 @@ name = "your-repo"
 # [plant_manager]
 # template = "briefing.md"
 
+# Optional. The outside watchdog (docs/watchdog.md): run
+# `fabricated watchdog` from a systemd timer or cron, not from the factory.
+# [watchdog]
+# max_active_secs = 7200     # 0 = only look for dead workers
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"

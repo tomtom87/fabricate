@@ -29,12 +29,16 @@ worker (notify on pending/) ─ rename ─► active/<event_id>.json   (only one
   `state/code/.<ticket>.lock`). The lock is dropped if a worker dies.
 - **A crashed worker leaves its order `active`.** If a worker dies between
   claiming an order and finishing it, the order stays in `active/`, its job
-  stays running in its lane slot, and nothing retries it: the core has no
-  timers and does not poll. `fabricated state` shows `pending`, `active` and
-  `done` per staged lane, so a stuck order is visible. Noticing it and
-  re-queuing or failing it (an **outside watchdog**, RULES.md §1) is a later
-  slice and is not built. Until then a person can move the file back to
-  `pending/` or emit `job.finished` for it by hand (`fabricated finish`).
+  stays running in its lane slot, and nothing in the core retries it: the core
+  has no timers and does not poll. `fabricated state` shows `pending`,
+  `active` and `done` per staged lane. Each active order has a claim record
+  (`active/<event_id>.claim`: the worker's pid and process start time), and
+  the **outside watchdog** (`fabricated watchdog`, run by an external health
+  check) uses it to report a dead worker or an order running too long, and
+  with `--requeue` to put a dead worker's order back
+  ([docs/watchdog.md](watchdog.md), [F14](flow/F14-watchdog.md)). By hand, a
+  person can still move the file back to `pending/` or emit `job.finished`
+  for it (`fabricated finish`).
 
 ```sh
 fabricated --config fabricate.toml run            # the dispatcher
