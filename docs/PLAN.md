@@ -339,9 +339,11 @@ add`. The wizard and the lane UI show which path is active.
 **Exit:** opening a ticket lane creates a worktree with the chosen backend;
 tests cover both paths.
 **Status (2026-12-03):** the core is built and covered on both paths by
-[F4](flow/F4-ticket-worktree.md); the active backend is recorded on each ticket
-and in machine state. Not built: showing it in a wizard or lane UI (M3 wizard,
-M2), and cleaning up a ticket's worktree when it closes.
+[F4](flow/F4-ticket-worktree.md) and [F5](flow/F5-ticket-closed.md); the
+active backend is recorded on each ticket and in machine state, and closing
+a ticket removes its worktree with that backend (dirty trees are refused,
+the branch is kept). Not built: showing it in a wizard or lane UI (M3
+wizard, M2).
 
 **M5. Specs, plans, and grill.** Spec format and lint, size limits from
 [RULES.md](RULES.md), plan then grill by a fresh reviewer, rejected plans

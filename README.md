@@ -29,8 +29,11 @@ working piece, the event-driven daemon core (M1).
 - **Ticket worktrees (M4, core): built.** Opening a ticket probes the machine
   and creates its worktree with `git-coworktree` (git >= 2.36, working
   reflinks) or plain `git worktree add`, and records which one is active
-  ([F4](docs/flow/F4-ticket-worktree.md)). The probes are the first pieces of
-  M3; the wizard (benchmarks, stability report) and the lane UI are not built.
+  ([F4](docs/flow/F4-ticket-worktree.md)). Closing it removes the worktree
+  with the same backend and drops the record ([F5](docs/flow/F5-ticket-closed.md));
+  a dirty tree is refused and the branch is kept. The probes are the first
+  pieces of M3; the wizard (benchmarks, stability report) and the lane UI
+  are not built.
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -58,6 +61,7 @@ $B --config $C drain      # frees the slot and claims the next waiting job
 $B --config $C probe      # git version, filesystem, reflink test, and the worktree backend it would use (read-only)
 $B --config $C open T-1   # ticket.opened; drain (or run) makes a worktree for T-1 on branch fabricate/T-1
                           # (set repo.checkout in the config to a local clone first)
+$B --config $C close T-1  # ticket.closed; drain (or run) removes the worktree and keeps the branch
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
                           # (run and drain take the single-writer lock; emit, finish, state do not)
 ```
@@ -74,7 +78,7 @@ Every command prints one JSON object per line.
 | Daemon and CLI (`fabricated`; filesystem events, no polling) | `crates/fabricate-daemon/src/main.rs` |
 | Machine probes (git version, filesystem, reflink test, backend choice) | `crates/fabricate-core/src/probe.rs` |
 | Worktrees and ticket records (`state/tickets/`, `state/machine.json`) | `crates/fabricate-core/src/{worktree,tickets}.rs` |
-| Flow scenarios F1 (event routed), F2 (job lifecycle), F3 (single writer), F4 (ticket worktree) | [docs/flow/](docs/flow/) |
+| Flow scenarios F1–F5 (routed, jobs, single writer, ticket open, ticket close) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)
