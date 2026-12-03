@@ -137,3 +137,17 @@ core suite includes the gate, System 1 and coder (`gate.failed`) tests.
 |---|---|---|---|
 | Whole daemon suite (F1–F11) | `77db0ce` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `77db0ce` | 200 | **0** |
+
+## 2026-12-03: recipes under load (F12)
+
+After M11's recipe harness landed, both suites were repeated on `d98888c`
+(8 workers × 25 = 200), in a separate worktree of that commit. The daemon
+suite now includes F12 (`fabricated recipe check`, `run` and `verify` on a
+copy of the shipped example, a tampered report, a failing recipe, a failed
+pin, and the daemon plus a `work recipe` process) as well as F1–F11. The core
+suite includes the recipe, SHA-256 and version-requirement tests.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F12) | `d98888c` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `d98888c` | 200 | **0** |
