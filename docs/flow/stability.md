@@ -123,3 +123,17 @@ benchmarks run on small workloads there.
 |---|---|---|---|
 | Whole daemon suite (F1–F10) | `f59d42c` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `f59d42c` | 200 | **0** |
+
+## 2026-12-03: gates and System 1 under load (F11)
+
+After M10's gate stage and System 1 adapter landed, both suites were repeated
+on `77db0ce` (8 workers × 25 = 200), in a separate worktree of that commit. The
+daemon suite now includes F11 (the daemon plus `coder`, `gate` and `merge`
+workers, real git, a local bare remote, a fake `gh`, the rule-based and
+command System 1 adapters, and `fabricated resolve`) as well as F1–F10. The
+core suite includes the gate, System 1 and coder (`gate.failed`) tests.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F11) | `77db0ce` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `77db0ce` | 200 | **0** |
