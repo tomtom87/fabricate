@@ -87,6 +87,7 @@ fn reopen_keeps_existing_state() {
     let (dir, s) = store();
     let ev = Event::new("spec.saved", "t", json!({})).unwrap();
     s.enqueue("coder", &ev).unwrap();
+    drop(s); // one writer at a time (see tests/lock.rs)
     let lanes = vec![LaneConfig {
         name: "coder".into(),
         slots: 1,
@@ -204,6 +205,7 @@ fn running_jobs_survive_reopen_and_slots_follow_config() {
     enqueue_n(&s, "ci", 3);
     s.claim_next("ci").unwrap();
     s.claim_next("ci").unwrap();
+    drop(s);
     // Config shrinks ci to one slot: running jobs are kept, nothing new is claimed.
     let lanes = vec![LaneConfig {
         name: "ci".into(),
@@ -216,7 +218,8 @@ fn running_jobs_survive_reopen_and_slots_follow_config() {
 
 #[test]
 fn state_files_from_before_slots_still_load() {
-    let (dir, _s) = store();
+    let (dir, s) = store();
+    drop(s);
     let p = dir.path().join("state/lanes/coder.json");
     std::fs::write(&p, r#"{"lane":"coder","slots":1,"queued":[]}"#).unwrap();
     let lanes = vec![LaneConfig {
@@ -233,6 +236,7 @@ fn open_does_not_rewrite_lane_files_that_need_no_change() {
     // A read-only open must not race the daemon with a rewrite.
     let (dir, s) = store();
     enqueue_n(&s, "coder", 1);
+    drop(s);
     let p = dir.path().join("state/lanes/coder.json");
     let marker = r#"{"lane":"coder","slots":1,"queued":[],"running":[]}"#; // compact on purpose
     std::fs::write(&p, marker).unwrap();

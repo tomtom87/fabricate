@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use std::sync::Arc;
+
 use crate::config::LaneConfig;
 use crate::event::Event;
+use crate::lock::{LockError, WriterLock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LaneError {
@@ -25,6 +28,8 @@ pub enum LaneError {
     },
     #[error("corrupt lane state {path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    #[error(transparent)]
+    Lock(#[from] LockError),
     #[error("job `{event_id}` is not running on lane `{lane}`")]
     NotRunning { lane: String, event_id: String },
 }
@@ -72,10 +77,11 @@ pub struct LaneState {
     pub running: Vec<RunningJob>,
 }
 
+/// Read-only view of lane state. Takes no lock and never writes, so it is
+/// safe next to the running daemon. A lane with no file yet reads as empty.
 #[derive(Debug, Clone)]
-pub struct LaneStore {
+pub struct LaneReader {
     dir: PathBuf,
-    finished_dir: PathBuf,
     lanes: Vec<LaneConfig>,
 }
 
@@ -84,6 +90,56 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LaneError + '_ {
         path: path.to_path_buf(),
         source,
     }
+}
+
+impl LaneReader {
+    pub fn new(state_root: &Path, lanes: &[LaneConfig]) -> Self {
+        LaneReader {
+            dir: state_root.join("state").join("lanes"),
+            lanes: lanes.to_vec(),
+        }
+    }
+
+    fn path(&self, lane: &str) -> PathBuf {
+        self.dir.join(format!("{lane}.json"))
+    }
+
+    pub fn load(&self, lane: &str) -> Result<LaneState, LaneError> {
+        let cfg = self
+            .lanes
+            .iter()
+            .find(|l| l.name == lane)
+            .ok_or_else(|| LaneError::UnknownLane(lane.to_owned()))?;
+        let path = self.path(lane);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| LaneError::Corrupt {
+                path,
+                reason: e.to_string(),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LaneState {
+                lane: cfg.name.clone(),
+                slots: cfg.slots,
+                queued: Vec::new(),
+                running: Vec::new(),
+            }),
+            Err(e) => Err(io(&path)(e)),
+        }
+    }
+
+    /// Every lane's state, in config order.
+    pub fn snapshot(&self) -> Result<Vec<LaneState>, LaneError> {
+        self.lanes.iter().map(|l| self.load(&l.name)).collect()
+    }
+}
+
+/// The one writer of lane state. Opening it takes the [`WriterLock`], so a
+/// second writer on the same state root fails to open instead of racing.
+/// Clones share the lock; it is released when the last clone is dropped.
+#[derive(Debug, Clone)]
+pub struct LaneStore {
+    reader: LaneReader,
+    finished_dir: PathBuf,
+    _lock: Arc<WriterLock>,
 }
 
 /// Write `value` as JSON by temp file + rename, so readers see whole files.
@@ -103,19 +159,19 @@ fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), LaneError> {
 }
 
 impl LaneStore {
-    /// Open the store, creating missing lane files and syncing `slots`
+    /// Take the writer lock, create missing lane files and sync `slots`
     /// from config. Existing queues are kept.
     pub fn open(state_root: &Path, lanes: &[LaneConfig]) -> Result<Self, LaneError> {
-        let dir = state_root.join("state").join("lanes");
-        fs::create_dir_all(&dir).map_err(io(&dir))?;
+        let lock = WriterLock::acquire(state_root)?;
+        let reader = LaneReader::new(state_root, lanes);
+        fs::create_dir_all(&reader.dir).map_err(io(&reader.dir))?;
         let store = LaneStore {
-            dir,
+            reader,
             finished_dir: state_root.join("state").join("finished"),
-            lanes: lanes.to_vec(),
+            _lock: Arc::new(lock),
         };
         for lane in lanes {
-            // Only write when something must change, so opening the store
-            // (e.g. `fabricated state`) never races the daemon's writes.
+            // Only write when something must change.
             if store.path(&lane.name).exists() {
                 let mut s = store.load(&lane.name)?;
                 if s.slots != lane.slots {
@@ -135,25 +191,11 @@ impl LaneStore {
     }
 
     fn path(&self, lane: &str) -> PathBuf {
-        self.dir.join(format!("{lane}.json"))
-    }
-
-    fn known(&self, lane: &str) -> Result<(), LaneError> {
-        if self.lanes.iter().any(|l| l.name == lane) {
-            Ok(())
-        } else {
-            Err(LaneError::UnknownLane(lane.to_owned()))
-        }
+        self.reader.path(lane)
     }
 
     pub fn load(&self, lane: &str) -> Result<LaneState, LaneError> {
-        self.known(lane)?;
-        let path = self.path(lane);
-        let text = fs::read_to_string(&path).map_err(io(&path))?;
-        serde_json::from_str(&text).map_err(|e| LaneError::Corrupt {
-            path,
-            reason: e.to_string(),
-        })
+        self.reader.load(lane)
     }
 
     fn save(&self, state: &LaneState) -> Result<(), LaneError> {
@@ -229,6 +271,6 @@ impl LaneStore {
 
     /// Every lane's state, in config order.
     pub fn snapshot(&self) -> Result<Vec<LaneState>, LaneError> {
-        self.lanes.iter().map(|l| self.load(&l.name)).collect()
+        self.reader.snapshot()
     }
 }
