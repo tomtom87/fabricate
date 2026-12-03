@@ -7,5 +7,6 @@ pub mod event;
 pub mod inbox;
 pub mod lanes;
 pub mod lock;
+pub mod probe;
 pub mod router;
 pub mod secrets;
