@@ -265,6 +265,7 @@ fn state(cfg: &Config) -> Res<()> {
     let tickets = TicketReader::new(&cfg.factory.state_root).list()?;
     let machine = MachineProfile::read(&cfg.factory.state_root)?;
     let plans = fabricate_core::grill::PlanReader::new(&cfg.factory.state_root).list()?;
+    let code = fabricate_core::coder::CodeReader::new(&cfg.factory.state_root).list()?;
     let mut work = serde_json::Map::new();
     for l in cfg.lanes.iter().filter(|l| l.stage.is_some()) {
         let q = fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, &l.name);
@@ -279,6 +280,7 @@ fn state(cfg: &Config) -> Res<()> {
         "tickets": tickets,
         "machine": machine,
         "plans": plans,
+        "code": code,
         "work": work,
     }))
 }
