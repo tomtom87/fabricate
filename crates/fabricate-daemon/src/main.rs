@@ -4,6 +4,7 @@
 //! fabricated --config fabricate.toml emit <kind> [--source S] [--payload JSON]
 //! fabricated --config fabricate.toml finish <lane> <event_id> [--status ok|failed]
 //! fabricated --config fabricate.toml open <ticket> [--base REF]
+//! fabricated --config fabricate.toml close <ticket>
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml probe
@@ -21,6 +22,9 @@
 //! `open` emits `ticket.opened`; the daemon (or the next `drain`) probes the
 //! machine, picks git-coworktree or plain `git worktree add`, creates the
 //! worktree and records the backend in `state/tickets/` and `state/machine.json`.
+//! `close` emits `ticket.closed`; the daemon removes the worktree with the
+//! same backend and drops the ticket record. A dirty worktree is refused
+//! and the branch is left in the repository.
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
@@ -46,7 +50,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | drain | state | probe | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,6 +84,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "emit" => emit(&cfg, tail),
         "finish" => finish(&cfg, tail),
         "open" => open(&cfg, tail),
+        "close" => close(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
         "probe" => probe(&cfg),
@@ -209,6 +214,16 @@ fn open(cfg: &Config, args: &[String]) -> Res<()> {
         _ => return Err(USAGE.into()),
     };
     let event = Event::ticket_opened(ticket, base);
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let path = inbox.emit(&event)?;
+    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
+fn close(cfg: &Config, args: &[String]) -> Res<()> {
+    let [ticket] = args else {
+        return Err(USAGE.into());
+    };
+    let event = Event::ticket_closed(ticket);
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     let path = inbox.emit(&event)?;
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
