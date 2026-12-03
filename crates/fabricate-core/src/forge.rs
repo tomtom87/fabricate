@@ -205,3 +205,36 @@ impl Forge for GithubCli {
         })
     }
 }
+
+/// A forge that opens nothing. The hardware wizard's canary uses it to run
+/// the merge hooks end to end without touching any real repository: it
+/// answers like a forge and keeps the pull requests in memory.
+#[derive(Debug, Default)]
+pub struct DryRunForge {
+    opened: std::sync::Mutex<Vec<(String, PullRequest)>>,
+}
+
+impl Forge for DryRunForge {
+    fn name(&self) -> &str {
+        "dry-run"
+    }
+
+    fn find_open(&self, _: &RepoRef, head: &str) -> Result<Option<PullRequest>, ForgeError> {
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(opened
+            .iter()
+            .find(|(h, _)| h == head)
+            .map(|(_, p)| p.clone()))
+    }
+
+    fn open(&self, req: &PullRequestSpec) -> Result<PullRequest, ForgeError> {
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let number = opened.len() as u64 + 1;
+        let pr = PullRequest {
+            number: Some(number),
+            url: format!("dry-run:{}#{number}", slug(&req.repo)),
+        };
+        opened.push((req.head.clone(), pr.clone()));
+        Ok(pr)
+    }
+}

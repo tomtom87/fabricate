@@ -400,6 +400,13 @@ pub struct MachineProfile {
     pub coworktree: Option<PathBuf>,
     pub backend: Backend,
     pub reason: String,
+    /// What the hardware wizard measured (docs/wizard.md). Absent until it
+    /// has run; the dispatcher's own re-probe at start keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<crate::hardware::Hardware>,
+    /// The tier the wizard assigned from `hardware`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::hardware::Tier>,
 }
 
 /// `<state_root>/state/machine.json`
@@ -419,14 +426,40 @@ impl MachineProfile {
         }
     }
 
-    /// Record this profile. Crate-private: only the dispatcher, which holds
-    /// the writer lock, writes machine state.
+    /// Record this git and copy-on-write probe. Crate-private: the
+    /// dispatcher, which holds the writer lock, calls it. The hardware and
+    /// tier the wizard recorded are kept, so a daemon restart does not lose
+    /// them.
     pub(crate) fn write(&self, state_root: &Path) -> std::io::Result<()> {
+        self.write_locked(state_root, true)
+    }
+
+    /// Record this probe together with the wizard's hardware and tier,
+    /// replacing what was there. The wizard runs outside the dispatcher's
+    /// writer lock, so the file has its own lock and both writers read the
+    /// file under it before they write.
+    pub(crate) fn write_with_hardware(&self, state_root: &Path) -> std::io::Result<()> {
+        self.write_locked(state_root, false)
+    }
+
+    fn write_locked(&self, state_root: &Path, keep_hardware: bool) -> std::io::Result<()> {
         let path = machine_profile_path(state_root);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".machine.lock"))?;
+        lock.lock()?;
+        let mut next = self.clone();
+        if keep_hardware && next.hardware.is_none() && next.tier.is_none() {
+            if let Ok(Some(old)) = Self::read(state_root) {
+                next.hardware = old.hardware;
+                next.tier = old.tier;
+            }
         }
-        crate::atomic::write_json_atomic(&path, self)
+        crate::atomic::write_json_atomic(&path, &next)
     }
 
     /// Probe this machine. Read-only apart from a probe file that is removed
@@ -469,6 +502,8 @@ impl MachineProfile {
             coworktree,
             backend: choice.backend,
             reason: choice.reason,
+            hardware: None,
+            tier: None,
         }
     }
 }

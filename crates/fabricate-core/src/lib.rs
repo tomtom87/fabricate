@@ -21,5 +21,6 @@ pub mod scaffold;
 pub mod secrets;
 pub mod spec;
 pub mod tickets;
+pub mod wizard;
 pub mod worker;
 pub mod worktree;

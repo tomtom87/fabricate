@@ -855,6 +855,30 @@ pub enum Autonomy {
 /// Whether the coder and merge stages may run: only once the last audit of
 /// the repo was ready (unless the gate is switched off).
 pub fn autonomy(cfg: &Config) -> Autonomy {
+    let ready = readiness_gate(cfg);
+    if matches!(ready, Autonomy::Off { .. }) || !cfg.wizard.require_verified() {
+        return ready;
+    }
+    // `[wizard] require_verified`: the hardware wizard must also have passed.
+    match crate::wizard::WizardReader::new(&cfg.factory.state_root).get() {
+        Ok(Some(rec)) if rec.latest.verdict == crate::wizard::Verdict::Pass => ready,
+        Ok(Some(rec)) => Autonomy::Off {
+            reason: format!(
+                "the last hardware wizard report failed: {}",
+                rec.latest.reasons.join("; ")
+            ),
+        },
+        Ok(None) => Autonomy::Off {
+            reason: "the hardware wizard has not verified this machine (emit `wizard.requested`)"
+                .into(),
+        },
+        Err(e) => Autonomy::Off {
+            reason: format!("the hardware wizard report is unreadable: {e}"),
+        },
+    }
+}
+
+fn readiness_gate(cfg: &Config) -> Autonomy {
     if !cfg.readiness.require_ready() {
         return Autonomy::NotRequired;
     }
