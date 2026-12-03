@@ -4,5 +4,6 @@
 pub mod config;
 pub mod event;
 pub mod inbox;
+pub mod lanes;
 pub mod router;
 pub mod secrets;
