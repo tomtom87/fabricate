@@ -190,3 +190,25 @@ One flake was found and fixed while writing it: a test thread that forks (to
 make a process to kill) briefly holds a copy of another test thread's open
 watchdog lock, so the lock looked taken. Real runs are single threaded; the
 watchdog tests now take turns around the fork.
+
+## 2026-12-03: unserved lanes, the quickstart and path resolution under load (F14, F15)
+
+After the watchdog learned to report lanes with orders waiting and no worker
+running (workers now register while they run), the quickstart landed (F15),
+and a relative or default `--config` was fixed to give absolute paths, the
+suites were repeated on `0baaf96` (8 workers × 25 = 200), in a separate
+worktree of that commit. The daemon suite now includes F15 (`scripts/quickstart.sh`
+twice, one pass at a time and with the daemon and a worker per lane running,
+and the check that every command on the page is a line of the script) and the
+new F14 cases. The core suite includes worker registration and tool-path
+resolution; the watchdog crate includes the unserved-lane cases.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F15) | `0baaf96` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `0baaf96` | 200 | **0** |
+| Watchdog crate (`STRESS_PKG=fabricate-watchdog`) | `0baaf96` | 200 | **0** |
+
+The quickstart's live case polls for the review with a short sleep. That is
+the checking script waiting to look, not the factory (the no-timers scan covers
+`src/` of the crates, not scripts).
