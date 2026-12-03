@@ -8,6 +8,10 @@
 //! fabricated --config fabricate.toml run
 //! ```
 //!
+//! Only one process writes lane state: `run` and `drain` take the
+//! single-writer lock and a second one is refused at once. `emit`, `finish`
+//! and `state` never take it, so they are safe next to a running daemon.
+//!
 //! `finish` is how a worker reports a job ended: it emits `job.finished`,
 //! and the running daemon (or the next `drain`) frees the slot and claims
 //! the next waiting job.
@@ -26,7 +30,7 @@ use fabricate_core::config::Config;
 use fabricate_core::dispatcher::{Claim, Dispatcher, Outcome};
 use fabricate_core::event::Event;
 use fabricate_core::inbox::Inbox;
-use fabricate_core::lanes::FinishStatus;
+use fabricate_core::lanes::{FinishStatus, LaneReader};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
@@ -175,9 +179,11 @@ fn drain(cfg: &Config) -> Res<()> {
     Ok(())
 }
 
+/// Read-only: takes no lock and writes nothing, so it is safe next to the
+/// running daemon.
 fn state(cfg: &Config) -> Res<()> {
-    let d = Dispatcher::open(cfg)?;
-    print(&json!({ "factory": cfg.factory.name, "lanes": d.lanes().snapshot()? }))
+    let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes);
+    print(&json!({ "factory": cfg.factory.name, "lanes": lanes.snapshot()? }))
 }
 
 fn run(cfg: &Config) -> Res<()> {
