@@ -298,7 +298,7 @@ slice**. The slice ends when this plan is on `main`.
 **M0. Plan and skeleton (this slice).** README, this plan, [RULES.md](RULES.md),
 MIT `LICENSE`, contributing notes, `recipes/` placeholder, and a
 `.gitignore` that keeps secrets out. The repository remains private.
-**Exit:** this commit is on `main`.
+**Exit:** this commit is on `main`. **Status:** done (`a3ce8c9`).
 
 ### Phase 1 — Core plant
 
@@ -307,6 +307,12 @@ by reference, an inbox contract, and routing onto at least one lane. No
 timers in the core.
 **Exit:** unit tests plus a first flow scenario: an event is emitted, routed,
 and observed as state.
+**Status (2026-12-03):** built. The `fabricate-core` and `fabricate-daemon`
+crates are on `main`, with 47 tests passing locally, including flow scenario
+[F1](flow/F1-event-routed.md) and a no-timers guard. CI runs locally through
+`scripts/check.sh` until the workflow in `docs/ci/` is enabled. Not yet
+covered: a forge webhook source, a control channel, and taking jobs off a
+lane. Those land with M5 and M6.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder

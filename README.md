@@ -14,19 +14,52 @@ Build, Codex, Gemini — slot in as an interactive **Plant Manager** review and
 check-in layer, through each tool's official CLI. There are no forced
 headless API-billing loops.
 
-This repository is the start of that project. It is intentionally a plan and
-a skeleton, not an implementation.
+This repository is the start of that project: the plan, plus the first
+working piece, the event-driven daemon core (M1).
 
 ## Status
 
-- **Early.** The agreed product plan is in [docs/PLAN.md](docs/PLAN.md).
-  There is no usable daemon or GUI yet.
+- **M0 (plan and skeleton): done.** The agreed plan is in
+  [docs/PLAN.md](docs/PLAN.md).
+- **M1 (daemon core): built and passing locally.** There is a Rust
+  workspace with an event-driven core and a headless daemon, `fabricated`.
+  No GUI yet; M2 waits until the GUI stack is locked.
+- **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
+  that README). Run `scripts/check.sh` before pushing.
 - **Private.** The repo stays private until Tom decides to publish it.
 - **Licence.** [MIT](LICENSE). Copyright (c) 2026 Tom Whitbread.
 
 Factory defaults that Fabricate will follow, and will install into repos it
 manages, live in [docs/RULES.md](docs/RULES.md). Community recipes will live
 in [recipes/](recipes/).
+
+## Try the daemon core
+
+Needs a stable Rust toolchain (see `rust-toolchain.toml`).
+
+```sh
+cargo build -p fabricate-daemon
+B=target/debug/fabricated
+C=examples/single-host/fabricate.toml
+
+$B --config $C emit spec.saved --payload '{"spec":"001"}'
+$B --config $C drain      # routes it onto the `coder` lane
+$B --config $C state      # shows the job as lane state
+$B --config $C run        # daemon: drains the backlog, then reacts to new events
+```
+
+Every command prints one JSON object per line.
+
+| Piece | Where |
+|---|---|
+| `fabricate.toml`, with secrets by reference (`env` or `file`, never a value) | `crates/fabricate-core/src/{config,secrets}.rs` |
+| Events and the on-disk inbox contract (`inbox/{tmp,events,processed,rejected}`) | `crates/fabricate-core/src/{event,inbox}.rs` |
+| Routing (exact kind, then the longest `prefix.*` glob) | `crates/fabricate-core/src/router.rs` |
+| Lane state (`state/lanes/<lane>.json`, atomic, idempotent per event) | `crates/fabricate-core/src/lanes.rs` |
+| Dispatcher (inbox -> route -> lane -> archive) | `crates/fabricate-core/src/dispatcher.rs` |
+| Daemon and CLI (`fabricated`; filesystem events, no polling) | `crates/fabricate-daemon/src/main.rs` |
+| Flow scenario F1 | [docs/flow/F1-event-routed.md](docs/flow/F1-event-routed.md) |
+| No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)
 
