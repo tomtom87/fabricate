@@ -10,3 +10,4 @@ pub mod lock;
 pub mod probe;
 pub mod router;
 pub mod secrets;
+pub mod worktree;
