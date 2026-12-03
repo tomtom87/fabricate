@@ -13,6 +13,9 @@
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
+//! fabricated recipe check <recipe>
+//! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
+//! fabricated recipe verify <recipe> <report.json>
 //! ```
 //!
 //! Only one process writes lane state: `run` and `drain` take the
@@ -32,7 +35,7 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
@@ -50,6 +53,17 @@
 //! when the stability report is a fail. It takes the writer lock like
 //! `drain`; next to a running daemon, `emit wizard.requested` and a
 //! `work wizard` process do the same by events.
+//!
+//! `recipe` (docs/recipes.md) works on a recipe, a pinned, machine-verifiable
+//! setup with a benchmark and canary. `check` confirms the schema and every
+//! pin and lists the commands the recipe would run. `run` runs it in a
+//! scratch work directory (`--work`, else a temporary one, removed unless
+//! `--keep`) through the `recipe` stage, writes a sealed result report to
+//! `--out` (default `<name>.result.json`) and exits non-zero on a fail.
+//! `verify` checks a report against its recipe (seal, recipe hash, pins,
+//! verdict). None of them need a factory config of your own; `run` uses the
+//! one the recipe pins. Next to a running daemon, `emit recipe.requested`
+//! with a `recipe` payload and a `work recipe` process do the same by events.
 //!
 //! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
@@ -73,7 +87,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | resolve <ticket> pass|fail [--reason R] [--by NAME] | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -100,9 +114,13 @@ fn real_main(args: &[String]) -> Res<()> {
             _ => rest.push(a.clone()),
         }
     }
+    let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
+    if cmd == "recipe" {
+        // A recipe needs no factory config of your own: handled first.
+        return recipe(tail, config.as_deref());
+    }
     let config = config.unwrap_or_else(|| PathBuf::from("fabricate.toml"));
     let cfg = load_config(&config)?;
-    let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
         "emit" => emit(&cfg, tail),
         "finish" => finish(&cfg, tail),
@@ -476,6 +494,188 @@ fn wizard(cfg: &Config) -> Res<()> {
         Ok(())
     } else {
         Err(format!("the stability report is a fail: {}", r.reasons.join("; ")).into())
+    }
+}
+
+/// `recipe check|run|verify` (docs/recipes.md).
+fn recipe(args: &[String], config: Option<&Path>) -> Res<()> {
+    use fabricate_core::recipe as rc;
+    let usage = "usage: fabricated recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE] | verify <recipe> <report.json>>";
+    let (sub, tail) = args.split_first().ok_or(usage)?;
+    let (target, mut opts) = tail.split_first().ok_or(usage)?;
+    let load = |p: &str| {
+        rc::Recipe::load(Path::new(p)).map_err(|errs| {
+            let _ = print(&json!({ "recipe": "invalid", "errors": errs }));
+            format!("{p} is not a valid recipe: {} problem(s)", errs.len())
+        })
+    };
+    match sub.as_str() {
+        "check" => {
+            let r = load(target)?;
+            let pins = rc::check_pins(&r);
+            for p in &pins {
+                print(&json!({
+                    "pin": p.kind, "name": p.name, "want": p.want, "found": p.found,
+                    "ok": p.ok, "note": p.note
+                }))?;
+            }
+            let bad = pins.iter().filter(|p| !p.ok).count();
+            print(&json!({
+                "recipe": if bad == 0 { "ok" } else { "fail" },
+                "name": r.name(), "tier": r.tier(), "sha256": r.sha256,
+                "fabricate": rc::VERSION, "pins": pins.len(), "pins_failed": bad,
+                "flow_commands": r.flow_commands(),
+            }))?;
+            if bad == 0 {
+                Ok(())
+            } else {
+                Err(format!("{bad} pin(s) do not hold").into())
+            }
+        }
+        "verify" => {
+            let (report, _) = opts.split_first().ok_or(usage)?;
+            let r = load(target)?;
+            let text = std::fs::read_to_string(report)
+                .map_err(|e| format!("cannot read report {report}: {e}"))?;
+            let rep: rc::Report = serde_json::from_str(&text)
+                .map_err(|e| format!("{report} is not a recipe result report: {e}"))?;
+            let problems = rc::verify(&r, &rep);
+            print(&json!({
+                "verify": if problems.is_empty() { "ok" } else { "fail" },
+                "problems": problems, "verdict": rep.verdict, "reasons": rep.reasons,
+                "tier": rep.machine.as_ref().map(|m| &m.tier.name),
+            }))?;
+            if !problems.is_empty() {
+                return Err(format!("the report does not verify: {}", problems.join("; ")).into());
+            }
+            if rep.verdict != fabricate_core::wizard::Verdict::Pass {
+                return Err("the report is consistent, and it is a fail".into());
+            }
+            Ok(())
+        }
+        "run" => {
+            let (mut out, mut work, mut keep, mut cfg_path) = (None, None, false, None);
+            while let Some((o, rest)) = opts.split_first() {
+                opts = rest;
+                match o.as_str() {
+                    "--keep" => keep = true,
+                    "--out" | "--work" | "--config" => {
+                        let (v, rest) = opts.split_first().ok_or(usage)?;
+                        opts = rest;
+                        match o.as_str() {
+                            "--out" => out = Some(PathBuf::from(v)),
+                            "--work" => work = Some(PathBuf::from(v)),
+                            _ => cfg_path = Some(PathBuf::from(v)),
+                        }
+                    }
+                    _ => return Err(usage.into()),
+                }
+            }
+            let r = load(target)?;
+            recipe_run(&r, out, work, keep, cfg_path.as_deref().or(config))
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+fn absolute(p: &Path) -> Res<PathBuf> {
+    Ok(std::path::absolute(p)?)
+}
+
+/// Run a recipe through the `recipe` stage in a scratch work directory.
+fn recipe_run(
+    r: &fabricate_core::recipe::Recipe,
+    out: Option<PathBuf>,
+    work: Option<PathBuf>,
+    keep: bool,
+    config: Option<&Path>,
+) -> Res<()> {
+    use fabricate_core::config::Stage;
+    let cfg_path = r
+        .run_config()
+        .or_else(|| config.map(Path::to_path_buf))
+        .ok_or("the recipe names no `[run] config`; pass `--config <fabricate.toml>`")?;
+    let mut cfg = load_config(&cfg_path)?;
+    let (work, temp) = match work {
+        Some(w) => (absolute(&w)?, false),
+        None => {
+            let base = std::env::temp_dir();
+            let mut n = 0u32;
+            loop {
+                let d = base.join(format!("fabricate-recipe-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&d) {
+                    Ok(()) => break (d, true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+                    Err(e) => return Err(format!("cannot make a work directory: {e}").into()),
+                }
+            }
+        }
+    };
+    cfg.factory.state_root = work.join("root");
+    cfg.worktrees.root = Some(work.join("worktrees"));
+    let lane = cfg
+        .lanes
+        .iter()
+        .find(|l| l.stage == Some(Stage::Recipe))
+        .ok_or("the recipe's config has no lane with `stage = \"recipe\"`; see recipes/README.md")?
+        .name
+        .clone();
+    if !cfg
+        .routes
+        .iter()
+        .any(|x| x.kind == "recipe.requested" && x.lane == lane)
+    {
+        return Err(format!("route `recipe.requested` to lane `{lane}` first").into());
+    }
+    let out = absolute(&out.unwrap_or_else(|| PathBuf::from(format!("{}.result.json", r.name()))))?;
+    let result = (|| -> Res<()> {
+        let d = Dispatcher::open(&cfg)?;
+        d.inbox().emit(&Event::new(
+            "recipe.requested",
+            "cli",
+            json!({ "recipe": absolute(&r.file)?, "out": out }),
+        )?)?;
+        loop {
+            for o in d.drain()? {
+                if let Some(v) = outcome_json(&o) {
+                    print(&v)?;
+                }
+            }
+            let ran = fabricate_core::worker::drain(&cfg, &lane)?;
+            if ran.is_empty() {
+                break;
+            }
+            for x in ran {
+                print(&json!({
+                    "outcome": "stage", "lane": x.lane, "event_id": x.event_id,
+                    "stage": x.stage, "result": x.result,
+                    "detail": if x.result == "error" { x.detail.clone() } else { Value::Null }
+                }))?;
+            }
+        }
+        Ok(())
+    })();
+    if temp && !keep {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    result?;
+    let text = std::fs::read_to_string(&out)
+        .map_err(|_| "the recipe stage wrote no report; see the stage lines above")?;
+    let rep: fabricate_core::recipe::Report = serde_json::from_str(&text)?;
+    let pass = rep.verdict == fabricate_core::wizard::Verdict::Pass;
+    print(&json!({
+        "recipe": if pass { "pass" } else { "fail" },
+        "name": rep.recipe.name,
+        "tier": rep.machine.as_ref().map(|m| &m.tier.name),
+        "reasons": rep.reasons,
+        "timings": rep.timings,
+        "digest": rep.digest,
+        "report": out,
+    }))?;
+    if pass {
+        Ok(())
+    } else {
+        Err(format!("the recipe did not pass: {}", rep.reasons.join("; ")).into())
     }
 }
 

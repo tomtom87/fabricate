@@ -1,0 +1,28 @@
+# The factory config `fabricated recipe run` uses for this recipe. It is
+# pinned in recipe.toml, so a change here changes the recipe. The state root
+# and worktrees root are replaced by the run's scratch work directory.
+
+[factory]
+name = "recipe-baseline-cpu-only"
+state_root = "state"
+
+[[lanes]]
+name = "recipe"
+slots = 1
+stage = "recipe"
+
+[[lanes]]
+name = "operator"
+slots = 1
+
+[[routes]]
+kind = "recipe.requested"
+lane = "recipe"
+
+[[routes]]
+kind = "recipe.passed"
+lane = "operator"
+
+[[routes]]
+kind = "recipe.failed"
+lane = "operator"

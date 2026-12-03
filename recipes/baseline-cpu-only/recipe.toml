@@ -1,0 +1,41 @@
+# Baseline recipe: the floor. Any machine that can run Fabricate at all
+# passes it. It pins what it needs, runs the built-in flow check and canary
+# on small settings, and asks for modest speeds. Format: docs/recipes.md.
+schema = 1
+name = "baseline-cpu-only"
+description = "Floor recipe: Fabricate 0.0.x and git, the built-in flow check and canary, no GPU and no model."
+
+# The lowest hardware tier this recipe targets. A machine at or above it can
+# pass: cpu-only, homelab, workstation, multi-gpu.
+tier = "cpu-only"
+
+[pins]
+# Versions: ">=2.20" (at least), "=2.47.3" or "2.47" (exactly those parts).
+fabricate = "0.0"
+
+[pins.tools]
+git = ">=2.20"
+
+# No models: a recipe pins one by the sha256 of a file you already have,
+# e.g. { name = "...", path = "models/x.gguf", sha256 = "..." }. None is bundled.
+
+# Files in this directory, pinned by content.
+[[pins.configs]]
+path = "fabricate.toml"
+sha256 = "165d4a6de41d9a1923eaecfdf1e296b5d387ca732345a30b8b9ed7f61d433753"
+
+[run]
+config = "fabricate.toml"
+
+[benchmark]
+kind = "wizard"
+cpu_work_millions = 5
+ram_buffer_mb = 8
+disk_bench_mb = 4
+small_files = 50
+flow_runs = 3
+canary = true
+
+[expect]
+min_single_mops = 1
+min_write_mb_s = 1

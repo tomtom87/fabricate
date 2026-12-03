@@ -42,3 +42,4 @@ runs/
 
 # Example factory state
 /examples/*/state/
+*.result.json
