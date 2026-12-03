@@ -460,6 +460,20 @@ versions plus a benchmark and canary report). Optional opt-out anonymous
 telemetry as in §3.12, off or unused until fields are confirmed.
 **Exit:** the example recipe verifies on a clean machine; telemetry can be
 disabled and cannot send code or repo details.
+**Status (2026-12-03):** the recipe and benchmark harness is built; telemetry
+is **not** started and nothing is collected (its fields and default are
+Tom's open decision, §8). A recipe (`recipes/<name>/recipe.toml`, schema 1)
+pins Fabricate, tools (version requirements), models (SHA-256 of a local
+file; none bundled) and config files (SHA-256), names a target hardware tier,
+and names a benchmark and canary it must pass (the wizard's flow check and
+canary) with optional minimum speeds. `fabricated recipe check` confirms the
+schema and pins, `recipe run` runs it through the `recipe` stage by events
+and writes a sealed `fabricate.recipe-result.v1` report (verdict, pins,
+machine profile and tier, per-step timings; no paths or host names), and
+`recipe verify` checks a report against its recipe (tamper-evident, not
+authenticated: reproduce by re-running). The example is
+[`recipes/baseline-cpu-only`](../recipes/baseline-cpu-only/); see
+[F12](flow/F12-recipes.md) and [recipes.md](recipes.md).
 
 **M12. Usable v1.** Quickstart, docs, single-host notes, and a honest
 description of what is proven. A new operator can install the app, run the

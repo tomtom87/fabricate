@@ -78,6 +78,12 @@ slots = 1
 # slots = 1
 # stage = "wizard"
 
+# A lane for recipes (docs/recipes.md), routed `recipe.requested` to it:
+# [[lanes]]
+# name = "recipe"
+# slots = 1
+# stage = "recipe"
+
 [[routes]]
 kind = "spec.saved"
 lane = "coder"
@@ -92,6 +98,9 @@ lane = "ci"
 # [[routes]]
 # kind = "wizard.profiled"
 # lane = "wizard"
+# [[routes]]
+# kind = "recipe.requested"
+# lane = "recipe"
 
 # Secrets are references only. Never put a value here.
 [secrets.forge_token]

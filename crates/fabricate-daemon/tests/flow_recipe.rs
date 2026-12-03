@@ -282,3 +282,14 @@ lane = "operator"
     let v = f.cmd(&["verify", s(&f.recipe()), s(&saved)]);
     assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
 }
+
+#[test]
+fn f12_the_committed_sample_report_belongs_to_the_example_recipe() {
+    // If the recipe or its pinned config changes, re-run it and commit the
+    // new report: `fabricated recipe run recipes/baseline-cpu-only --out
+    // recipes/baseline-cpu-only/results/linux-x86_64.json`.
+    let f = rig();
+    let sample = example().join("results/linux-x86_64.json");
+    let v = f.cmd(&["verify", s(&f.recipe()), s(&sample)]);
+    assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+}

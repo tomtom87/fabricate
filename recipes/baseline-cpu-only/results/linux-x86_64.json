@@ -1,0 +1,163 @@
+{
+  "schema": "fabricate.recipe-result.v1",
+  "recipe": {
+    "name": "baseline-cpu-only",
+    "sha256": "8bdc16236e73dd1126121efe620410412b88e88f39cba29aae7591938389dfe8",
+    "tier": "cpu-only"
+  },
+  "fabricate_version": "0.0.1",
+  "verdict": "pass",
+  "reasons": [],
+  "pins": [
+    {
+      "kind": "fabricate",
+      "name": "fabricate",
+      "want": "0.0",
+      "found": "0.0.1",
+      "ok": true,
+      "note": ""
+    },
+    {
+      "kind": "tool",
+      "name": "git",
+      "want": ">=2.20",
+      "found": "2.47.3",
+      "ok": true,
+      "note": ""
+    },
+    {
+      "kind": "config",
+      "name": "fabricate.toml",
+      "want": "165d4a6de41d9a1923eaecfdf1e296b5d387ca732345a30b8b9ed7f61d433753",
+      "found": "165d4a6de41d9a1923eaecfdf1e296b5d387ca732345a30b8b9ed7f61d433753",
+      "ok": true,
+      "note": ""
+    }
+  ],
+  "machine": {
+    "hardware": {
+      "os": "linux",
+      "arch": "x86_64",
+      "cpu": {
+        "model": "Intel(R) Xeon(R) Processor",
+        "logical_cores": 8,
+        "physical_cores": 8,
+        "work_millions": 5,
+        "threads": 8,
+        "single_mops": 625,
+        "multi_mops": 3333,
+        "single_ms": 8,
+        "multi_ms": 12
+      },
+      "ram": {
+        "total_mb": 16002,
+        "available_mb": 13477,
+        "buffer_mb": 8,
+        "copy_mb_s": 2909,
+        "copy_ms": 11
+      },
+      "disk": {
+        "total_gb": 127,
+        "free_gb": 120,
+        "bench_mb": 4,
+        "small_files": 50,
+        "write_mb_s": 363,
+        "read_mb_s": 4000,
+        "small_files_per_s": 50000,
+        "write_ms": 11,
+        "read_ms": 1,
+        "small_files_ms": 0
+      },
+      "gpu": {
+        "detected": false,
+        "count": 0,
+        "devices": [],
+        "total_memory_mb": 0,
+        "benchmarked": false,
+        "note": "no GPU detected (nvidia-smi and system_profiler found none)"
+      }
+    },
+    "tier": {
+      "name": "cpu-only",
+      "level": 0,
+      "coder_slots": 1,
+      "grill_slots": 1,
+      "local_model": "none: use a hosted model, there is no GPU big enough to run one",
+      "reasons": [
+        "multi-gpu not met: no GPU detected, RAM 15 GiB < 64 GiB, 8 cores < 16",
+        "workstation not met: no GPU detected, RAM 15 GiB < 32 GiB",
+        "homelab not met: no GPU detected, RAM 15 GiB < 16 GiB",
+        "cpu-only: 8 cores, 15 GiB RAM, 0 GPU(s) with up to 0 GiB VRAM"
+      ],
+      "warnings": [],
+      "basis": "The tier thresholds, slot counts and model class are documented defaults (docs/wizard.md), not measured on this machine. The benchmarks report speed; only capacity (cores, RAM, VRAM, GPU count) sets the tier."
+    },
+    "git_version": "2.47.3",
+    "fs_type": "ext4",
+    "reflink": false,
+    "backend": "plain",
+    "coworktree_applies": false
+  },
+  "benchmark": {
+    "verdict": "pass",
+    "flow_check": {
+      "runs": 3,
+      "failures": 0,
+      "total_ms": 139,
+      "commands": []
+    },
+    "canary": {
+      "ok": true,
+      "skipped": false,
+      "total_ms": 87,
+      "steps": [
+        {
+          "name": "open-ticket",
+          "ok": true,
+          "ms": 11
+        },
+        {
+          "name": "code-test-first",
+          "ok": true,
+          "ms": 13
+        },
+        {
+          "name": "merge-hooks",
+          "ok": true,
+          "ms": 27
+        },
+        {
+          "name": "pull-request",
+          "ok": true,
+          "ms": 0
+        },
+        {
+          "name": "close-ticket",
+          "ok": true,
+          "ms": 6
+        }
+      ]
+    }
+  },
+  "expectations": [
+    {
+      "name": "min_single_mops",
+      "want": 1,
+      "got": 625,
+      "ok": true
+    },
+    {
+      "name": "min_write_mb_s",
+      "want": 1,
+      "got": 363,
+      "ok": true
+    }
+  ],
+  "timings": {
+    "pins_ms": 1,
+    "profile_ms": 56,
+    "verify_ms": 229,
+    "total_ms": 286
+  },
+  "digest": "79237fa6cba3fe17b932d5c4c5b5fcd1368cf4a7165daaf9236a67a2af73cf35"
+}

@@ -79,6 +79,15 @@ working piece, the event-driven daemon core (M1).
   with a rule-based adapter and a JSON command adapter for a local engine; no
   model is bundled ([docs/gates.md](docs/gates.md),
   [docs/system1.md](docs/system1.md), [F11](docs/flow/F11-gates.md)).
+- **Recipes (M11): built; telemetry is not.** A recipe pins Fabricate, tools,
+  models and config files by version or hash, names a hardware tier, and
+  carries a benchmark and canary it must pass. `fabricated recipe check`
+  confirms the schema and pins, `recipe run` runs it and writes a sealed
+  result report (pass or fail, timings, machine profile and tier), and
+  `recipe verify` checks a report against its recipe. One example recipe,
+  [recipes/baseline-cpu-only](recipes/baseline-cpu-only/), passes on a plain
+  Linux box. Nothing is collected or sent anywhere
+  ([docs/recipes.md](docs/recipes.md), [F12](docs/flow/F12-recipes.md)).
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
