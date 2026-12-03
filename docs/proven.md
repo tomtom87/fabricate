@@ -46,6 +46,12 @@ a bug.
 - **CI is not on.** The workflow is in [docs/ci/](ci/) and waits for a token
   permission. Checks run locally through `scripts/check.sh` (format, clippy
   with warnings denied, all tests).
+- **Secrets and licences, once.** On 2026-12-03 a gitleaks 8.30.1 and
+  trufflehog 3.100.1 scan of all 90 reachable commits (including the closed
+  probe PRs) found no secrets, and a `cargo license` inventory of the lockfile
+  found no GPL/AGPL or unlicensed crate. The record, and the limits of that
+  claim, are in [release-readiness.md](release-readiness.md). Making the
+  repository public is still Tom's decision.
 - **The no-timers rule** ([RULES.md](RULES.md) §1) is checked by a source scan
   (`crates/fabricate-core/tests/no_timers.rs`) of every crate's `src/` that fails
   on a known sleep, interval, timeout or poll call, with one named exception

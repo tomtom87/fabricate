@@ -540,8 +540,10 @@ held by Tom Whitbread. That is no longer an open question.
 Still open:
 
 1. **When to make the repository public.** It stays private until Tom says
-   otherwise. A secrets scan and a third-party licence check should precede
-   any publish, even though this is already a fresh repo.
+   otherwise. A secrets scan and a third-party licence check were run on
+   2026-12-03; the record is [release-readiness.md](release-readiness.md).
+   Those two checks found no secrets and no licence incompatibility with MIT
+   distribution. They are not by themselves a decision to publish.
 2. **GUI stack lock.** Tauri on the Rust core is the recommended start.
    Confirm or name another isomorphic multi-platform stack before M2.
 3. **Telemetry default and fields.** Opt-out anonymous heartbeat and
