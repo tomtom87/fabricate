@@ -9,10 +9,12 @@ fn store() -> (tempfile::TempDir, LaneStore) {
         LaneConfig {
             name: "coder".into(),
             slots: 1,
+            stage: None,
         },
         LaneConfig {
             name: "ci".into(),
             slots: 2,
+            stage: None,
         },
     ];
     let s = LaneStore::open(dir.path(), &lanes).unwrap();
@@ -91,6 +93,7 @@ fn reopen_keeps_existing_state() {
     let lanes = vec![LaneConfig {
         name: "coder".into(),
         slots: 1,
+        stage: None,
     }];
     let s2 = LaneStore::open(dir.path(), &lanes).unwrap();
     assert_eq!(s2.load("coder").unwrap().queued.len(), 1);
@@ -210,6 +213,7 @@ fn running_jobs_survive_reopen_and_slots_follow_config() {
     let lanes = vec![LaneConfig {
         name: "ci".into(),
         slots: 1,
+        stage: None,
     }];
     let s2 = LaneStore::open(dir.path(), &lanes).unwrap();
     assert_eq!(s2.load("ci").unwrap().running.len(), 2);
@@ -225,6 +229,7 @@ fn state_files_from_before_slots_still_load() {
     let lanes = vec![LaneConfig {
         name: "coder".into(),
         slots: 1,
+        stage: None,
     }];
     let s = LaneStore::open(dir.path(), &lanes).unwrap();
     assert!(s.load("coder").unwrap().running.is_empty());
@@ -244,10 +249,12 @@ fn open_does_not_rewrite_lane_files_that_need_no_change() {
         LaneConfig {
             name: "coder".into(),
             slots: 1,
+            stage: None,
         },
         LaneConfig {
             name: "ci".into(),
             slots: 2,
+            stage: None,
         },
     ];
     LaneStore::open(dir.path(), &lanes).unwrap();

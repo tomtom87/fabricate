@@ -41,11 +41,13 @@ fn parses_sample_config() {
         vec![
             LaneConfig {
                 name: "coder".into(),
-                slots: 1
+                slots: 1,
+                stage: None,
             },
             LaneConfig {
                 name: "ci".into(),
-                slots: 2
+                slots: 2,
+                stage: None,
             },
         ]
     );

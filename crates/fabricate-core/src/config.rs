@@ -42,6 +42,10 @@ pub struct Config {
     pub worktrees: WorktreesConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    #[serde(default)]
+    pub specs: SpecsConfig,
+    #[serde(default)]
+    pub grill: GrillConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -120,6 +124,99 @@ impl ToolsConfig {
 pub struct LaneConfig {
     pub name: String,
     pub slots: u32,
+    /// A built-in stage the factory runs when a job on this lane is
+    /// claimed. Without one, a job waits for an outside worker (M6).
+    #[serde(default)]
+    pub stage: Option<Stage>,
+}
+
+/// Built-in stages (docs/specs.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    /// `spec.saved` -> lint the spec -> `spec.linted` or `spec.rejected`.
+    SpecLint,
+    /// `plan.saved` -> grill the plan -> `plan.approved`, `plan.revise`,
+    /// `plan.escalated`, `plan.oversized`, `plan.blocked` or
+    /// `plan.reviewer.failed`.
+    Grill,
+}
+
+/// Where specs and plans live in the repo, and the spec size limits.
+/// Defaults are the measured limits in docs/RULES.md §5; see
+/// [`crate::spec::Limits`] for the data.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecsConfig {
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    #[serde(default)]
+    pub plans_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub max_code_files: Option<usize>,
+    #[serde(default)]
+    pub max_listed_files: Option<usize>,
+    #[serde(default)]
+    pub max_wiring_code_files: Option<usize>,
+    #[serde(default)]
+    pub max_wiring_listed_files: Option<usize>,
+}
+
+impl SpecsConfig {
+    /// Specs directory, relative to the repo checkout. Default `specs`.
+    pub fn dir(&self) -> PathBuf {
+        self.dir.clone().unwrap_or_else(|| "specs".into())
+    }
+    /// Plans directory, relative to the repo checkout. Default `plans`.
+    pub fn plans_dir(&self) -> PathBuf {
+        self.plans_dir.clone().unwrap_or_else(|| "plans".into())
+    }
+    pub fn limits(&self) -> crate::spec::Limits {
+        let d = crate::spec::Limits::default();
+        crate::spec::Limits {
+            max_code_files: self.max_code_files.unwrap_or(d.max_code_files),
+            max_listed_files: self.max_listed_files.unwrap_or(d.max_listed_files),
+            max_wiring_code_files: self
+                .max_wiring_code_files
+                .unwrap_or(d.max_wiring_code_files),
+            max_wiring_listed_files: self
+                .max_wiring_listed_files
+                .unwrap_or(d.max_wiring_listed_files),
+        }
+    }
+}
+
+/// The plan grill: a fresh reviewer process per round.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrillConfig {
+    /// The reviewer command and its arguments. It reads the prompt on
+    /// stdin, runs in the repo checkout, and prints
+    /// `{"pass": bool, "objections": [..]}`.
+    #[serde(default)]
+    pub reviewer: Vec<String>,
+    /// Who the reviewer is. A plan whose `Author:` is the same is refused:
+    /// the grill needs fresh eyes.
+    #[serde(default)]
+    pub reviewer_name: Option<String>,
+    /// Failed rounds before the plan escalates. Default 2.
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    /// Estimated prompt size above which a plan is reported oversized and
+    /// not sent. Default 150,000 tokens: on Thicket, runs whose prompt grew
+    /// past about 150k tokens passed 36% of the time (n=47), against 71–90%
+    /// below it, and half of them ended at the tool limit (RULES.md §5).
+    #[serde(default)]
+    pub max_prompt_tokens: Option<u64>,
+}
+
+impl GrillConfig {
+    pub fn max_rounds(&self) -> u32 {
+        self.max_rounds.unwrap_or(2).max(1)
+    }
+    pub fn max_prompt_tokens(&self) -> u64 {
+        self.max_prompt_tokens.unwrap_or(150_000)
+    }
 }
 
 /// `kind` is an exact event kind (`spec.saved`) or a prefix glob (`ci.*`).
@@ -167,6 +264,12 @@ impl Config {
         }
         if let Some(r) = self.worktrees.root.as_mut() {
             abs(r);
+        }
+        // A reviewer given as a relative path (not a bare name on PATH).
+        if let Some(cmd) = self.grill.reviewer.first_mut() {
+            if cmd.contains('/') && Path::new(cmd.as_str()).is_relative() {
+                *cmd = base.join(cmd.as_str()).to_string_lossy().into_owned();
+            }
         }
     }
 

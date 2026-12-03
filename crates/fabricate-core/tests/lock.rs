@@ -42,6 +42,7 @@ fn lanes() -> Vec<LaneConfig> {
     vec![LaneConfig {
         name: "coder".into(),
         slots: 1,
+        stage: None,
     }]
 }
 
