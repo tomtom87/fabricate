@@ -17,6 +17,7 @@ pub mod lock;
 pub mod merge;
 pub mod pm;
 pub mod probe;
+pub mod procinfo;
 pub mod readiness;
 pub mod recipe;
 pub mod router;

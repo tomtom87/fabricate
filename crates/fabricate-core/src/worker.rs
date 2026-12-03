@@ -20,6 +20,7 @@ use crate::config::{Config, Stage};
 use crate::event::Event;
 use crate::inbox::Inbox;
 use crate::lanes::FinishStatus;
+use crate::procinfo::ProcessId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkOrder {
@@ -38,6 +39,15 @@ pub struct WorkReport {
     /// The event kind announced, or `error` when the stage could not run.
     pub result: String,
     pub detail: serde_json::Value,
+}
+
+/// Who took an order: `active/<event_id>.claim`, written by the worker right
+/// after it wins the claim. The watchdog (`fabricated watchdog`, outside the
+/// core) reads it to tell a dead worker from a slow one; its modification
+/// time is when the order was taken. The core never reads a clock for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub worker: ProcessId,
 }
 
 #[derive(Debug, Clone)]
@@ -128,15 +138,72 @@ impl WorkQueue {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
+        write_json_atomic(
+            &Self::claim_path(&active),
+            &Claim {
+                worker: ProcessId::current(),
+            },
+        )?;
         let text = fs::read_to_string(&active)?;
         let order = serde_json::from_str(&text).map_err(std::io::Error::other)?;
         Ok(Some((active, order)))
     }
 
-    fn complete(&self, active: &Path, report: &WorkReport) -> std::io::Result<()> {
+    fn claim_path(active: &Path) -> PathBuf {
+        active.with_extension("claim")
+    }
+
+    /// Who took an active order, if it was recorded (an order taken by an
+    /// older worker, or one whose worker died between the rename and the
+    /// record, has none).
+    pub fn claim_of(&self, active: &Path) -> std::io::Result<Option<Claim>> {
+        match fs::read_to_string(Self::claim_path(active)) {
+            Ok(t) => serde_json::from_str(&t)
+                .map(Some)
+                .map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read an order file (active or pending).
+    pub fn read_order(path: &Path) -> std::io::Result<WorkOrder> {
+        let text = fs::read_to_string(path)?;
+        serde_json::from_str(&text).map_err(std::io::Error::other)
+    }
+
+    /// Put a dead worker's active order back in `pending/`, and drop its
+    /// claim, so a live worker takes it again (its job is still running in
+    /// its lane slot, and finishes when the order does). `false` when there
+    /// is nothing to do: the order is gone, or a report in `done/` says it
+    /// was finished. Never call this for a worker that is alive.
+    pub fn requeue(&self, active: &Path) -> std::io::Result<bool> {
+        let Some(name) = active.file_name() else {
+            return Ok(false);
+        };
+        if self.root.join("done").join(name).exists() {
+            let _ = fs::remove_file(Self::claim_path(active));
+            let _ = fs::remove_file(active);
+            return Ok(false);
+        }
+        match fs::rename(active, self.dir("pending")?.join(name)) {
+            Ok(()) => {
+                let _ = fs::remove_file(Self::claim_path(active));
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Finish an order: keep the report in `done/`, drop the order and its
+    /// claim.
+    pub fn complete(&self, active: &Path, report: &WorkReport) -> std::io::Result<()> {
         let name = active.file_name().expect("order file");
         write_json_atomic(&self.dir("done")?.join(name), report)?;
-        fs::remove_file(active)
+        fs::remove_file(active)?;
+        let _ = fs::remove_file(Self::claim_path(active));
+        Ok(())
     }
 }
 
