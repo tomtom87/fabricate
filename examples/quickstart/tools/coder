@@ -1,0 +1,11 @@
+#!/bin/sh
+# A scripted coder. Fabricate runs it in the ticket's worktree with the brief
+# on stdin. FABRICATE_PHASE says what is wanted: `test` (write the failing
+# test first) or `code` (make it pass). A real coder is any command that
+# does the same; set [coder] command to it.
+cat >/dev/null
+if [ "$FABRICATE_PHASE" = test ]; then
+  printf '. ./src/add.sh\n[ "$(add 2 3)" = 5 ]\n' > tests/add.sh
+else
+  echo 'add() { echo $(($1 + $2)); }' > src/add.sh
+fi

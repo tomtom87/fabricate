@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run the factory until nothing is left to do: the dispatcher routes events
+# onto lanes, then a worker per lane does the waiting work, and round again.
+# In real use these are long-running (`fabricated run` and one
+# `fabricated work <lane>` per lane); this loop is the same thing one pass at
+# a time, so every step is visible. Prints one line per stage that ran
+# (SETTLE_RAW=1 prints the full JSON instead).
+while :; do
+  fabricated drain >/dev/null
+  ran=0
+  for lane in specs grill coder gate merge plant-manager; do
+    out=$(fabricated work "$lane" --drain)
+    if [ -n "$out" ]; then
+      ran=1
+      if [ -n "${SETTLE_RAW:-}" ]; then
+        echo "$out"
+      else
+        echo "$out" | sed -n 's/.*"result":"\([^"]*\)","stage":"\([^"]*\)".*/\2: \1/p'
+      fi
+    fi
+  done
+  [ "$ran" = 0 ] && break
+done

@@ -1,0 +1,7 @@
+#!/bin/sh
+# A scripted plan reviewer: a fresh process each round, the review prompt, spec
+# and plan on stdin, a verdict as JSON on stdout. This one passes any plan.
+# Fabricate runs it with no round set once, only to check it starts.
+[ -z "$FABRICATE_GRILL_ROUND" ] && exit 0
+cat >/dev/null
+echo '{"pass": true, "objections": []}'
