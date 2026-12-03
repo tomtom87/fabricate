@@ -162,7 +162,7 @@ fn fail(stage: &'static str, reason: impl Into<String>, tail: &str) -> Fail {
     }
 }
 
-fn tail_of(s: &str) -> String {
+pub(crate) fn tail_of(s: &str) -> String {
     if s.len() <= TAIL_BYTES {
         return s.to_owned();
     }
@@ -174,7 +174,12 @@ fn tail_of(s: &str) -> String {
 }
 
 /// Run a command in `dir`; returns (success, stdout then stderr).
-fn run(cmd: &[String], dir: &Path, stdin: &str, env: &[(&str, String)]) -> (bool, String) {
+pub(crate) fn run(
+    cmd: &[String],
+    dir: &Path,
+    stdin: &str,
+    env: &[(&str, String)],
+) -> (bool, String) {
     let Some((prog, args)) = cmd.split_first() else {
         return (false, "empty command".into());
     };
@@ -213,7 +218,7 @@ fn run(cmd: &[String], dir: &Path, stdin: &str, env: &[(&str, String)]) -> (bool
 }
 
 /// Paths git sees as changed (tracked or new), without `.fabricate/`.
-fn changed_paths(wt: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn changed_paths(wt: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(wt)
@@ -260,7 +265,7 @@ fn snapshot(wt: &Path) -> Result<BTreeMap<String, String>, String> {
         .collect())
 }
 
-fn test_command(template: &[String], file: &str, test: &str) -> Vec<String> {
+pub(crate) fn test_command(template: &[String], file: &str, test: &str) -> Vec<String> {
     let stem = Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())

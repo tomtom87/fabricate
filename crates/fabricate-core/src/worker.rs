@@ -268,6 +268,10 @@ pub fn run_stage(
             }
             Ok((report.verdict.kind(), payload))
         }
+        Stage::Merge => {
+            let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
+            crate::merge::merge(cfg, job, &*forge)
+        }
         Stage::Code => crate::coder::code(&crate::coder::CodeInput {
             checkout,
             state_root: &cfg.factory.state_root,

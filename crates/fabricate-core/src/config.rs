@@ -24,6 +24,8 @@ pub enum ConfigError {
     ZeroSlots(String),
     #[error("route `{route}` targets unknown lane `{lane}`")]
     UnknownLane { route: String, lane: String },
+    #[error("`{field}` names secret `{name}`, which is not declared under [secrets]")]
+    UnknownSecret { field: String, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -50,6 +52,8 @@ pub struct Config {
     pub coder: CoderConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub merge: MergeConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -108,6 +112,7 @@ pub struct ToolsConfig {
     git: Option<String>,
     coworktree: Option<String>,
     cp: Option<String>,
+    gh: Option<String>,
 }
 
 impl ToolsConfig {
@@ -119,6 +124,10 @@ impl ToolsConfig {
     }
     pub fn cp(&self) -> &str {
         self.cp.as_deref().unwrap_or("cp")
+    }
+    /// The GitHub CLI, used by the GitHub forge adapter.
+    pub fn gh(&self) -> &str {
+        self.gh.as_deref().unwrap_or("gh")
     }
 }
 
@@ -148,6 +157,11 @@ pub enum Stage {
     /// ticket in its worktree, test first -> `code.done`, `code.failed`,
     /// `code.escalated` or `code.blocked`.
     Code,
+    /// `code.done` -> merge hooks: re-run the end-of-task hooks, commit the
+    /// spec's files on the ticket's branch, push it, open a pull request ->
+    /// `pr.opened` or `pr.updated`; `code.rejected` (back to the coder) or
+    /// `merge.failed` when it cannot.
+    Merge,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -306,6 +320,14 @@ impl Config {
                 });
             }
         }
+        if let Some(name) = &self.merge.token {
+            if !self.secrets.contains_key(name) {
+                return Err(ConfigError::UnknownSecret {
+                    field: "merge.token".into(),
+                    name: name.clone(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -350,4 +372,36 @@ pub struct HooksConfig {
     /// exit 0; then the acceptance test must pass (the TDD hook).
     #[serde(default)]
     pub end_of_task: Vec<Vec<String>>,
+}
+
+/// Merge hooks (docs/merge.md): where the ticket's branch is pushed and how
+/// the pull request is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeConfig {
+    /// Git remote the branch is pushed to. Default `origin`.
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// Branch the pull request targets. Default `main`.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Name of a `[secrets.*]` entry holding the forge token (by reference:
+    /// an env var or a file). Without it the forge CLI uses its own login.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Author and committer for the ticket's commits. Default: git's own
+    /// configured identity.
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_email: Option<String>,
+}
+
+impl MergeConfig {
+    pub fn remote(&self) -> &str {
+        self.remote.as_deref().unwrap_or("origin")
+    }
+    pub fn base(&self) -> &str {
+        self.base.as_deref().unwrap_or("main")
+    }
 }
