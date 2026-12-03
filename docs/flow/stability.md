@@ -33,3 +33,16 @@ once before returning it, retrying while that is the error.
 |---|---|---|
 | Old fixture, recreated | 200 | **22** |
 | Fixed fixture (`probe_backend`, 20 tests) | 200 | **0** |
+
+## 2026-12-03: ticket worktrees and probes under load (F4)
+
+After the ticket-worktree work landed, both suites were repeated on the
+final product code at `f9feee1` (8 workers × 25 = 200). The daemon suite
+now includes F4 as well as F1–F3. The core suite covers the probes, both
+worktree backends, and the ticket-open cases (including the fake-tool
+fixtures fixed earlier the same day).
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1, F2, F3, F4) | `f9feee1` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `f9feee1` | 200 | **0** |
