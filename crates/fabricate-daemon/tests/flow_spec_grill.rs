@@ -167,14 +167,24 @@ impl F6 {
     fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.co().join(rel)).unwrap()
     }
-    /// Emit, drain, and return the stage results in order.
+    /// Emit, then run the dispatcher and the stage workers (separate
+    /// processes) until the work is done. Returns the stage results.
     fn emit_drain(&self, kind: &str, payload: &str) -> Vec<serde_json::Value> {
         run(&self.cfg, &["emit", kind, "--payload", payload]);
-        run(&self.cfg, &["drain"])
-            .lines()
-            .map(json)
-            .filter(|l| l["outcome"] == "stage")
-            .collect()
+        let mut out = Vec::new();
+        loop {
+            run(&self.cfg, &["drain"]);
+            let mut ran = 0;
+            for lane in ["specs", "grill"] {
+                for l in run(&self.cfg, &["work", lane, "--drain"]).lines().map(json) {
+                    ran += 1;
+                    out.push(l);
+                }
+            }
+            if ran == 0 {
+                return out;
+            }
+        }
     }
     fn save_spec(&self) -> Vec<serde_json::Value> {
         self.emit_drain("spec.saved", r#"{"spec":"specs/close-ticket.md"}"#)
@@ -352,6 +362,11 @@ fn f6_a_running_daemon_lints_and_grills_on_events_alone() {
     f.write("plans/close-ticket.md", PLAN);
     let d = Running::start(&f.cfg);
     d.next_where(&|l| l["status"] == "ready");
+    // The work runs in separate worker processes, not in the daemon.
+    let specs = Running::start_with(&f.cfg, &["work", "specs"]);
+    specs.next_where(&|l| l["status"] == "working");
+    let grill = Running::start_with(&f.cfg, &["work", "grill"]);
+    grill.next_where(&|l| l["status"] == "working");
     run(
         &f.cfg,
         &[
@@ -361,7 +376,8 @@ fn f6_a_running_daemon_lints_and_grills_on_events_alone() {
             r#"{"spec":"specs/close-ticket.md"}"#,
         ],
     );
-    let s = d.next_where(&|l| l["outcome"] == "stage");
+    d.next_where(&|l| l["outcome"] == "dispatched" && l["lane"] == "specs");
+    let s = specs.next_where(&|l| l["outcome"] == "stage");
     assert_eq!(s["result"], "spec.linted");
     run(
         &f.cfg,
@@ -372,7 +388,7 @@ fn f6_a_running_daemon_lints_and_grills_on_events_alone() {
             r#"{"plan":"plans/close-ticket.md"}"#,
         ],
     );
-    let s = d.next_where(&|l| l["outcome"] == "stage");
+    let s = grill.next_where(&|l| l["outcome"] == "stage");
     assert_eq!(s["result"], "plan.approved");
     d.next_where(&|l| l["outcome"] == "routed" && l["lane"] == "coder");
     // state is safe next to the daemon and shows the plan.

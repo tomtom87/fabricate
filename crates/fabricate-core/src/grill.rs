@@ -419,14 +419,30 @@ fn parse_verdict(text: &str) -> Option<(bool, Vec<String>)> {
 pub fn grill_plan(input: &GrillInput) -> Result<GrillReport, GrillError> {
     let name = plan_name(input.plan).map_err(GrillError::BadRequest)?;
     let plan_path = repo_path(input.checkout, input.plan).map_err(GrillError::BadRequest)?;
-    let plan_text = read_in_repo(input.checkout, input.plan, "plan")?;
-    let (body, _) = plan_history(&plan_text);
-    let spec_rel = header(body, "Spec")
+    let pre_text = read_in_repo(input.checkout, input.plan, "plan")?;
+    let (pre_body, _) = plan_history(&pre_text);
+    let spec_rel = header(pre_body, "Spec")
         .filter(|s| !s.is_empty())
         .ok_or_else(|| GrillError::BadRequest(format!("plan {} has no `Spec:` line", input.plan)))?
         .to_owned();
     let spec_text = read_in_repo(input.checkout, &spec_rel, "spec")?;
     let spec = Spec::parse(&spec_text);
+
+    // Workers run outside the single writer. Two grills of the same plan
+    // (a two-slot grill lane, or two workers) take turns on its record and
+    // its file; the OS lock is released if a worker dies.
+    let lock_dir = plans_dir(input.state_root);
+    fs::create_dir_all(&lock_dir).map_err(io(&lock_dir))?;
+    let lock_path = lock_dir.join(format!(".{name}.lock"));
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(io(&lock_path))?;
+    lock.lock().map_err(io(&lock_path))?;
+    let plan_text = read_in_repo(input.checkout, input.plan, "plan")?;
+    let (body, _) = plan_history(&plan_text);
 
     let reader = PlanReader::new(input.state_root);
     let mut rec = reader.get(&name)?.unwrap_or(PlanRecord {

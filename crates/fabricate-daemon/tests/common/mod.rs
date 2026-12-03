@@ -81,10 +81,15 @@ pub struct Running {
 
 impl Running {
     pub fn start(cfg: &Path) -> Self {
+        Self::start_with(cfg, &["run"])
+    }
+
+    /// Start `fabricated` with any long-running command (`run`, `work L`).
+    pub fn start_with(cfg: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(BIN)
             .arg("--config")
             .arg(cfg)
-            .arg("run")
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()

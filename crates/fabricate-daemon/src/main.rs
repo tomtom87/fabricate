@@ -9,6 +9,7 @@
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml lint <spec.md>
+//! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml run
 //! ```
 //!
@@ -29,8 +30,12 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`) runs it when one of
-//! its jobs is claimed; `lint` checks one spec file by hand, read-only.
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`) hands each
+//! claimed job to its workers as a work order. `work <lane>` is a worker: a
+//! separate process that claims orders, does them, and reports by events,
+//! so a slow reviewer or coder never holds the daemon. It takes no lock and
+//! wakes on filesystem events. `--drain` does what is waiting and exits.
+//! `lint` checks one spec file by hand, read-only.
 //!
 //! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
@@ -54,7 +59,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -93,6 +98,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "state" => state(&cfg),
         "probe" => probe(&cfg),
         "lint" => lint_spec(&cfg, tail),
+        "work" => work(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -162,15 +168,13 @@ fn outcome_json(o: &Outcome) -> Option<Value> {
             "outcome": "ticket_closed", "ticket": ticket, "path": path, "branch": branch,
             "backend": backend, "removed": removed
         })),
-        Outcome::StageRan {
+        Outcome::Dispatched {
             lane,
             event_id,
             stage,
-            result,
-            detail,
+            new,
         } => Some(json!({
-            "outcome": "stage", "lane": lane, "event_id": event_id, "stage": stage,
-            "result": result, "detail": detail
+            "outcome": "dispatched", "lane": lane, "event_id": event_id, "stage": stage, "new": new
         })),
         Outcome::Announced { kind } => Some(json!({ "outcome": "announced", "kind": kind })),
         Outcome::Gone => None,
@@ -261,12 +265,21 @@ fn state(cfg: &Config) -> Res<()> {
     let tickets = TicketReader::new(&cfg.factory.state_root).list()?;
     let machine = MachineProfile::read(&cfg.factory.state_root)?;
     let plans = fabricate_core::grill::PlanReader::new(&cfg.factory.state_root).list()?;
+    let mut work = serde_json::Map::new();
+    for l in cfg.lanes.iter().filter(|l| l.stage.is_some()) {
+        let q = fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, &l.name);
+        work.insert(
+            l.name.clone(),
+            json!({ "pending": q.pending()?.len(), "active": q.active()?.len(), "done": q.done()?.len() }),
+        );
+    }
     print(&json!({
         "factory": cfg.factory.name,
         "lanes": lanes.snapshot()?,
         "tickets": tickets,
         "machine": machine,
         "plans": plans,
+        "work": work,
     }))
 }
 
@@ -287,6 +300,54 @@ fn lint_spec(cfg: &Config, args: &[String]) -> Res<()> {
     } else {
         Err(format!("{path}: {} finding(s)", findings.len()).into())
     }
+}
+
+/// A worker for one staged lane.
+fn work(cfg: &Config, args: &[String]) -> Res<()> {
+    let (lane, once) = match args {
+        [lane] => (lane, false),
+        [lane, flag] if flag == "--drain" => (lane, true),
+        _ => return Err(USAGE.into()),
+    };
+    if !cfg
+        .lanes
+        .iter()
+        .any(|l| &l.name == lane && l.stage.is_some())
+    {
+        return Err(format!("lane `{lane}` has no stage to work").into());
+    }
+    let report = |r: &fabricate_core::worker::WorkReport| {
+        print(&json!({
+            "outcome": "stage", "lane": r.lane, "event_id": r.event_id,
+            "stage": r.stage, "result": r.result, "detail": r.detail
+        }))
+    };
+    let pending =
+        fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, lane).pending_dir();
+    std::fs::create_dir_all(&pending)?;
+    // Arm the watcher before draining, so nothing lands in the gap.
+    let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    watcher.watch(&pending, RecursiveMode::NonRecursive)?;
+    for r in fabricate_core::worker::drain(cfg, lane)? {
+        report(&r)?;
+    }
+    if once {
+        return Ok(());
+    }
+    print(&json!({ "status": "working", "lane": lane, "watching": pending }))?;
+    for res in rx {
+        match res {
+            Ok(ev) if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) => {
+                for r in fabricate_core::worker::drain(cfg, lane)? {
+                    report(&r)?;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("fabricated: watch error: {e}"),
+        }
+    }
+    Ok(())
 }
 
 /// Read-only: probes this machine now. No lock, no files created.

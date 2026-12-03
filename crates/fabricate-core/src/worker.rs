@@ -1,0 +1,272 @@
+//! Workers: the work runs outside the dispatcher (docs/workers.md).
+//!
+//! When a job is claimed on a lane with a built-in stage, the dispatcher
+//! writes a **work order** to `state/work/<lane>/pending/` (by atomic
+//! rename, like the inbox). A worker process (`fabricated work <lane>`)
+//! claims it by renaming it into `active/` (only one worker can win that
+//! rename), does the work, reports the result as an event plus
+//! `job.finished`, and moves the order to `done/`. A worker takes no
+//! writer lock: it only adds inbox files and its own order files. It
+//! wakes on filesystem events, never on a timer.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::atomic::write_json_atomic;
+use crate::config::{Config, Stage};
+use crate::event::Event;
+use crate::inbox::Inbox;
+use crate::lanes::FinishStatus;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkOrder {
+    pub lane: String,
+    pub stage: Stage,
+    /// The job's own event (`plan.saved`, `plan.approved`, ...).
+    pub job: Event,
+}
+
+/// What a worker did with one order. Also kept in `done/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkReport {
+    pub lane: String,
+    pub event_id: String,
+    pub stage: Stage,
+    /// The event kind announced, or `error` when the stage could not run.
+    pub result: String,
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkQueue {
+    root: PathBuf,
+    lane: String,
+}
+
+impl WorkQueue {
+    pub fn new(state_root: &Path, lane: &str) -> Self {
+        WorkQueue {
+            root: state_root.join("state").join("work").join(lane),
+            lane: lane.to_owned(),
+        }
+    }
+
+    pub fn pending_dir(&self) -> PathBuf {
+        self.root.join("pending")
+    }
+    fn dir(&self, name: &str) -> std::io::Result<PathBuf> {
+        let d = self.root.join(name);
+        fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+    fn file(job: &Event) -> String {
+        format!("{}.json", job.id)
+    }
+
+    /// Queue an order for `job`. Returns false if it was already queued,
+    /// taken or done (a replayed claim).
+    pub fn submit(&self, stage: Stage, job: &Event) -> std::io::Result<bool> {
+        let name = Self::file(job);
+        for d in ["pending", "active", "done"] {
+            if self.root.join(d).join(&name).exists() {
+                return Ok(false);
+            }
+        }
+        let tmp = self.dir("tmp")?.join(&name);
+        let order = WorkOrder {
+            lane: self.lane.clone(),
+            stage,
+            job: job.clone(),
+        };
+        write_json_atomic(&tmp, &order)?;
+        fs::rename(&tmp, self.dir("pending")?.join(&name))?;
+        Ok(true)
+    }
+
+    fn list(&self, d: &str) -> std::io::Result<Vec<PathBuf>> {
+        let mut v: Vec<PathBuf> = match fs::read_dir(self.root.join(d)) {
+            Ok(e) => e
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().is_some_and(|x| x == "json")
+                        && !p
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                })
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        v.sort();
+        Ok(v)
+    }
+    /// Orders waiting for a worker, oldest first.
+    pub fn pending(&self) -> std::io::Result<Vec<PathBuf>> {
+        self.list("pending")
+    }
+    /// Orders a worker has taken and not finished (a crashed worker leaves
+    /// one here; `state` shows it).
+    pub fn active(&self) -> std::io::Result<Vec<PathBuf>> {
+        self.list("active")
+    }
+    pub fn done(&self) -> std::io::Result<Vec<PathBuf>> {
+        self.list("done")
+    }
+
+    /// Take an order. `None` if another worker got it first.
+    pub fn claim(&self, pending: &Path) -> std::io::Result<Option<(PathBuf, WorkOrder)>> {
+        let Some(name) = pending.file_name() else {
+            return Ok(None);
+        };
+        let active = self.dir("active")?.join(name);
+        match fs::rename(pending, &active) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let text = fs::read_to_string(&active)?;
+        let order = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+        Ok(Some((active, order)))
+    }
+
+    fn complete(&self, active: &Path, report: &WorkReport) -> std::io::Result<()> {
+        let name = active.file_name().expect("order file");
+        write_json_atomic(&self.dir("done")?.join(name), report)?;
+        fs::remove_file(active)
+    }
+}
+
+/// Do every pending order on `lane`, oldest first, until none are left,
+/// including orders that arrive while it works. Each is reported as its
+/// result event and `job.finished`.
+pub fn drain(cfg: &Config, lane: &str) -> std::io::Result<Vec<WorkReport>> {
+    let q = WorkQueue::new(&cfg.factory.state_root, lane);
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(std::io::Error::other)?;
+    let mut reports = Vec::new();
+    loop {
+        let pending = q.pending()?;
+        if pending.is_empty() {
+            return Ok(reports);
+        }
+        for p in pending {
+            let Some((active, order)) = q.claim(&p)? else {
+                continue;
+            };
+            let report = run_order(cfg, &order);
+            if report.result != "error" {
+                let ev = Event::new(&report.result, "worker", report.detail.clone())
+                    .map_err(std::io::Error::other)?;
+                inbox.emit(&ev).map_err(std::io::Error::other)?;
+            }
+            let status = if report.result == "error" {
+                FinishStatus::Failed
+            } else {
+                FinishStatus::Ok
+            };
+            inbox
+                .emit(&Event::job_finished(lane, &order.job.id, status))
+                .map_err(std::io::Error::other)?;
+            q.complete(&active, &report)?;
+            reports.push(report);
+        }
+    }
+}
+
+fn run_order(cfg: &Config, order: &WorkOrder) -> WorkReport {
+    let (result, detail) = match run_stage(cfg, order.stage, &order.job) {
+        Ok((kind, payload)) => (kind.to_owned(), payload),
+        Err(reason) => ("error".to_owned(), json!({ "reason": reason })),
+    };
+    WorkReport {
+        lane: order.lane.clone(),
+        event_id: order.job.id.clone(),
+        stage: order.stage,
+        result,
+        detail,
+    }
+}
+
+/// Run a stage for the job's event. `Ok((kind, payload))` to announce,
+/// or `Err(reason)` when it could not run.
+pub fn run_stage(
+    cfg: &Config,
+    stage: Stage,
+    job: &Event,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let checkout = cfg
+        .repo
+        .as_ref()
+        .and_then(|r| r.checkout.as_deref())
+        .ok_or("no `repo.checkout` is configured to read specs and plans from")?;
+    let arg = |key: &str| -> Result<String, String> {
+        job.payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("`{}` payload needs `{key}`", job.kind))
+    };
+    match stage {
+        Stage::SpecLint => {
+            let rel = arg("spec")?;
+            let p = crate::grill::repo_path(checkout, &rel)?;
+            let text =
+                std::fs::read_to_string(&p).map_err(|e| format!("cannot read spec {rel}: {e}"))?;
+            let spec = crate::spec::Spec::parse(&text);
+            let findings = crate::spec::lint(&spec, &cfg.specs.limits());
+            let payload = json!({ "spec": rel, "name": spec.name, "findings": findings });
+            Ok((
+                if findings.is_empty() {
+                    "spec.linted"
+                } else {
+                    "spec.rejected"
+                },
+                payload,
+            ))
+        }
+        Stage::Grill => {
+            let rel = arg("plan")?;
+            let specs_dir = cfg.specs.dir();
+            let report = crate::grill::grill_plan(&crate::grill::GrillInput {
+                checkout,
+                state_root: &cfg.factory.state_root,
+                specs_dir: &specs_dir,
+                plan: &rel,
+                event_id: &job.id,
+                limits: cfg.specs.limits(),
+                grill: &cfg.grill,
+            })
+            .map_err(|e| e.to_string())?;
+            let mut payload = json!({
+                "plan": rel,
+                "spec": report.record.spec,
+                "name": report.record.name,
+                "status": report.record.status,
+                "failed_rounds": report.record.failed_rounds,
+            });
+            use crate::grill::Verdict as V;
+            match &report.verdict {
+                V::Approved { round } => payload["round"] = json!(round),
+                V::Revise { round, objections } => {
+                    payload["round"] = json!(round);
+                    payload["objections"] = json!(objections);
+                }
+                V::Escalated { rounds, objections } => {
+                    payload["rounds"] = json!(rounds);
+                    payload["objections"] = json!(objections);
+                }
+                V::Oversized { tokens, limit } => {
+                    payload["tokens"] = json!(tokens);
+                    payload["limit"] = json!(limit);
+                }
+                V::ReviewerFailed { reason } | V::Blocked { reason } => {
+                    payload["reason"] = json!(reason)
+                }
+            }
+            Ok((report.verdict.kind(), payload))
+        }
+    }
+}

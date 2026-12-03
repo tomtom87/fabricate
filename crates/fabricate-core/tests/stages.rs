@@ -6,9 +6,10 @@ mod common;
 use common::script;
 
 use fabricate_core::config::Config;
-use fabricate_core::dispatcher::{Dispatcher, Outcome};
+use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::event::Event;
 use fabricate_core::grill::{PlanReader, PlanStatus};
+use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
 
 const SPEC: &str = "\
@@ -143,12 +144,29 @@ lane = "operator"
 }
 
 impl Rig {
-    fn emit(&self, kind: &str, payload: serde_json::Value) -> Vec<Outcome> {
+    /// Emit, then let the dispatcher and the stage workers run until the
+    /// work is done. Returns the workers' reports in order.
+    fn emit(&self, kind: &str, payload: serde_json::Value) -> Vec<WorkReport> {
         self.disp
             .inbox()
             .emit(&Event::new(kind, "test", payload).unwrap())
             .unwrap();
-        self.disp.drain().unwrap()
+        self.settle()
+    }
+    fn settle(&self) -> Vec<WorkReport> {
+        let mut reports = Vec::new();
+        loop {
+            self.disp.drain().unwrap();
+            let mut ran = 0;
+            for lane in ["specs", "grill"] {
+                let r = worker::drain(&self.cfg, lane).unwrap();
+                ran += r.len();
+                reports.extend(r);
+            }
+            if ran == 0 {
+                return reports;
+            }
+        }
     }
     fn lane_kinds(&self, lane: &str) -> Vec<String> {
         let snap = serde_json::to_value(self.disp.lanes().snapshot().unwrap()).unwrap();
@@ -172,13 +190,8 @@ impl Rig {
     }
 }
 
-fn stage_results(outs: &[Outcome]) -> Vec<String> {
-    outs.iter()
-        .filter_map(|o| match o {
-            Outcome::StageRan { result, .. } => Some(result.clone()),
-            _ => None,
-        })
-        .collect()
+fn stage_results(outs: &[WorkReport]) -> Vec<String> {
+    outs.iter().map(|r| r.result.clone()).collect()
 }
 
 #[test]
@@ -203,13 +216,7 @@ fn a_bad_spec_is_rejected_with_its_findings() {
     .unwrap();
     let outs = r.emit("spec.saved", json!({ "spec": "specs/close-ticket.md" }));
     assert_eq!(stage_results(&outs), vec!["spec.rejected"]);
-    let detail = outs
-        .iter()
-        .find_map(|o| match o {
-            Outcome::StageRan { detail, .. } => Some(detail.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let detail = outs[0].detail.clone();
     assert_eq!(detail["findings"][0]["rule"], "wiring", "{detail}");
     assert_eq!(r.lane_kinds("planner"), vec!["spec.rejected"]);
 }
@@ -266,7 +273,7 @@ fn the_grill_lane_runs_one_plan_at_a_time_and_both_get_grilled() {
             )
             .unwrap();
     }
-    let outs = r.disp.drain().unwrap();
+    let outs = r.settle();
     assert_eq!(stage_results(&outs), vec!["plan.approved", "plan.approved"]);
 }
 

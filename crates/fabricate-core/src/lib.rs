@@ -14,4 +14,5 @@ pub mod router;
 pub mod secrets;
 pub mod spec;
 pub mod tickets;
+pub mod worker;
 pub mod worktree;
