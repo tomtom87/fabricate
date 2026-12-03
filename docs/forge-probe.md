@@ -53,18 +53,65 @@ token cannot see, so the adapter reports it as a plain failure with GitHub's
 words, not a refusal. A wrong owner or name and a token without access look the
 same.
 
+## The `[merge] token` path (2026-12-03, later the same evening)
+
+The first probe's `gh` inherited `GH_TOKEN` from the process, which is the
+case where `[merge] token` is unset. This second run is the other case: the
+adapter resolves a `[secrets.*]` reference and hands it to `gh` as `GH_TOKEN`.
+
+- **Where:** again the private repository `tomtom87/fabricate` (it stayed
+  private; `docs/ci` and `.github/` were not touched). A scratch private
+  repository was preferred; `gh repo create tomtom87/fabricate-probe-token
+  --private` failed with `Resource not accessible by personal access token
+  (createRepository)`, so this token cannot create repositories and the
+  existing private repo was used, as the last resort the brief allowed.
+- **Tools:** the same `gh` 2.103.0 and the same fine-grained token, the
+  adapter built from `73e24f8`. The token was copied into a mode-0600 file
+  *outside* the repository and named in config as
+  `[secrets.forge_token] file = "..."` with `[merge] token = "forge_token"`.
+  The file was overwritten and deleted after the run. The token itself was
+  never printed, never committed, and never written into a log.
+- **How the inheritance was ruled out.** `fabricated` was started with
+  `GH_TOKEN` and `GITHUB_TOKEN` set to a sentinel that cannot authenticate
+  (a `gh pr list` with only that sentinel returned `HTTP 401: Bad
+  credentials`), and with `GH_CONFIG_DIR` pointed at an empty directory so
+  `gh` had no stored `hosts.yml`. `git push` is not part of the adapter, so
+  it used a credential helper that read the same token file (no
+  `GIT_TRACE`). `tools/gh-record` logged where `GH_TOKEN` came from by
+  comparing it to the sentinel and to the file, never the value.
+- **Result:** pull request **#2**,
+  https://github.com/tomtom87/fabricate/pull/2, branch
+  `fabricate/token-path-probe`, one commit `de1bbde` by Tom, two files
+  (`probe/token-path-probe.txt`, `tests/token-path-probe.sh`, +2 −0),
+  mergeable. Fabricate announced `pr.opened` with number 2 and that URL.
+  Both `gh pr list` and `gh pr create` logged `gh-token:
+  from-referenced-file` and `github-token: inherited-sentinel`: the child
+  `gh` saw the file's token as `GH_TOKEN`, while the inherited
+  `GITHUB_TOKEN` was still the sentinel, and `gh` used `GH_TOKEN`. The
+  adapter needed no change. A unit test
+  (`a_referenced_token_overrides_an_inherited_gh_token`) pins that
+  overwrite against a fake `gh`.
+- **Cleanup:** the pull request was **closed without merging** (2026-12-03,
+  13:24 UTC, 8:24 PM ICT) and the remote branch deleted with `git push
+  origin --delete` (no force). `main` stayed at `73e24f8`. No pull request
+  is open and no probe branch remains on the remote.
+
 ## What this does not show
 
 - **One repository, one token type, one `gh` version, one platform.** Not an
   organisation repository, a fork, GitHub Enterprise, an SSH remote, a draft,
   reviewers, labels, or a repository with branch protection or required checks.
-- **The `[merge] token` path** (the adapter handing a referenced secret to
-  `gh` as `GH_TOKEN`) was not run against GitHub. The probe's `gh` read the
-  token from the environment it inherited, which is the case where no
-  `[merge] token` is set. The scrubbing of a token from errors is tested only
-  with the fake.
+  This token cannot create a repository, so a scratch repo was not used.
+- **The env-reference form** (`[secrets.forge_token] env = "..."`) was not
+  run against the real `gh` (one throwaway pull request only). Resolving an
+  env reference and handing it over is covered by unit tests; the real run
+  used a file reference.
+- **The scrubbing of a token from error text** is still tested only with
+  the fake `gh`.
 - **Rate limits, an outage, a slow GitHub.** Not seen.
-- **The push** is plain `git push` with whatever credentials git already has;
-  it is not part of the forge adapter and was shown working over HTTPS only.
+- **The push** is still plain `git push`, not part of the forge adapter. In
+  the first probe it used whatever credentials git already had; in the
+  token-path probe it used a credential helper that read the token file,
+  because the process environment's `GH_TOKEN` was the sentinel.
 - **Fabricate does not merge the pull request, or read its review state.**
 - **A real coder.** The commit was written by a script.

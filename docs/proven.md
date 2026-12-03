@@ -13,15 +13,20 @@ a bug.
   on another git version. The worker and watchdog code is Unix-only.
 - **No real model.** Everywhere a coder, a plan reviewer or a System 1 engine
   would be, the tests (and the [quickstart](quickstart.md)) use a script.
-- **The real forge has been run once.** The tests and the quickstart use a
-  fake `gh`. On 2026-12-03 the merge stage was also run against the real `gh`
-  2.103.0 and the private repository `tomtom87/fabricate`: it pushed a
-  throwaway branch and opened pull request #1, which was then closed without
-  merging and its branch deleted. What real `gh` printed matched what the fake
-  assumed, and the adapter needed no change
-  ([forge-probe.md](forge-probe.md)). That is one repository, one token type,
-  one `gh` version and one platform, and the coder that made the commit was a
-  script.
+- **The real forge has been run twice, including the `[merge] token` path.**
+  The tests and the quickstart use a fake `gh`. On 2026-12-03 the merge stage
+  was run against the real `gh` 2.103.0 and the private repository
+  `tomtom87/fabricate`: it pushed a throwaway branch and opened pull request
+  #1 (inherited `GH_TOKEN`, no `[merge] token`), then pull request #2
+  (`[merge] token` naming a secret file, with the process environment holding
+  only a sentinel that cannot authenticate). Both were closed without merging
+  and their branches deleted. What real `gh` printed matched what the fake
+  assumed; on #2 the child `gh` saw the referenced file as `GH_TOKEN`. The
+  adapter needed no change ([forge-probe.md](forge-probe.md)). That is one
+  repository (this token cannot create a scratch repo), one token type, one
+  `gh` version and one platform, and the coder that made the commits was a
+  script. The env-reference form of `[secrets]` was not run against the real
+  `gh`.
 - **Fabricate has never driven a review CLI.** By design it does not run Claude,
   Grok Build, Codex or Gemini. The Plant Manager is tested as far as the
   packet, the briefing and the recorded decision. That the briefing is any
@@ -35,7 +40,7 @@ a bug.
   machine, did not flake. It is evidence against a race in the tests and the
   code they reach. It is not evidence about other machines, other load, or
   paths no test takes. They are recorded in [flow/stability.md](flow/stability.md).
-- **Counts** (at the time of writing): 332 tests in `fabricate-core`, 74 in
+- **Counts** (at the time of writing): 333 tests in `fabricate-core`, 74 in
   `fabricate-daemon` (the F-scenarios), 15 in `fabricate-watchdog`.
   `cargo test --workspace` and `scripts/check.sh` are the truth, not this line.
 - **CI is not on.** The workflow is in [docs/ci/](ci/) and waits for a token
@@ -59,7 +64,7 @@ a bug.
 | **M3** hardware wizard | `fabricated wizard` profiles CPU, RAM and disk with fixed work, detects a GPU through `nvidia-smi` or `system_profiler` output, runs the flow check and a canary through the real worktree, coder and merge code into a scratch remote, writes a pass or fail report | [F10](flow/F10-wizard.md), core tests with fake GPU tools | the wizard screen (M2); a GPU benchmark; AMD or Intel GPUs on Linux; Windows; the tier thresholds are defaults, not measured. Never run on a machine with a GPU |
 | **M4** worktrees | Opening a ticket makes a worktree on `fabricate/<ticket>`; closing removes it and keeps the branch; a dirty tree is refused; the backend (plain or `git-coworktree`) is chosen from git version and filesystem and recorded | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md), core probe tests | **`git-coworktree` has only been exercised through fake `git`, `cp` and `git-coworktree` scripts**, never the real tool, and never on a copy-on-write filesystem. The plain backend is the only real one run. No lane UI |
 | **M5** specs, plans, grill | Spec lint (one behaviour, one failing-first acceptance test, file limits, no timers); plan grill: static checks, size budget, a fresh reviewer process per round, revise in place, escalate after two failed rounds, blocked until re-spec; history kept in the plan | [F6](flow/F6-spec-plan-grill.md), core tests | the reviewer is a script. The file-count limits come from 322 runs on Thicket, a different project; they are not measured on Fabricate. No planner writes specs; no forge issue source |
-| **M6** coder, merge | An approved plan is coded in its worktree by a command: briefing, test first (the test must fail), end-of-task hooks, TDD hook; failures and rejections go back and are revised in place; after the budget it escalates; the merge stage commits only the spec's files, pushes without force and opens a pull request through the forge adapter; workers are separate processes that run on events | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md), core tests | **the coder is a script that writes one line of shell.** Whether a real coder CLI works with the briefing and hooks is untested. **The GitHub adapter has opened one real pull request** with the real `gh` (probe PR #1, closed unmerged: [forge-probe.md](forge-probe.md)); everything else is fake `gh` and a local bare remote. GitHub only, through `gh`; no other forge; Fabricate does not merge the PR |
+| **M6** coder, merge | An approved plan is coded in its worktree by a command: briefing, test first (the test must fail), end-of-task hooks, TDD hook; failures and rejections go back and are revised in place; after the budget it escalates; the merge stage commits only the spec's files, pushes without force and opens a pull request through the forge adapter; workers are separate processes that run on events | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md), core tests | **the coder is a script that writes one line of shell.** Whether a real coder CLI works with the briefing and hooks is untested. **The GitHub adapter has opened two real pull requests** with the real `gh`, including the `[merge] token` path (probe PRs #1 and #2, both closed unmerged: [forge-probe.md](forge-probe.md)); everything else is fake `gh` and a local bare remote. GitHub only, through `gh`; no other forge; Fabricate does not merge the PR. This token cannot create a repository; the env-reference form of `[secrets]` was not run against the real `gh` |
 | **M7** repo readiness | Greenfield scaffold (Python, Rust) into an empty directory, and an audit of an existing repo on a throwaway copy of HEAD: language, build, tests, lint, a TDD audit; autonomy stays off until the audit is ready | [F9](flow/F9-repo-readiness.md), core tests that build fixture projects (Python and a Rust crate) | other languages in a flow; mutation testing beyond emptying a file; no limit on benchmark timings (no measured data); no re-audit when the repo changes |
 | **M8** floor view | nothing | | not started: needs the GUI |
 | **M9** Plant Manager | A review packet (spec, plan, grill history, coder attempts, gate results, diff summary, test output) and a briefing are written per ticket and announced on a pull request or an escalation; `pm decide approve\|revise\|respec` records one decision per review and emits the routed event; a revise goes back to the coder and returns for review; a shareable briefing has no local paths | [F13](flow/F13-plant-manager.md), core tests | the GUI review screen (M2); no review CLI has ever read a briefing; **the decision is not posted to the forge** (it waits for Tom); redaction of paths is by replacing known prefixes, not a proof that nothing private is in a briefing (the spec and the diff are copied in as they are) |

@@ -307,7 +307,7 @@ is on [proven.md](proven.md).
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
 | M5 | Specs, plans, grill | Built | [F6](flow/F6-spec-plan-grill.md) | a planner; a real reviewer; forge issue source |
-| M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run once against the real `gh` ([forge probe](forge-probe.md)), the flows use a fake | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; other repositories and token types |
+| M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
 | M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
 | M8 | Floor view | **Not started** | | M2 |
 | M9 | Plant Manager | Built (no GUI) | [F13](flow/F13-plant-manager.md) | the review screen (M2); posting decisions to the forge (Tom) |
@@ -417,9 +417,10 @@ request through a forge adapter (`pr.opened`, announced and routed). Failures
 and rejections go back to the coder and are revised in place, with every
 attempt kept; after the budget the ticket escalates for re-spec. The
 canary was exercised with a fake `gh` and a local bare remote. On
-2026-12-03 the merge stage also opened one real pull request through the real
-`gh` on a private repository and it was closed unmerged; the adapter needed no
-change ([forge-probe.md](forge-probe.md)). Not built: GitHub through the API without `gh`,
+2026-12-03 the merge stage also opened two real pull requests through the real
+`gh` on a private repository (inherited `GH_TOKEN`, then `[merge] token` from
+a file, with a sentinel in the process environment) and both were closed
+unmerged; the adapter needed no change ([forge-probe.md](forge-probe.md)). Not built: GitHub through the API without `gh`,
 other forges, merging the PR, and a real coder adapter. The outside
 watchdog for a crashed worker's orders is built (see
 [watchdog.md](watchdog.md), [F14](flow/F14-watchdog.md)).

@@ -15,3 +15,8 @@ It **opens a real pull request**. Do not run it unless you mean to.
    environment, so no token).
 4. Clean up: `gh pr close <n> --repo OWNER/NAME`, then
    `git push origin --delete fabricate/forge-probe` (never force).
+
+The `[merge] token` path (a `[secrets.*]` file reference, a sentinel
+`GH_TOKEN` in the process environment so inheritance cannot explain a
+success) is described in the same document; do not put a token in this
+directory or in the config you commit.

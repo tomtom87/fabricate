@@ -28,6 +28,12 @@ remote = "origin"
 base = "main"
 author_name = "Tom"
 author_email = "tom@gript.co.uk"
+# token = "forge_token"            # names the [secrets.*] entry; gh then
+                                   # gets it as GH_TOKEN (it does not inherit
+                                   # the process environment)
+
+# [secrets.forge_token]
+# file = "/path/to/token"          # or: env = "FABRICATE_FORGE_TOKEN"
 
 [[lanes]]
 name = "coder"
