@@ -1,9 +1,14 @@
 use fabricate_core::config::Config;
 use fabricate_core::dispatcher::{Dispatcher, Outcome};
 use fabricate_core::event::Event;
+use fabricate_core::lanes::FinishStatus;
 use serde_json::json;
 
 fn setup() -> (tempfile::TempDir, Dispatcher) {
+    setup_with(1, "")
+}
+
+fn setup_with(slots: u32, extra_routes: &str) -> (tempfile::TempDir, Dispatcher) {
     let dir = tempfile::tempdir().unwrap();
     let toml = format!(
         r#"
@@ -13,11 +18,12 @@ state_root = "{}"
 
 [[lanes]]
 name = "coder"
-slots = 1
+slots = {slots}
 
 [[routes]]
 kind = "spec.saved"
 lane = "coder"
+{extra_routes}
 "#,
         dir.path().display()
     );
@@ -91,6 +97,11 @@ fn replayed_event_does_not_duplicate_the_job() {
         }
     );
     assert_eq!(disp.lanes().load("coder").unwrap().queued.len(), 1);
+    assert_eq!(
+        pending_events(&disp).len(),
+        1,
+        "a replay must not raise a second job.queued"
+    );
 }
 
 #[test]
@@ -103,18 +114,29 @@ fn drain_handles_every_pending_event_in_order() {
         disp.inbox().emit(e).unwrap();
     }
     let outs = disp.drain().unwrap();
-    assert_eq!(outs.len(), 3);
+    assert!(matches!(outs[0], Outcome::Routed { .. }));
     assert!(matches!(outs[1], Outcome::Rejected { .. }));
-    let ids: Vec<_> = disp
-        .lanes()
-        .load("coder")
-        .unwrap()
-        .queued
-        .into_iter()
-        .map(|j| j.event_id)
-        .collect();
-    assert_eq!(ids, vec![a.id, c.id]);
-    assert!(disp.inbox().pending().unwrap().is_empty());
+    assert!(matches!(outs[2], Outcome::Routed { .. }));
+    // One slot: the first job runs, the second waits, in emit order.
+    let st = disp.lanes().load("coder").unwrap();
+    assert_eq!(
+        st.running
+            .iter()
+            .map(|r| r.job.event_id.clone())
+            .collect::<Vec<_>>(),
+        vec![a.id]
+    );
+    assert_eq!(
+        st.queued
+            .iter()
+            .map(|j| j.event_id.clone())
+            .collect::<Vec<_>>(),
+        vec![c.id]
+    );
+    assert!(
+        disp.inbox().pending().unwrap().is_empty(),
+        "drain runs until the inbox is empty"
+    );
 }
 
 #[test]
@@ -122,4 +144,202 @@ fn handle_of_a_vanished_file_is_skipped() {
     let (_d, disp) = setup();
     let path = disp.inbox().events_dir().join("event-gone.json");
     assert_eq!(disp.handle(&path).unwrap(), Outcome::Gone);
+}
+
+// ---- scheduling: job.queued / job.finished drive claims ----
+
+fn pending_events(disp: &Dispatcher) -> Vec<Event> {
+    disp.inbox()
+        .pending()
+        .unwrap()
+        .iter()
+        .map(|p| disp.inbox().read(p).unwrap())
+        .collect()
+}
+
+fn processed_kinds(disp: &Dispatcher) -> Vec<String> {
+    let mut files: Vec<_> = std::fs::read_dir(disp.inbox().processed_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| disp.inbox().read(p).unwrap().kind)
+        .collect()
+}
+
+fn emit_spec(disp: &Dispatcher) -> String {
+    let ev = Event::new("spec.saved", "t", json!({})).unwrap();
+    disp.inbox().emit(&ev).unwrap();
+    ev.id
+}
+
+fn running_ids(disp: &Dispatcher, lane: &str) -> Vec<String> {
+    disp.lanes()
+        .load(lane)
+        .unwrap()
+        .running
+        .into_iter()
+        .map(|r| r.job.event_id)
+        .collect()
+}
+
+#[test]
+fn a_queued_job_is_claimed_when_the_slot_is_free() {
+    let (_d, disp) = setup();
+    let id = emit_spec(&disp);
+    disp.drain().unwrap();
+    assert_eq!(running_ids(&disp, "coder"), vec![id.clone()]);
+    assert!(disp.lanes().load("coder").unwrap().queued.is_empty());
+    // The claim is announced as an event, and the whole chain is archived.
+    assert_eq!(
+        processed_kinds(&disp),
+        vec!["spec.saved", "job.queued", "job.claimed"]
+    );
+}
+
+#[test]
+fn job_queued_reports_the_claim() {
+    let (_d, disp) = setup();
+    let id = emit_spec(&disp);
+    let routed = disp.drain().unwrap();
+    let claimed: Vec<_> = routed
+        .iter()
+        .filter_map(|o| match o {
+            Outcome::Scheduled { lane, claimed } => Some((lane.clone(), claimed.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].0, "coder");
+    assert_eq!(claimed[0].1.len(), 1);
+    assert_eq!(claimed[0].1[0].event_id, id);
+    assert_eq!(claimed[0].1[0].slot, 0);
+}
+
+#[test]
+fn a_second_job_waits_for_the_slot_then_runs_when_the_first_finishes() {
+    let (_d, disp) = setup();
+    let a = emit_spec(&disp);
+    let b = emit_spec(&disp);
+    disp.drain().unwrap();
+    assert_eq!(running_ids(&disp, "coder"), vec![a.clone()]);
+    assert_eq!(disp.lanes().load("coder").unwrap().queued[0].event_id, b);
+
+    disp.inbox()
+        .emit(&Event::job_finished("coder", &a, FinishStatus::Ok))
+        .unwrap();
+    let outs = disp.drain().unwrap();
+    assert!(outs.iter().any(|o| matches!(
+        o,
+        Outcome::Finished { lane, event_id, status: FinishStatus::Ok, claimed }
+            if lane == "coder" && *event_id == a && claimed.len() == 1 && claimed[0].event_id == b
+    )));
+    assert_eq!(running_ids(&disp, "coder"), vec![b]);
+    assert!(disp.lanes().load("coder").unwrap().queued.is_empty());
+}
+
+#[test]
+fn a_lane_with_two_slots_runs_two_jobs_at_once() {
+    let (_d, disp) = setup_with(2, "");
+    let ids: Vec<_> = (0..3).map(|_| emit_spec(&disp)).collect();
+    disp.drain().unwrap();
+    assert_eq!(
+        running_ids(&disp, "coder"),
+        vec![ids[0].clone(), ids[1].clone()]
+    );
+    assert_eq!(disp.lanes().load("coder").unwrap().queued.len(), 1);
+    // Finishing the second frees slot 1; the third takes it.
+    disp.inbox()
+        .emit(&Event::job_finished("coder", &ids[1], FinishStatus::Failed))
+        .unwrap();
+    disp.drain().unwrap();
+    let st = disp.lanes().load("coder").unwrap();
+    let slots: Vec<_> = st
+        .running
+        .iter()
+        .map(|r| (r.job.event_id.clone(), r.slot))
+        .collect();
+    assert_eq!(slots, vec![(ids[0].clone(), 0), (ids[2].clone(), 1)]);
+}
+
+#[test]
+fn finishing_a_job_that_is_not_running_is_rejected() {
+    let (_d, disp) = setup();
+    let ev = Event::job_finished("coder", "no-such-job", FinishStatus::Ok);
+    let p = disp.inbox().emit(&ev).unwrap();
+    let out = disp.handle(&p).unwrap();
+    assert!(matches!(out, Outcome::Rejected { ref reason, .. } if reason.contains("not running")));
+    assert!(disp.inbox().rejected_dir().join(ev.file_name()).exists());
+}
+
+#[test]
+fn a_finish_replayed_after_it_was_handled_is_rejected_and_changes_nothing() {
+    let (_d, disp) = setup();
+    let a = emit_spec(&disp);
+    disp.drain().unwrap();
+    disp.inbox()
+        .emit(&Event::job_finished("coder", &a, FinishStatus::Ok))
+        .unwrap();
+    disp.drain().unwrap();
+    let again = Event::job_finished("coder", &a, FinishStatus::Ok);
+    let p = disp.inbox().emit(&again).unwrap();
+    assert!(matches!(disp.handle(&p).unwrap(), Outcome::Rejected { .. }));
+    assert!(disp.lanes().load("coder").unwrap().running.is_empty());
+}
+
+#[test]
+fn job_events_naming_an_unknown_lane_or_a_bad_payload_are_rejected() {
+    let (_d, disp) = setup();
+    for ev in [
+        Event::job_finished("nope", "x", FinishStatus::Ok),
+        Event::new("job.queued", "t", json!({"lane": "nope", "event_id": "x"})).unwrap(),
+        Event::new("job.queued", "t", json!({"wrong": 1})).unwrap(),
+        Event::new(
+            "job.finished",
+            "t",
+            json!({"lane": "coder", "event_id": "x"}),
+        )
+        .unwrap(),
+    ] {
+        let p = disp.inbox().emit(&ev).unwrap();
+        assert!(
+            matches!(disp.handle(&p).unwrap(), Outcome::Rejected { .. }),
+            "{:?}",
+            ev.payload
+        );
+    }
+}
+
+#[test]
+fn job_kinds_belong_to_the_scheduler_even_if_a_route_would_match() {
+    let (_d, disp) = setup_with(1, "[[routes]]\nkind = \"*\"\nlane = \"coder\"\n");
+    let a = emit_spec(&disp);
+    disp.drain().unwrap();
+    disp.inbox()
+        .emit(&Event::job_finished("coder", &a, FinishStatus::Ok))
+        .unwrap();
+    disp.drain().unwrap();
+    // Had the catch-all captured job.finished, it would be queued as work.
+    let st = disp.lanes().load("coder").unwrap();
+    assert!(st.running.is_empty() && st.queued.is_empty(), "{st:?}");
+}
+
+#[test]
+fn reconcile_wakes_lanes_whose_jobs_were_left_waiting() {
+    // A restart (or a config change that adds slots) is itself an event:
+    // jobs still queued with a free slot get a job.queued each.
+    let (_d, disp) = setup();
+    let ev = Event::new("spec.saved", "t", json!({})).unwrap();
+    disp.lanes().enqueue("coder", &ev).unwrap(); // queued, but no job.queued was raised
+    assert!(disp.inbox().pending().unwrap().is_empty());
+    assert_eq!(disp.reconcile().unwrap(), 1);
+    disp.drain().unwrap();
+    assert_eq!(running_ids(&disp, "coder"), vec![ev.id]);
+    assert_eq!(
+        disp.reconcile().unwrap(),
+        0,
+        "nothing queued, nothing to wake"
+    );
 }

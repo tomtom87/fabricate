@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use fabricate_core::config::Config;
-use fabricate_core::dispatcher::{Dispatcher, Outcome};
+use fabricate_core::dispatcher::{Claim, Dispatcher, Outcome};
 use fabricate_core::event::Event;
 use fabricate_core::inbox::Inbox;
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -97,8 +97,28 @@ fn outcome_json(o: &Outcome) -> Option<Value> {
         Outcome::Rejected { file, reason } => Some(json!({
             "outcome": "rejected", "file": file, "reason": reason
         })),
+        Outcome::Scheduled { lane, claimed } => Some(json!({
+            "outcome": "scheduled", "lane": lane, "claimed": claims_json(claimed)
+        })),
+        Outcome::Finished {
+            lane,
+            event_id,
+            status,
+            claimed,
+        } => Some(json!({
+            "outcome": "finished", "lane": lane, "event_id": event_id,
+            "status": status, "claimed": claims_json(claimed)
+        })),
+        Outcome::Announced { kind } => Some(json!({ "outcome": "announced", "kind": kind })),
         Outcome::Gone => None,
     }
+}
+
+fn claims_json(claims: &[Claim]) -> Value {
+    claims
+        .iter()
+        .map(|c| json!({ "event_id": c.event_id, "slot": c.slot }))
+        .collect()
 }
 
 fn emit(cfg: &Config, args: &[String]) -> Res<()> {

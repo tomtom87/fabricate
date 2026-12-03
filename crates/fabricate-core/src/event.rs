@@ -5,6 +5,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::lanes::FinishStatus;
+
+/// A job was queued on a lane: the scheduler may have a claim to make.
+pub const JOB_QUEUED: &str = "job.queued";
+/// The scheduler gave a queued job a slot. Informational.
+pub const JOB_CLAIMED: &str = "job.claimed";
+/// Whatever ran a job reports that it ended, freeing its slot.
+pub const JOB_FINISHED: &str = "job.finished";
+
+/// Kinds owned by the scheduler. They are never routed to lanes.
+pub fn is_scheduler_kind(kind: &str) -> bool {
+    matches!(kind, JOB_QUEUED | JOB_CLAIMED | JOB_FINISHED)
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EventError {
     #[error("event kind `{0}` must be dot-separated lowercase segments like `spec.saved`")]
@@ -43,6 +57,33 @@ impl Event {
             payload,
             emitted_at_ms,
         })
+    }
+
+    pub fn job_queued(lane: &str, event_id: &str) -> Self {
+        Self::new(
+            JOB_QUEUED,
+            "dispatcher",
+            serde_json::json!({ "lane": lane, "event_id": event_id }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn job_claimed(lane: &str, event_id: &str, slot: u32) -> Self {
+        Self::new(
+            JOB_CLAIMED,
+            "scheduler",
+            serde_json::json!({ "lane": lane, "event_id": event_id, "slot": slot }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn job_finished(lane: &str, event_id: &str, status: FinishStatus) -> Self {
+        Self::new(
+            JOB_FINISHED,
+            "worker",
+            serde_json::json!({ "lane": lane, "event_id": event_id, "status": status }),
+        )
+        .expect("static kind is valid")
     }
 
     pub fn validate(&self) -> Result<(), EventError> {

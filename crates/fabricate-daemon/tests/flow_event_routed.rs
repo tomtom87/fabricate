@@ -50,11 +50,20 @@ fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("bad json {s:?}: {e}"))
 }
 
-fn coder_queue(cfg: &Path) -> Vec<serde_json::Value> {
+/// Event ids of the coder lane's jobs: (running, queued).
+fn coder_jobs(cfg: &Path) -> (Vec<String>, Vec<String>) {
     let state = json(&run(cfg, &["state"]));
     let lanes = state["lanes"].as_array().unwrap();
     let coder = lanes.iter().find(|l| l["lane"] == "coder").unwrap();
-    coder["queued"].as_array().unwrap().clone()
+    let ids = |key: &str| {
+        coder[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["event_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    (ids("running"), ids("queued"))
 }
 
 #[test]
@@ -66,25 +75,26 @@ fn f1_emit_drain_state() {
     ));
     let id = emitted["event_id"].as_str().unwrap().to_owned();
 
-    // Before drain: pending in the inbox, nothing queued.
+    // Before drain: pending in the inbox, no job anywhere.
     assert!(dir
         .path()
         .join(format!("state/inbox/events/event-{id}.json"))
         .exists());
-    assert!(coder_queue(&cfg).is_empty());
+    assert_eq!(coder_jobs(&cfg), (vec![], vec![]));
 
     let drained = run(&cfg, &["drain"]);
-    let lines: Vec<_> = drained.lines().map(json).collect();
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["outcome"], "routed");
-    assert_eq!(lines[0]["lane"], "coder");
-    assert_eq!(lines[0]["event_id"], id.as_str());
+    let routed: Vec<_> = drained
+        .lines()
+        .map(json)
+        .filter(|l| l["outcome"] == "routed")
+        .collect();
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0]["lane"], "coder");
+    assert_eq!(routed[0]["event_id"], id.as_str());
 
-    // After: the job is lane state, and the event is archived.
-    let q = coder_queue(&cfg);
-    assert_eq!(q.len(), 1);
-    assert_eq!(q[0]["event_id"], id.as_str());
-    assert_eq!(q[0]["kind"], "spec.saved");
+    // After: the job is lane state (the free slot took it), and the event
+    // is archived. F2 covers the scheduling in detail.
+    assert_eq!(coder_jobs(&cfg), (vec![id.clone()], vec![]));
     assert!(dir
         .path()
         .join(format!("state/inbox/processed/event-{id}.json"))
@@ -100,7 +110,7 @@ fn f1_unroutable_event_is_rejected_and_queues_nothing() {
         .to_owned();
     let out = json(&run(&cfg, &["drain"]));
     assert_eq!(out["outcome"], "rejected");
-    assert!(coder_queue(&cfg).is_empty());
+    assert_eq!(coder_jobs(&cfg), (vec![], vec![]));
     assert!(dir
         .path()
         .join(format!("state/inbox/rejected/event-{id}.json"))
@@ -146,29 +156,29 @@ fn f1_running_daemon_routes_on_the_filesystem_event() {
             }
         }
     });
-    let next = || {
-        json(
+    let next_where = |pred: &dyn Fn(&serde_json::Value) -> bool| loop {
+        let line = json(
             &rx.recv_timeout(std::time::Duration::from_secs(20))
                 .expect("daemon went quiet"),
-        )
+        );
+        if pred(&line) {
+            return line;
+        }
     };
 
-    let first = next();
-    assert_eq!(first["outcome"], "routed");
+    // The backlog is drained first, then the daemon says it is ready.
+    let first = next_where(&|l| l["outcome"] == "routed");
     assert_eq!(first["event_id"], early.as_str());
-    assert_eq!(next()["status"], "ready");
+    next_where(&|l| l["status"] == "ready");
 
     let live = json(&run(&cfg, &["emit", "spec.saved"]))["event_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let routed = next();
-    assert_eq!(routed["outcome"], "routed");
+    let routed = next_where(&|l| l["outcome"] == "routed");
     assert_eq!(routed["event_id"], live.as_str());
 
-    let ids: Vec<_> = coder_queue(&cfg)
-        .iter()
-        .map(|j| j["event_id"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(ids, vec![early, live]);
+    // One slot: the early job runs and the live one waits, in emit order.
+    next_where(&|l| l["outcome"] == "scheduled");
+    assert_eq!(coder_jobs(&cfg), (vec![early], vec![live]));
 }
