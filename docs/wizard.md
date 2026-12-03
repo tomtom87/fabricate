@@ -150,3 +150,22 @@ reason shows in `fabricated state` under `autonomy`.
 - A GPU benchmark; AMD and Intel GPUs on Linux (named by `lspci`, not counted).
 - Windows hardware detection (the benchmarks run, the OS-level numbers do not).
 - Measured tier thresholds. They are defaults until there is data.
+
+## Evidence: one real run (2026-12-03)
+
+A release build of `fabricated wizard` on the development box (a cloud VM,
+default benchmark sizes, no GPU), with the repo's own F1, F2, F4 and F5
+scenarios as `flow_commands`: **pass**, in about 2.6 seconds end to end.
+
+| | |
+|---|---|
+| CPU | 8 logical (8 physical) Xeon cores; one thread 655 Mops/s, all threads 4907 Mops/s |
+| RAM | 16 GB total, 13 GB available; copy 1602 MB/s over a 256 MB buffer |
+| Disk | ext4, 120 of 127 GB free; write 795 MB/s (fsynced), read 4413 MB/s (page cache), 58 823 small files/s |
+| GPU | `no GPU detected (nvidia-smi and system_profiler found none)` |
+| Tier | `cpu-only` (no GPU; the 15 GiB of RAM is also under `homelab`'s default 16 GiB) |
+| Coworktree | savings do not apply: the filesystem does not support reflinks (`cp` cannot clone), so plain `git worktree add` |
+| Flow check | 5 of 5 built-in runs passed; the 4 real F-scenarios passed |
+| Canary | 5 of 5 steps passed (open, code test first, merge hooks, dry-run pull request, close) |
+
+These are one machine's numbers, not limits.

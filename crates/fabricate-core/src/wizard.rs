@@ -221,11 +221,7 @@ fn advice_for(m: &MachineProfile) -> Advice {
         "git {}, filesystem {}, reflinks: {}",
         m.git_version.as_deref().unwrap_or("not found"),
         m.fs_type.as_deref().unwrap_or("unknown"),
-        match (m.reflink, &m.reflink_note) {
-            (true, _) => "yes".to_owned(),
-            (false, Some(n)) => format!("no ({n})"),
-            (false, None) => "no".to_owned(),
-        }
+        if m.reflink { "yes" } else { "no" }
     );
     if m.backend == Backend::Coworktree {
         Advice {

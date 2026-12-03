@@ -109,3 +109,17 @@ the slowest suite: about 3 minutes for 200 runs.
 |---|---|---|---|
 | Whole daemon suite (F1–F9) | `7cd32f0` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `7cd32f0` | 200 | **0** |
+
+## 2026-12-03: the hardware wizard under load (F10)
+
+After M3's CLI wizard landed, both suites were repeated on `f59d42c` (8 workers ×
+25 = 200). The daemon suite now includes F10 (`fabricated wizard`, and the
+daemon plus a `work wizard` process; real git, scratch repos, a canary
+through the coder harness and merge hooks into a local bare remote) as well
+as F1–F9. The core suite includes the hardware and wizard tests, whose
+benchmarks run on small workloads there.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F10) | `f59d42c` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `f59d42c` | 200 | **0** |
