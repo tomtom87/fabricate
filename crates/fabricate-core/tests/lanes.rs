@@ -226,3 +226,26 @@ fn state_files_from_before_slots_still_load() {
     let s = LaneStore::open(dir.path(), &lanes).unwrap();
     assert!(s.load("coder").unwrap().running.is_empty());
 }
+
+#[test]
+fn open_does_not_rewrite_lane_files_that_need_no_change() {
+    // `fabricated state` opens the store while the daemon may be writing it.
+    // A read-only open must not race the daemon with a rewrite.
+    let (dir, s) = store();
+    enqueue_n(&s, "coder", 1);
+    let p = dir.path().join("state/lanes/coder.json");
+    let marker = r#"{"lane":"coder","slots":1,"queued":[],"running":[]}"#; // compact on purpose
+    std::fs::write(&p, marker).unwrap();
+    let lanes = vec![
+        LaneConfig {
+            name: "coder".into(),
+            slots: 1,
+        },
+        LaneConfig {
+            name: "ci".into(),
+            slots: 2,
+        },
+    ];
+    LaneStore::open(dir.path(), &lanes).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), marker);
+}

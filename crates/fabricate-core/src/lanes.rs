@@ -114,19 +114,22 @@ impl LaneStore {
             lanes: lanes.to_vec(),
         };
         for lane in lanes {
-            let state = if store.path(&lane.name).exists() {
+            // Only write when something must change, so opening the store
+            // (e.g. `fabricated state`) never races the daemon's writes.
+            if store.path(&lane.name).exists() {
                 let mut s = store.load(&lane.name)?;
-                s.slots = lane.slots;
-                s
+                if s.slots != lane.slots {
+                    s.slots = lane.slots;
+                    store.save(&s)?;
+                }
             } else {
-                LaneState {
+                store.save(&LaneState {
                     lane: lane.name.clone(),
                     slots: lane.slots,
                     queued: Vec::new(),
                     running: Vec::new(),
-                }
-            };
-            store.save(&state)?;
+                })?;
+            }
         }
         Ok(store)
     }
