@@ -20,6 +20,7 @@ pub mod readiness;
 pub mod router;
 pub mod scaffold;
 pub mod secrets;
+pub mod sha256;
 pub mod spec;
 pub mod system1;
 pub mod tickets;
