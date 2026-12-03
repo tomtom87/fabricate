@@ -293,6 +293,29 @@ scenario where one is named.
 Implementation of the daemon and GUI is **out of scope for this foundation
 slice**. The slice ends when this plan is on `main`.
 
+### Status at a glance (2026-12-03)
+
+"Built (no GUI)" means the part that needs no GUI is done and flow-tested; the
+exit as written still needs the GUI. What each result does and does not show
+is on [proven.md](proven.md).
+
+| | Milestone | Status | Flow | Waiting on |
+|---|---|---|---|---|
+| M0 | Plan and skeleton | Done | | |
+| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md) | forge webhook source, control channel |
+| M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
+| M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
+| M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
+| M5 | Specs, plans, grill | Built | [F6](flow/F6-spec-plan-grill.md) | a planner; a real reviewer; forge issue source |
+| M6 | Coder harness, hooks, merge | Built, against a fake forge | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a real pull request |
+| M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
+| M8 | Floor view | **Not started** | | M2 |
+| M9 | Plant Manager | Built (no GUI) | [F13](flow/F13-plant-manager.md) | the review screen (M2); posting decisions to the forge (Tom) |
+| M10 | Gates and System 1 | Built (no GUI), adapter only | [F11](flow/F11-gates.md) | resolving from the GUI (M2); an engine (none is bundled) |
+| M11 | Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
+| M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | the app (M2, M8) |
+| | Outside watchdog (RULES §1) | Built | [F14](flow/F14-watchdog.md) | Windows |
+
 ### Phase 0 — Foundation
 
 **M0. Plan and skeleton (this slice).** README, this plan, [RULES.md](RULES.md),
@@ -495,6 +518,15 @@ description of what is proven. A new operator can install the app, run the
 wizard, onboard a repo, and complete one ticket from the GUI.
 **Exit:** that path is flow-tested on a supported machine. Public release
 is still a separate decision by Tom (§8), even after v1 is usable.
+**Status (2026-12-03):** the docs side that needs no GUI is built. The
+[quickstart](quickstart.md) takes a fresh clone to a ticket through spec lint,
+grill, code, gate and merge with the scripted coder, reviewer and forge, and a
+review packet and decision; it is run by `scripts/quickstart.sh` and the
+[F15](flow/F15-quickstart.md) flow, and was run by hand on a fresh clone.
+[proven.md](proven.md) says, per milestone and flow, what is proven, how and
+what is not. The watchdog also reports orders waiting in a lane with no worker
+running. Not built: the app, so the exit as written (a ticket completed from
+the GUI) is not met.
 
 ## 8. Open decisions for Tom
 

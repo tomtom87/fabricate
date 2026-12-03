@@ -1,0 +1,104 @@
+# What is proven, and what is not
+
+An account of what has been shown, how, and what has not. It claims no more
+than the tests and runs behind it, and each limit below is as real as each
+result. If this page and the code disagree, the code is right and this page is
+a bug.
+
+## The ground rules of the evidence
+
+- **One machine.** Every test and stress run so far was on one Linux box
+  (Debian 13, x86_64, 8 cores, ext4, git 2.47.3, Rust stable). Nothing has been
+  run on macOS or Windows, on a copy-on-write filesystem (btrfs, XFS, APFS), or
+  on another git version. The worker and watchdog code is Unix-only.
+- **No real model, no real forge.** Everywhere a coder, a plan reviewer, a
+  System 1 engine or GitHub would be, the tests (and the [quickstart](quickstart.md))
+  use a script. No real pull request has ever been opened, on this repository
+  or any other. The `gh` adapter is tested against a fake `gh` that I wrote to
+  accept the calls the adapter makes, so it proves the adapter does what I
+  think `gh` expects, not that real `gh` agrees.
+- **Fabricate has never driven a review CLI.** By design it does not run Claude,
+  Grok Build, Codex or Gemini. The Plant Manager is tested as far as the
+  packet, the briefing and the recorded decision. That the briefing is any
+  good for those tools is untested.
+- **Real processes, not mocks, for the flows.** The F-scenarios start the real
+  `fabricated` binary (the daemon, and `work` processes), use real git and real
+  worktrees and a local bare remote, and wait on events, not on time. The
+  scripts they run are the stand-ins above.
+- **The stress runs find races, not bugs in the design.** A "200 runs, 0
+  failures" line means the suite, run 200 times with 8 in parallel on that one
+  machine, did not flake. It is evidence against a race in the tests and the
+  code they reach. It is not evidence about other machines, other load, or
+  paths no test takes. They are recorded in [flow/stability.md](flow/stability.md).
+- **Counts** (at the time of writing): 328 tests in `fabricate-core`, 74 in
+  `fabricate-daemon` (the F-scenarios), 15 in `fabricate-watchdog`.
+  `cargo test --workspace` and `scripts/check.sh` are the truth, not this line.
+- **CI is not on.** The workflow is in [docs/ci/](ci/) and waits for a token
+  permission. Checks run locally through `scripts/check.sh` (format, clippy
+  with warnings denied, all tests).
+- **The no-timers rule** ([RULES.md](RULES.md) §1) is checked by a source scan
+  (`crates/fabricate-core/tests/no_timers.rs`) of every crate's `src/` that fails
+  on a known sleep, interval, timeout or poll call, with one named exception
+  (the stopwatch for the wizard's benchmarks). It catches those names, not
+  every way to wait. A scan is a guard, not a proof; the flows add that daemons and
+  workers do their work when an event arrives with nothing to wake them.
+- **Nothing is collected or sent.** There is no telemetry at all. What it
+  would collect, and whether it is on by default, is Tom's open decision.
+
+## By milestone
+
+| | Proven | How | Not proven, or not built |
+|---|---|---|---|
+| **M1** daemon core | Events land in an inbox by atomic rename, are validated, routed (exact kind, then longest glob) onto lanes with slots; jobs are claimed and finished; one writer of lane state; secrets are referenced, not stored | unit tests, [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md), the no-timers guard | a forge webhook source, a control channel; behaviour at large inboxes or long uptimes (nothing ran for days); power-loss durability (writes are atomic renames, no fsync story is tested) |
+| **M2** desktop shell | nothing | | not started: the GUI stack is not chosen (open decision) |
+| **M3** hardware wizard | `fabricated wizard` profiles CPU, RAM and disk with fixed work, detects a GPU through `nvidia-smi` or `system_profiler` output, runs the flow check and a canary through the real worktree, coder and merge code into a scratch remote, writes a pass or fail report | [F10](flow/F10-wizard.md), core tests with fake GPU tools | the wizard screen (M2); a GPU benchmark; AMD or Intel GPUs on Linux; Windows; the tier thresholds are defaults, not measured. Never run on a machine with a GPU |
+| **M4** worktrees | Opening a ticket makes a worktree on `fabricate/<ticket>`; closing removes it and keeps the branch; a dirty tree is refused; the backend (plain or `git-coworktree`) is chosen from git version and filesystem and recorded | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md), core probe tests | **`git-coworktree` has only been exercised through fake `git`, `cp` and `git-coworktree` scripts**, never the real tool, and never on a copy-on-write filesystem. The plain backend is the only real one run. No lane UI |
+| **M5** specs, plans, grill | Spec lint (one behaviour, one failing-first acceptance test, file limits, no timers); plan grill: static checks, size budget, a fresh reviewer process per round, revise in place, escalate after two failed rounds, blocked until re-spec; history kept in the plan | [F6](flow/F6-spec-plan-grill.md), core tests | the reviewer is a script. The file-count limits come from 322 runs on Thicket, a different project; they are not measured on Fabricate. No planner writes specs; no forge issue source |
+| **M6** coder, merge | An approved plan is coded in its worktree by a command: briefing, test first (the test must fail), end-of-task hooks, TDD hook; failures and rejections go back and are revised in place; after the budget it escalates; the merge stage commits only the spec's files, pushes without force and opens a pull request through the forge adapter; workers are separate processes that run on events | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md), core tests | **the coder is a script that writes one line of shell.** Whether a real coder CLI works with the briefing and hooks is untested. **No real pull request**: fake `gh`, local bare remote. GitHub only, through `gh`; no other forge; Fabricate does not merge the PR |
+| **M7** repo readiness | Greenfield scaffold (Python, Rust) into an empty directory, and an audit of an existing repo on a throwaway copy of HEAD: language, build, tests, lint, a TDD audit; autonomy stays off until the audit is ready | [F9](flow/F9-repo-readiness.md), core tests that build fixture projects (Python and a Rust crate) | other languages in a flow; mutation testing beyond emptying a file; no limit on benchmark timings (no measured data); no re-audit when the repo changes |
+| **M8** floor view | nothing | | not started: needs the GUI |
+| **M9** Plant Manager | A review packet (spec, plan, grill history, coder attempts, gate results, diff summary, test output) and a briefing are written per ticket and announced on a pull request or an escalation; `pm decide approve\|revise\|respec` records one decision per review and emits the routed event; a revise goes back to the coder and returns for review; a shareable briefing has no local paths | [F13](flow/F13-plant-manager.md), core tests | the GUI review screen (M2); no review CLI has ever read a briefing; **the decision is not posted to the forge** (it waits for Tom); redaction of paths is by replacing known prefixes, not a proof that nothing private is in a briefing (the spec and the diff are copied in as they are) |
+| **M10** gates, System 1 | A gate stage checks in order: configured commands, the acceptance test, spec conformance, blast radius, fail-closed LCOV coverage, System 1; each passes, fails or holds with a reason; failures go back to the coder; repeats escalate; a hold is resolved with `fabricated resolve` | [F11](flow/F11-gates.md), core tests | resolving from the GUI; **no System 1 engine is bundled or tested**, only the built-in rule-based adapter and the JSON protocol against a script; LCOV only; blast radius looks at changed files only |
+| **M11** recipes | One example recipe passes `recipe check`, `run` and `verify` on this machine; a tampered report, a failing recipe and a failed pin are caught | [F12](flow/F12-recipes.md), core tests | **verified on one machine, not "a clean machine"** (the exit asks for that); reports are sealed with a SHA-256 so they are tamper-evident, not signed or authenticated; no model-benchmark recipes; **telemetry not started** |
+| **M12** usable v1 | The no-GUI quickstart is run end to end from a fresh clone and by a flow test; the watchdog finds stuck orders and unserved lanes | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md), this page | the M12 exit is "install the app, run the wizard, onboard a repo, complete one ticket from the GUI". **There is no app.** What is done is the docs side that needs no GUI |
+
+## By flow scenario
+
+Each runs the real binary. "Stress" is the 200-run record in
+[flow/stability.md](flow/stability.md) (the commit it was taken on is there).
+
+| Flow | What it shows | Does not show |
+|---|---|---|
+| [F1](flow/F1-event-routed.md) | an emitted event is routed to a lane and seen as state; an unroutable event is rejected with a reason; a running daemon reacts to the filesystem event | a forge webhook, a remote source |
+| [F2](flow/F2-job-lifecycle.md) | a job is queued, claimed into a slot, finished, and the next one claimed, including with a live daemon on events alone | more than a few jobs at once; long runs |
+| [F3](flow/F3-single-writer.md) | a second writer is refused at once; a killed daemon leaves no stale lock; `state` is read-only | locking over a network filesystem (an OS file lock may not be honoured there) |
+| [F4](flow/F4-ticket-worktree.md) | opening a ticket makes a worktree with the chosen backend and records it; a relative or default config works | the real `git-coworktree` (fake tools only); a copy-on-write filesystem |
+| [F5](flow/F5-ticket-closed.md) | closing removes the worktree and keeps the branch; a dirty tree is refused | |
+| [F6](flow/F6-spec-plan-grill.md) | spec lint, a failed and revised grill round with history kept in the repo, escalation after two rounds, blocked until a re-spec, an oversized plan never sent | a real reviewer |
+| [F7](flow/F7-coder-hooks.md) | the coder harness and hooks, revise in place, escalation; a slow coder in its own process does not hold the factory | a real coder CLI |
+| [F8](flow/F8-merge-pr.md) | the merge hooks commit only the spec's files, push without force and open a pull request; rejections go back | a real GitHub; merging the PR; CI gates |
+| [F9](flow/F9-repo-readiness.md) | greenfield scaffold and existing-repo audit, with autonomy off until ready | languages beyond Python and Rust |
+| [F10](flow/F10-wizard.md) | the wizard's profile, flow check and canary, as a pass or fail report | a GPU machine; a measured tier |
+| [F11](flow/F11-gates.md) | the gate stage: pass, fail back to the coder, hold and resolve, escalate and block | a real System 1 engine; coverage other than LCOV |
+| [F12](flow/F12-recipes.md) | recipe check, run and verify on the example; a tampered report refused | a second machine; signed reports; telemetry |
+| [F13](flow/F13-plant-manager.md) | the review packet and briefing, decisions routed by config, a revise round trip, an escalation review | a review CLI reading it; posting to the forge |
+| [F14](flow/F14-watchdog.md) | a worker killed mid-order is found and its order requeued; a slow worker is reported and left alone; orders waiting with no worker running are reported | Windows; stopping a hung worker (it only reports an order that overruns, and never kills); starting workers |
+| [F15](flow/F15-quickstart.md) | the [quickstart](quickstart.md) runs from a fresh checkout to a recorded decision, and every command on the page is run by the script | the stand-ins it uses |
+
+## Things worth knowing that no flow shows
+
+- **A real model has never run in this factory.** The loop's shape (hooks,
+  retries, escalation, the review) is shown. Its yield on real work is not.
+- **Only one kind of ticket has gone through**: a one-line shell function.
+  Nothing says how it holds up on a large repository or a slow build.
+- **Concurrency is shown at small scale**: one slot per lane in the flows.
+  The lane and slot logic is unit tested with more than one slot.
+- **Recovery is shown for one failure**: a worker killed mid-order, and a
+  daemon killed (no stale lock). Other crashes, a full disk, a corrupt state
+  file, and clock changes are not exercised.
+- **The watchdog reports; it never kills, and never starts anything.** It
+  requeues only an order whose worker is shown dead, and a worker that cannot
+  be identified is left alone. A hung process is reported, not stopped.
+- **Security has had no review.** Secrets are referenced, not stored, and the
+  forge adapter's tests check a token is scrubbed from an error. Nothing has been audited, and a
+  coder script runs with the operator's own permissions.

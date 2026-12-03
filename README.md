@@ -17,6 +17,15 @@ headless API-billing loops.
 This repository is the start of that project: the plan, plus the first
 working piece, the event-driven daemon core (M1).
 
+## Start here
+
+- [**Quickstart (no GUI)**](docs/quickstart.md): a fresh clone to a ticket with
+  a review packet, using a scripted coder, reviewer and forge. Run it with
+  `scripts/quickstart.sh`.
+- [**What is proven, and what is not**](docs/proven.md): per milestone and
+  flow, with the limits.
+- [Milestone status](docs/PLAN.md#status-at-a-glance-2026-12-03).
+
 ## Status
 
 - **M0 (plan and skeleton): done.** The agreed plan is in
@@ -93,7 +102,9 @@ working piece, the event-driven daemon core (M1).
   whose worker process is gone (pid and start time recorded, so a reused pid is
   no alibi) or that ran past a threshold, writes `state/watchdog/report.json`,
   announces `watchdog.stuck`, and with `--requeue` puts a dead worker's order
-  back. It never kills a process and never requeues a slow-but-alive worker
+  back. It also reports a lane with orders waiting and no worker running
+  (`--pending-grace`). It never kills a process, starts none, and never requeues
+  a slow-but-alive worker
   ([docs/watchdog.md](docs/watchdog.md), [F14](docs/flow/F14-watchdog.md)).
 - **Recipes (M11): built; telemetry is not.** A recipe pins Fabricate, tools,
   models and config files by version or hash, names a hardware tier, and
@@ -151,7 +162,7 @@ Every command prints one JSON object per line.
 | Machine probes (git version, filesystem, reflink test, backend choice) | `crates/fabricate-core/src/probe.rs` |
 | Worktrees and ticket records (`state/tickets/`, `state/machine.json`) | `crates/fabricate-core/src/{worktree,tickets}.rs` |
 | Spec format and lint; plan grill and its history (`state/plans/`) | `crates/fabricate-core/src/{spec,grill}.rs`, [docs/specs.md](docs/specs.md) |
-| Flow scenarios F1–F6 (routed, jobs, single writer, ticket open, ticket close, spec → plan → grill) | [docs/flow/](docs/flow/) |
+| Flow scenarios F1–F15 (routed, jobs, single writer, ticket open and close, spec → plan → grill, coder, merge, readiness, wizard, gates, recipes, Plant Manager, watchdog, quickstart) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)
