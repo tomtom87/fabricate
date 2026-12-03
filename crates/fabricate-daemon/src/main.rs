@@ -10,6 +10,7 @@
 //! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
+//! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml run
 //! ```
 //!
@@ -30,12 +31,20 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
 //! wakes on filesystem events. `--drain` does what is waiting and exits.
 //! `lint` checks one spec file by hand, read-only.
+//!
+//! `wizard` is the hardware wizard (docs/wizard.md), CLI only: it emits
+//! `wizard.requested`, then runs the dispatcher and the `wizard` lane's
+//! worker until the events have run their course (`wizard.profiled`, then
+//! `wizard.verified`), prints each stage and a summary, and exits non-zero
+//! when the stability report is a fail. It takes the writer lock like
+//! `drain`; next to a running daemon, `emit wizard.requested` and a
+//! `work wizard` process do the same by events.
 //!
 //! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
@@ -59,7 +68,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,6 +108,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "probe" => probe(&cfg),
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
+        "wizard" => wizard(&cfg),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -269,6 +279,9 @@ fn state(cfg: &Config) -> Res<()> {
     let merges = fabricate_core::merge::MergeReader::new(&cfg.factory.state_root).list()?;
     let readiness =
         fabricate_core::readiness::ReadinessReader::new(&cfg.factory.state_root).list()?;
+    let wizard_state = fabricate_core::wizard::WizardReader::new(&cfg.factory.state_root)
+        .get()?
+        .map(|r| json!({ "latest": r.latest, "reports": r.history.len() }));
     let autonomy = match fabricate_core::readiness::autonomy(cfg) {
         fabricate_core::readiness::Autonomy::NotRequired => {
             json!({ "required": false, "state": "on" })
@@ -295,6 +308,7 @@ fn state(cfg: &Config) -> Res<()> {
         "code": code,
         "merges": merges,
         "readiness": readiness,
+        "wizard": wizard_state,
         "autonomy": autonomy,
         "work": work,
     }))
@@ -365,6 +379,69 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The hardware wizard, run by hand: emit `wizard.requested`, then let the
+/// dispatcher and the `wizard` lane's worker take it through
+/// `wizard.profiled` to `wizard.verified`. Event driven all the way; the
+/// loop ends when the worker has nothing left, not on a clock.
+fn wizard(cfg: &Config) -> Res<()> {
+    use fabricate_core::config::Stage;
+    let lane = cfg
+        .lanes
+        .iter()
+        .find(|l| l.stage == Some(Stage::Wizard))
+        .ok_or("no lane has `stage = \"wizard\"`; see examples/single-host/fabricate.toml")?
+        .name
+        .clone();
+    for kind in ["wizard.requested", "wizard.profiled"] {
+        if !cfg.routes.iter().any(|r| r.kind == kind && r.lane == lane) {
+            return Err(
+                format!("route `{kind}` to lane `{lane}` first; see docs/wizard.md").into(),
+            );
+        }
+    }
+    let d = Dispatcher::open(cfg).map_err(|e| {
+        format!("{e} (next to a running daemon, emit `wizard.requested` and run `work {lane}`)")
+    })?;
+    d.inbox()
+        .emit(&Event::new("wizard.requested", "cli", json!({}))?)?;
+    loop {
+        for o in d.drain()? {
+            if let Some(v) = outcome_json(&o) {
+                print(&v)?;
+            }
+        }
+        let ran = fabricate_core::worker::drain(cfg, &lane)?;
+        if ran.is_empty() {
+            break;
+        }
+        for r in ran {
+            print(&json!({
+                "outcome": "stage", "lane": r.lane, "event_id": r.event_id,
+                "stage": r.stage, "result": r.result, "detail": r.detail
+            }))?;
+        }
+    }
+    let rec = fabricate_core::wizard::WizardReader::new(&cfg.factory.state_root)
+        .get()?
+        .ok_or("the wizard did not reach `wizard.verified`; see the stage lines above")?;
+    let machine = MachineProfile::read(&cfg.factory.state_root)?;
+    let r = &rec.latest;
+    let pass = r.verdict == fabricate_core::wizard::Verdict::Pass;
+    print(&json!({
+        "wizard": if pass { "pass" } else { "fail" },
+        "tier": r.tier.as_ref().map(|t| &t.name),
+        "coworktree": r.coworktree,
+        "gpu": machine.as_ref().and_then(|m| m.hardware.as_ref()).map(|h| &h.gpu.note),
+        "reasons": r.reasons,
+        "report": fabricate_core::wizard::report_path(&cfg.factory.state_root),
+    }))?;
+    if pass {
+        Ok(())
+    } else {
+        Err(format!("the stability report is a fail: {}", r.reasons.join("; ")).into())
+    }
 }
 
 /// Read-only: probes this machine now. No lock, no files created.

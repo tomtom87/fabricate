@@ -117,6 +117,11 @@ fn dir(state_root: &Path) -> PathBuf {
     state_root.join("state").join("wizard")
 }
 
+/// `<state_root>/state/wizard/report.json`
+pub fn report_path(state_root: &Path) -> PathBuf {
+    dir(state_root).join("report.json")
+}
+
 /// Read-only view of the wizard's report. Takes no lock.
 #[derive(Debug, Clone)]
 pub struct WizardReader {
@@ -131,7 +136,7 @@ impl WizardReader {
     }
 
     pub fn get(&self) -> std::io::Result<Option<WizardRecord>> {
-        match fs::read_to_string(dir(&self.state_root).join("report.json")) {
+        match fs::read_to_string(report_path(&self.state_root)) {
             Ok(t) => serde_json::from_str(&t)
                 .map(Some)
                 .map_err(std::io::Error::other),
