@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use std::path::PathBuf;
 
-use crate::config::Config;
+use crate::config::{Config, Stage};
 use crate::event::{self, Event};
 use crate::inbox::{Inbox, InboxError};
 use crate::lanes::{FinishStatus, LaneError, LaneStore};
@@ -18,6 +18,7 @@ use crate::probe::{Backend, MachineProfile, ProbeInput};
 use crate::router::Router;
 use crate::tickets::{self, TicketError, TicketReader, TicketRecord};
 use crate::worktree::{self, WorktreeRequest, WorktreeTools};
+use serde_json::json;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
@@ -70,6 +71,17 @@ pub enum Outcome {
         branch: String,
         backend: Option<Backend>,
         removed: bool,
+    },
+    /// A claimed job on a lane with a built-in stage ran it. `result` is
+    /// the event kind it announced (`spec.linted`, `plan.approved`, ...),
+    /// or `error` when the stage could not run; the job is finished either
+    /// way, freeing the slot.
+    StageRan {
+        lane: String,
+        event_id: String,
+        stage: Stage,
+        result: String,
+        detail: serde_json::Value,
     },
     /// An informational scheduler event (`job.claimed`), archived.
     Announced { kind: String },
@@ -248,6 +260,7 @@ impl Dispatcher {
                     claimed,
                 })
             }
+            event::JOB_CLAIMED => self.handle_claimed(path, file, event),
             event::TICKET_OPENED => self.handle_ticket_opened(path, file, event),
             event::TICKET_CLOSED => self.handle_ticket_closed(path, file, event),
             _ => {
@@ -255,6 +268,162 @@ impl Dispatcher {
                 Ok(Outcome::Announced {
                     kind: event.kind.clone(),
                 })
+            }
+        }
+    }
+
+    /// A job took a slot. If its lane has a built-in stage, run it now: the
+    /// claim is the event that starts the work. The stage announces its
+    /// result as an event (routed on by `fabricate.toml`) and finishes the
+    /// job, which frees the slot for the next one.
+    fn handle_claimed(
+        &self,
+        path: &Path,
+        file: &str,
+        event: &Event,
+    ) -> Result<Outcome, DispatchError> {
+        #[derive(Deserialize)]
+        struct Claimed {
+            lane: String,
+            event_id: String,
+        }
+        let announced = |this: &Self| -> Result<Outcome, DispatchError> {
+            this.inbox.mark_processed(path)?;
+            Ok(Outcome::Announced {
+                kind: event.kind.clone(),
+            })
+        };
+        let Ok(c) = serde_json::from_value::<Claimed>(event.payload.clone()) else {
+            return self.reject(
+                path,
+                file,
+                "bad `job.claimed` payload (lane, event_id)".into(),
+            );
+        };
+        let Some(stage) = self
+            .cfg
+            .lanes
+            .iter()
+            .find(|l| l.name == c.lane)
+            .and_then(|l| l.stage)
+        else {
+            return announced(self);
+        };
+        // The job's own event was archived when it was routed.
+        let job_file = self
+            .inbox
+            .processed_dir()
+            .join(format!("event-{}.json", c.event_id));
+        let (result, detail, status) = match self.inbox.read(&job_file) {
+            Err(e) => (
+                "error".to_owned(),
+                json!({ "reason": format!("cannot read the job's event: {e}") }),
+                FinishStatus::Failed,
+            ),
+            Ok(job) => match self.run_stage(stage, &job) {
+                Ok((kind, payload)) => {
+                    self.inbox.emit(
+                        &Event::new(kind, "dispatcher", payload.clone()).expect("static kind"),
+                    )?;
+                    (kind.to_owned(), payload, FinishStatus::Ok)
+                }
+                Err(reason) => (
+                    "error".to_owned(),
+                    json!({ "reason": reason }),
+                    FinishStatus::Failed,
+                ),
+            },
+        };
+        self.inbox
+            .emit(&Event::job_finished(&c.lane, &c.event_id, status))?;
+        self.inbox.mark_processed(path)?;
+        Ok(Outcome::StageRan {
+            lane: c.lane,
+            event_id: c.event_id,
+            stage,
+            result,
+            detail,
+        })
+    }
+
+    /// Run a stage for the job's event. `Ok((kind, payload))` to announce,
+    /// or `Err(reason)` when it could not run.
+    fn run_stage(
+        &self,
+        stage: Stage,
+        job: &Event,
+    ) -> Result<(&'static str, serde_json::Value), String> {
+        let checkout = self
+            .cfg
+            .repo
+            .as_ref()
+            .and_then(|r| r.checkout.as_deref())
+            .ok_or("no `repo.checkout` is configured to read specs and plans from")?;
+        let arg = |key: &str| -> Result<String, String> {
+            job.payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("`{}` payload needs `{key}`", job.kind))
+        };
+        match stage {
+            Stage::SpecLint => {
+                let rel = arg("spec")?;
+                let p = crate::grill::repo_path(checkout, &rel)?;
+                let text = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("cannot read spec {rel}: {e}"))?;
+                let spec = crate::spec::Spec::parse(&text);
+                let findings = crate::spec::lint(&spec, &self.cfg.specs.limits());
+                let payload = json!({ "spec": rel, "name": spec.name, "findings": findings });
+                Ok((
+                    if findings.is_empty() {
+                        "spec.linted"
+                    } else {
+                        "spec.rejected"
+                    },
+                    payload,
+                ))
+            }
+            Stage::Grill => {
+                let rel = arg("plan")?;
+                let specs_dir = self.cfg.specs.dir();
+                let report = crate::grill::grill_plan(&crate::grill::GrillInput {
+                    checkout,
+                    state_root: &self.cfg.factory.state_root,
+                    specs_dir: &specs_dir,
+                    plan: &rel,
+                    event_id: &job.id,
+                    limits: self.cfg.specs.limits(),
+                    grill: &self.cfg.grill,
+                })
+                .map_err(|e| e.to_string())?;
+                let mut payload = json!({
+                    "plan": rel,
+                    "spec": report.record.spec,
+                    "name": report.record.name,
+                    "status": report.record.status,
+                    "failed_rounds": report.record.failed_rounds,
+                });
+                use crate::grill::Verdict as V;
+                match &report.verdict {
+                    V::Approved { round } => payload["round"] = json!(round),
+                    V::Revise { round, objections } => {
+                        payload["round"] = json!(round);
+                        payload["objections"] = json!(objections);
+                    }
+                    V::Escalated { rounds, objections } => {
+                        payload["rounds"] = json!(rounds);
+                        payload["objections"] = json!(objections);
+                    }
+                    V::Oversized { tokens, limit } => {
+                        payload["tokens"] = json!(tokens);
+                        payload["limit"] = json!(limit);
+                    }
+                    V::ReviewerFailed { reason } | V::Blocked { reason } => {
+                        payload["reason"] = json!(reason)
+                    }
+                }
+                Ok((report.verdict.kind(), payload))
             }
         }
     }

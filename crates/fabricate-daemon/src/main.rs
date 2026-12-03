@@ -8,6 +8,7 @@
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml probe
+//! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml run
 //! ```
 //!
@@ -27,6 +28,9 @@
 //! and the branch is left in the repository.
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
+//!
+//! A lane with a built-in `stage` (`spec-lint`, `grill`) runs it when one of
+//! its jobs is claimed; `lint` checks one spec file by hand, read-only.
 //!
 //! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
@@ -50,7 +54,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,6 +92,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "drain" => drain(&cfg),
         "state" => state(&cfg),
         "probe" => probe(&cfg),
+        "lint" => lint_spec(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -156,6 +161,16 @@ fn outcome_json(o: &Outcome) -> Option<Value> {
         } => Some(json!({
             "outcome": "ticket_closed", "ticket": ticket, "path": path, "branch": branch,
             "backend": backend, "removed": removed
+        })),
+        Outcome::StageRan {
+            lane,
+            event_id,
+            stage,
+            result,
+            detail,
+        } => Some(json!({
+            "outcome": "stage", "lane": lane, "event_id": event_id, "stage": stage,
+            "result": result, "detail": detail
         })),
         Outcome::Announced { kind } => Some(json!({ "outcome": "announced", "kind": kind })),
         Outcome::Gone => None,
@@ -245,12 +260,33 @@ fn state(cfg: &Config) -> Res<()> {
     let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes);
     let tickets = TicketReader::new(&cfg.factory.state_root).list()?;
     let machine = MachineProfile::read(&cfg.factory.state_root)?;
+    let plans = fabricate_core::grill::PlanReader::new(&cfg.factory.state_root).list()?;
     print(&json!({
         "factory": cfg.factory.name,
         "lanes": lanes.snapshot()?,
         "tickets": tickets,
         "machine": machine,
+        "plans": plans,
     }))
+}
+
+/// Read-only: lint one spec file with the configured limits. Prints each
+/// finding as a JSON line; exits non-zero when there are any.
+fn lint_spec(cfg: &Config, args: &[String]) -> Res<()> {
+    let [path] = args else {
+        return Err(USAGE.into());
+    };
+    let text = std::fs::read_to_string(path)?;
+    let spec = fabricate_core::spec::Spec::parse(&text);
+    let findings = fabricate_core::spec::lint(&spec, &cfg.specs.limits());
+    for f in &findings {
+        print(&json!({ "rule": f.rule, "message": f.message }))?;
+    }
+    if findings.is_empty() {
+        print(&json!({ "spec": path, "clean": true }))
+    } else {
+        Err(format!("{path}: {} finding(s)", findings.len()).into())
+    }
 }
 
 /// Read-only: probes this machine now. No lock, no files created.
