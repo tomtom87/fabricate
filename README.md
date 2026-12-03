@@ -34,6 +34,13 @@ working piece, the event-driven daemon core (M1).
   a dirty tree is refused and the branch is kept. The probes are the first
   pieces of M3; the wizard (benchmarks, stability report) and the lane UI
   are not built.
+- **Specs, plans and grill (M5, core): built.** A spec lint enforces one
+  behaviour, one failing-first acceptance test, the measured file limits and
+  wiring as its own spec; a plan is grilled against the real checkout and
+  then by a fresh reviewer per round, revised in place with its objections
+  kept, and escalated after two failed rounds. Oversized plans are reported,
+  not sent. All on events ([docs/specs.md](docs/specs.md),
+  [F6](docs/flow/F6-spec-plan-grill.md)).
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -61,6 +68,7 @@ $B --config $C drain      # frees the slot and claims the next waiting job
 $B --config $C probe      # git version, filesystem, reflink test, and the worktree backend it would use (read-only)
 $B --config $C open T-1   # ticket.opened; drain (or run) makes a worktree for T-1 on branch fabricate/T-1
                           # (set repo.checkout in the config to a local clone first)
+$B --config $C lint specs/x.md   # check a spec against the format and size limits (read-only)
 $B --config $C close T-1  # ticket.closed; drain (or run) removes the worktree and keeps the branch
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
                           # (run and drain take the single-writer lock; emit, finish, state do not)
@@ -78,7 +86,8 @@ Every command prints one JSON object per line.
 | Daemon and CLI (`fabricated`; filesystem events, no polling) | `crates/fabricate-daemon/src/main.rs` |
 | Machine probes (git version, filesystem, reflink test, backend choice) | `crates/fabricate-core/src/probe.rs` |
 | Worktrees and ticket records (`state/tickets/`, `state/machine.json`) | `crates/fabricate-core/src/{worktree,tickets}.rs` |
-| Flow scenarios F1–F5 (routed, jobs, single writer, ticket open, ticket close) | [docs/flow/](docs/flow/) |
+| Spec format and lint; plan grill and its history (`state/plans/`) | `crates/fabricate-core/src/{spec,grill}.rs`, [docs/specs.md](docs/specs.md) |
+| Flow scenarios F1–F6 (routed, jobs, single writer, ticket open, ticket close, spec → plan → grill) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)

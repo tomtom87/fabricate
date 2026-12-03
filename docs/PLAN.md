@@ -350,6 +350,16 @@ wizard, M2).
 kept and revised.
 **Exit:** a sample ticket goes issue → spec → plan → grill pass or fail,
 with history preserved in the repo.
+**Status (2026-12-03):** core built, covered by [F6](flow/F6-spec-plan-grill.md);
+format and rules in [specs.md](specs.md). Spec lint (one behaviour, one
+failing-first acceptance test, ≤2 code and ≤7 listed files from the measured
+data, wiring as its own tiny spec, no timers); plan grill (static checks
+against the checkout, size budget, a fresh reviewer process per round,
+revise in place with objections kept in the plan and `state/plans/`,
+escalation after two failed rounds, blocked until a re-spec); stages run on
+`job.claimed`. Not built: a planner that writes specs and plans, committing
+the history (M6 harness and steward), a forge issue source, and a real
+reviewer wired in (it is configuration; the flow uses a fake).
 
 **M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
 hooks, merge hooks. A failed spec check returns for re-spec, not a retry
