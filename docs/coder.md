@@ -65,7 +65,10 @@ The coder only runs once the repo's last readiness audit is ready
 | `code.blocked` | an escalated ticket comes back with the same spec | `reason` |
 
 `code.rejected` (from a reviewer, with `ticket`, `plan`, `reason`) counts as
-a failure and routes back to the coder like `code.failed`.
+a failure and routes back to the coder like `code.failed`. So does
+`gate.failed` from the gate stage ([gates.md](gates.md)): it is kept as a
+rejection at stage `gate`, and the next brief says it "failed at the gate"
+with the gate's reasons.
 
 ## Revise in place, never discard
 

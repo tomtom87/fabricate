@@ -48,6 +48,22 @@ name = "your-repo"
 # canary = true
 # require_verified = false
 
+# Optional. Gates (docs/gates.md) for a lane with stage = "gate". Without
+# checks listed: acceptance, spec-conformance and blast-radius.
+# [gates]
+# max_failures = 2
+# [[gates.checks]]
+# name = "tests"
+# kind = "command"
+# command = ["cargo", "test", "-q"]
+# [[gates.checks]]
+# kind = "system1"
+#
+# System 1 (docs/system1.md): adapter only, no model bundled.
+# [system1]
+# adapter = "rules"          # or "command" with command = ["/path/to/local-engine"]
+# hold_paths = [".github/"]
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"

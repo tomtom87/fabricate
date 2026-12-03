@@ -70,6 +70,15 @@ working piece, the event-driven daemon core (M1).
   (`wizard.requested` → `wizard.profiled` → `wizard.verified`). The wizard
   screen waits for the GUI ([docs/wizard.md](docs/wizard.md),
   [F10](docs/flow/F10-wizard.md)).
+- **Gates and System 1 (M10, no GUI): built.** A `gate` stage runs a
+  configurable list of checks on a coded change or a pull request (tests,
+  lint, acceptance test, spec conformance, blast radius, fail-closed
+  coverage, System 1) and announces `gate.passed`, `gate.failed` (back to the
+  coder), `gate.held` (resolved with `fabricated resolve`) or, after repeated
+  failures, `gate.escalated` for re-spec. System 1 is an adapter interface
+  with a rule-based adapter and a JSON command adapter for a local engine; no
+  model is bundled ([docs/gates.md](docs/gates.md),
+  [docs/system1.md](docs/system1.md), [F11](docs/flow/F11-gates.md)).
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -129,8 +138,8 @@ Every command prints one JSON object per line.
 - A repo readiness gate before autonomy is turned on.
 - `git-coworktree` as the default worktree command, with a fallback to plain
   `git worktree add` when the disk or git version cannot do copy-on-write.
-- First-class gates, including support for a local-hosted Jev-style System 1
-  engine.
+- Holding and releasing gated changes from the GUI (gates and the System 1
+  adapter are built, see above).
 - A community `recipes/` directory of machine-verifiable setups.
 
 See the [milestone plan](docs/PLAN.md#7-milestone-plan) for the path from

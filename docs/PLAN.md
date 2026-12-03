@@ -434,6 +434,24 @@ required metered API key for those providers.
 local-hosted Jev-style System 1 engine. Blast-radius checks, fail-closed
 coverage, anti-spiral re-verification.
 **Exit:** a change can be held at a gate and resolved from the GUI.
+**Status (2026-12-03):** the parts that need no GUI are built and
+demonstrated by [F11](flow/F11-gates.md); design in [gates.md](gates.md) and
+[system1.md](system1.md). The `gate` stage runs in a worker on `code.done`,
+`pr.opened`, `pr.updated` or `gate.requested`: a configurable, ordered list
+of checks (commands for tests and lint, the acceptance test, spec
+conformance, blast radius with the RULES §5 limits as defaults and denied
+paths, fail-closed LCOV coverage of changed code files, and System 1), each
+pass, fail or hold with a reason. It announces `gate.passed`, `gate.failed`
+(back to the coder, which revises with the reasons), `gate.held`, or after
+`max_failures` on one spec `gate.escalated` for re-spec, then `gate.blocked`
+until the spec changes (anti-spiral). A held change is resolved by a
+`gate.resolve` event (`fabricated resolve <ticket> pass|fail`), which is what
+the GUI will emit. System 1 is adapter-only, per the open decision (§8): a
+`System1` interface, a built-in rule-based adapter, and a `command` adapter
+that speaks a JSON protocol to any local engine; no model is bundled. Not
+built: resolving from the GUI (M2), a bundled engine, coverage formats other
+than LCOV, blast radius beyond the changed files, and System 1 outside the
+gate.
 
 ### Phase 4 — Community and usable v1
 
