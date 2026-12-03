@@ -102,6 +102,9 @@ checkout = "{co}"
 root = "{root}/worktrees"
 backend = "plain"
 
+[readiness]
+require_ready = false
+
 [coder]
 command = ["{coder}"]
 test = ["sh", "{{file}}", "{{test}}"]

@@ -54,6 +54,8 @@ pub struct Config {
     pub hooks: HooksConfig,
     #[serde(default)]
     pub merge: MergeConfig,
+    #[serde(default)]
+    pub readiness: ReadinessConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -162,6 +164,12 @@ pub enum Stage {
     /// `pr.opened` or `pr.updated`; `code.rejected` (back to the coder) or
     /// `merge.failed` when it cannot.
     Merge,
+    /// `repo.audit` / `repo.scaffolded` -> audit the repo (build, tests,
+    /// lint, smoke, benchmarks, TDD audit) -> `repo.ready` or
+    /// `repo.not_ready`; `repo.scaffold` -> lay out a new repo ->
+    /// `repo.scaffolded`. Autonomy (the code and merge stages) stays off
+    /// until the last audit is ready.
+    Readiness,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -403,5 +411,58 @@ impl MergeConfig {
     }
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("main")
+    }
+}
+
+/// The repo readiness gate (docs/readiness.md). Every command is a program
+/// and its arguments, run in a throwaway copy of the repo's HEAD. A command
+/// set here beats one in the repo's `.fabricate/readiness.toml`, which beats
+/// detection.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessConfig {
+    /// Autonomy (coding and merging) waits for a ready audit. Default true.
+    #[serde(default)]
+    pub require_ready: Option<bool>,
+    /// A missing or failing lint blocks readiness. Default true: the
+    /// coder's end-of-task hook needs one.
+    #[serde(default)]
+    pub require_lint: Option<bool>,
+    /// Name the language instead of detecting it.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub build: Vec<String>,
+    #[serde(default)]
+    pub test: Vec<String>,
+    #[serde(default)]
+    pub lint: Vec<String>,
+    /// Extra commands that must exit 0 after the build, for example the app
+    /// started with `--help`.
+    #[serde(default)]
+    pub smoke: Vec<Vec<String>>,
+    /// Source files the TDD audit breaks to see whether the tests notice.
+    /// Default 3, the largest ones.
+    #[serde(default)]
+    pub max_probes: Option<usize>,
+    /// Share of probed files whose breakage the tests must catch. Default
+    /// 50. A Fabricate default, not a measured limit (RULES.md §5 measures
+    /// spec size only).
+    #[serde(default)]
+    pub min_caught_percent: Option<u32>,
+}
+
+impl ReadinessConfig {
+    pub fn require_ready(&self) -> bool {
+        self.require_ready.unwrap_or(true)
+    }
+    pub fn require_lint(&self) -> bool {
+        self.require_lint.unwrap_or(true)
+    }
+    pub fn max_probes(&self) -> usize {
+        self.max_probes.unwrap_or(3)
+    }
+    pub fn min_caught_percent(&self) -> u32 {
+        self.min_caught_percent.unwrap_or(50).min(100)
     }
 }

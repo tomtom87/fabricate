@@ -16,6 +16,12 @@ const FORBIDDEN: &[&str] = &[
     "poll_interval",
 ];
 
+/// The one stopwatch: `bench::measure` times a run for the readiness
+/// report. It may read `Instant::now`; nothing else, anywhere, may.
+fn allowed(file: &Path, pat: &str) -> bool {
+    pat == "Instant::now" && file.ends_with("fabricate-core/src/bench.rs")
+}
+
 fn violations(text: &str) -> Vec<(usize, &'static str)> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -71,6 +77,9 @@ fn factory_sources_have_no_timers() {
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
         for (line, pat) in violations(&text) {
+            if allowed(f, pat) {
+                continue;
+            }
             bad.push(format!("{}:{line}: `{pat}`", f.display()));
         }
     }
@@ -79,4 +88,24 @@ fn factory_sources_have_no_timers() {
         "timers are not allowed in factory code (docs/RULES.md §1). Name the event instead:\n{}",
         bad.join("\n")
     );
+}
+
+#[test]
+fn the_stopwatch_exception_is_narrow() {
+    assert!(allowed(
+        Path::new("crates/fabricate-core/src/bench.rs"),
+        "Instant::now"
+    ));
+    assert!(!allowed(
+        Path::new("crates/fabricate-core/src/worker.rs"),
+        "Instant::now"
+    ));
+    assert!(!allowed(
+        Path::new("crates/fabricate-core/src/bench.rs"),
+        "thread::sleep"
+    ));
+    assert!(!allowed(
+        Path::new("crates/fabricate-core/src/bench.rs"),
+        "recv_timeout"
+    ));
 }

@@ -2,6 +2,7 @@
 //! contract, routing and lanes. Event-driven; no timers (docs/RULES.md §1).
 
 mod atomic;
+pub mod bench;
 pub mod coder;
 pub mod config;
 pub mod dispatcher;
@@ -13,7 +14,9 @@ pub mod lanes;
 pub mod lock;
 pub mod merge;
 pub mod probe;
+pub mod readiness;
 pub mod router;
+pub mod scaffold;
 pub mod secrets;
 pub mod spec;
 pub mod tickets;

@@ -209,6 +209,26 @@ pub fn run_stage(
             .map(str::to_owned)
             .ok_or_else(|| format!("`{}` payload needs `{key}`", job.kind))
     };
+    // Autonomy waits on readiness (RULES.md §11): coding and merging change
+    // the repo, so they only run once the last audit was ready.
+    if matches!(stage, Stage::Code | Stage::Merge) {
+        if let crate::readiness::Autonomy::Off { reason } = crate::readiness::autonomy(cfg) {
+            let kind = if stage == Stage::Code {
+                "code.blocked"
+            } else {
+                "merge.blocked"
+            };
+            return Ok((
+                kind,
+                json!({
+                    "stage": "readiness",
+                    "plan": job.payload.get("plan"),
+                    "ticket": job.payload.get("ticket"),
+                    "reason": format!("autonomy is off: {reason}"),
+                }),
+            ));
+        }
+    }
     match stage {
         Stage::SpecLint => {
             let rel = arg("spec")?;
@@ -268,6 +288,7 @@ pub fn run_stage(
             }
             Ok((report.verdict.kind(), payload))
         }
+        Stage::Readiness => crate::readiness::run(cfg, job),
         Stage::Merge => {
             let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
             crate::merge::merge(cfg, job, &*forge)

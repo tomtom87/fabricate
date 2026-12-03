@@ -121,7 +121,7 @@ fn looks_like_path(p: &str) -> bool {
             .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
-const CODE_EXTS: &[&str] = &[
+pub(crate) const CODE_EXTS: &[&str] = &[
     "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "go", "sh", "rb", "java", "kt", "swift", "c",
     "cc", "cpp", "h", "hpp", "cs", "php",
 ];
