@@ -46,3 +46,13 @@ fixtures fixed earlier the same day).
 |---|---|---|---|
 | Whole daemon suite (F1, F2, F3, F4) | `f9feee1` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `f9feee1` | 200 | **0** |
+
+## 2026-12-03: ticket close under load (F5)
+
+After ticket-close landed, both suites were repeated on `185561f`
+(8 workers × 25 = 200). The daemon suite now includes F5 as well as F1–F4.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F5) | `185561f` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `185561f` | 200 | **0** |
