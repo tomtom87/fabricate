@@ -131,6 +131,26 @@ pub struct ToolsConfig {
 }
 
 impl ToolsConfig {
+    /// A tool given as a relative path (it has a `/`) is relative to
+    /// `base`; a bare name is left for `PATH`.
+    fn resolve(&mut self, base: &Path) {
+        for t in [
+            &mut self.git,
+            &mut self.coworktree,
+            &mut self.cp,
+            &mut self.gh,
+            &mut self.nvidia_smi,
+            &mut self.lspci,
+            &mut self.system_profiler,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if t.contains('/') && Path::new(t.as_str()).is_relative() {
+                *t = base.join(t.as_str()).to_string_lossy().into_owned();
+            }
+        }
+    }
     pub fn git(&self) -> &str {
         self.git.as_deref().unwrap_or("git")
     }
@@ -342,6 +362,7 @@ impl Config {
         if let Some(t) = self.plant_manager.template.as_mut() {
             abs(t);
         }
+        self.tools.resolve(base);
         // A reviewer or coder given as a relative path (not a bare name on
         // PATH).
         for cmd in [

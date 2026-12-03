@@ -103,3 +103,16 @@ fn absolute_paths_and_the_default_root_are_left_alone() {
     dflt.resolve_paths(Path::new("/etc/fab"));
     assert_eq!(dflt.worktrees_root(), Path::new("/etc/fab/state/worktrees"));
 }
+
+#[test]
+fn a_tool_given_as_a_relative_path_resolves_against_the_config_directory() {
+    let mut cfg = Config::from_toml_str(&format!(
+        "{BASE}\n[tools]\ngh = \"tools/gh\"\ngit = \"git\"\ncp = \"/bin/cp\"\n"
+    ))
+    .unwrap();
+    cfg.resolve_paths(Path::new("/etc/fab"));
+    // A path is made absolute; a bare name still means "look on PATH".
+    assert_eq!(cfg.tools.gh(), "/etc/fab/tools/gh");
+    assert_eq!(cfg.tools.git(), "git");
+    assert_eq!(cfg.tools.cp(), "/bin/cp");
+}

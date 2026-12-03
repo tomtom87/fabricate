@@ -171,10 +171,10 @@ fn real_main(args: &[String]) -> Res<()> {
 /// are relative to the config file.
 fn load_config(path: &Path) -> Res<Config> {
     let mut cfg = Config::load(path)?;
-    let base = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    // Absolute, so a config named by a relative path (or by default, as
+    // ./fabricate.toml) gives absolute state, checkout and worktree paths.
+    let abs = std::path::absolute(path)?;
+    let base = abs.parent().unwrap_or(Path::new("/"));
     cfg.resolve_paths(base);
     Ok(cfg)
 }

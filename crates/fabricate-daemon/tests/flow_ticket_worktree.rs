@@ -216,3 +216,28 @@ fn f4_on_this_machine_with_its_real_tools_the_ticket_and_the_probe_agree() {
     assert!(git(&dir.path().join("checkout"), &["worktree", "list"]).contains("T-7"));
     assert_eq!(state(&cfg)["machine"]["backend"], p["backend"]);
 }
+
+#[test]
+fn f4_the_default_config_in_the_current_directory_works() {
+    // `fabricated open T-1` with no --config reads ./fabricate.toml: its
+    // relative paths must still come out absolute (the quickstart's way in).
+    let (dir, _cfg) = rig(None);
+    let go = |args: &[&str]| {
+        let out = std::process::Command::new(BIN)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    go(&["open", "T-1"]);
+    let out = go(&["drain"]);
+    assert!(out.contains("ticket_opened"), "{out}");
+    assert!(dir.path().join("wt/T-1/README").is_file());
+    // And an explicit relative --config does the same.
+    go(&["--config", "fabricate.toml", "open", "T-2"]);
+    let out = go(&["--config", "./fabricate.toml", "drain"]);
+    assert!(out.contains("ticket_opened"), "{out}");
+    assert!(dir.path().join("wt/T-2/README").is_file());
+}
