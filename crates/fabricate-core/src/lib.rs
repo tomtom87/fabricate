@@ -1,7 +1,7 @@
 //! Fabricate core: config, secrets by reference, events, the inbox
 //! contract, routing and lanes. Event-driven; no timers (docs/RULES.md §1).
 
-mod atomic;
+pub mod atomic;
 pub mod bench;
 pub mod coder;
 pub mod config;

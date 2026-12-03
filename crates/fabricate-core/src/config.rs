@@ -64,6 +64,8 @@ pub struct Config {
     pub system1: System1Config,
     #[serde(default)]
     pub plant_manager: PlantManagerConfig,
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -686,6 +688,23 @@ impl GateCheck {
 }
 
 /// System 1 (docs/system1.md): the fast local classifier or decision engine
+/// Settings for `fabricated watchdog` (docs/watchdog.md), the outside check
+/// an external health check runs. Nothing in the factory core reads this.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchdogConfig {
+    /// Flag a work order that has been active longer than this many seconds
+    /// (a hung build or reviewer). Default 7200; 0 turns the check off.
+    #[serde(default)]
+    pub max_active_secs: Option<u64>,
+}
+
+impl WatchdogConfig {
+    pub fn max_active_secs(&self) -> u64 {
+        self.max_active_secs.unwrap_or(7200)
+    }
+}
+
 /// The Plant Manager (docs/plant-manager.md): review packets and the
 /// briefing the operator hands to their own CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]

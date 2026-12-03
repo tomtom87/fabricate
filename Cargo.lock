@@ -46,7 +46,18 @@ name = "fabricate-daemon"
 version = "0.0.1"
 dependencies = [
  "fabricate-core",
+ "fabricate-watchdog",
  "notify",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "fabricate-watchdog"
+version = "0.0.1"
+dependencies = [
+ "fabricate-core",
  "serde",
  "serde_json",
  "tempfile",

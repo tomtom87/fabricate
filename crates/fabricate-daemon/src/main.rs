@@ -16,6 +16,7 @@
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
 //! fabricated --config fabricate.toml pm brief <ticket>
 //! fabricated pm template
+//! fabricated --config fabricate.toml watchdog [--requeue] [--max-age SECS]
 //! fabricated recipe check <recipe>
 //! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
 //! fabricated recipe verify <recipe> <report.json>
@@ -64,6 +65,16 @@
 //! `pm.approved`, `pm.revise` or `pm.respec`, and `pm template` prints the
 //! built-in briefing template. None of them take the writer lock.
 //!
+//! `watchdog` (docs/watchdog.md) is the outside check for stuck work, for an
+//! external health check (systemd timer, cron) to run. The core has no
+//! timers; this is the allowed exception (RULES §1). It reports work orders
+//! whose worker process died, and orders active longer than `--max-age`
+//! seconds (default `[watchdog] max_active_secs`, 7200), writes
+//! `state/watchdog/report.json` and announces `watchdog.stuck`. With
+//! `--requeue` it puts a dead worker's order back; it never kills a process
+//! and never requeues an order whose worker is alive. Exits non-zero while
+//! something stuck remains. No writer lock.
+//!
 //! `recipe` (docs/recipes.md) works on a recipe, a pinned, machine-verifiable
 //! setup with a benchmark and canary. `check` confirms the schema and every
 //! pin and lists the commands the recipe would run. `run` runs it in a
@@ -97,7 +108,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -148,6 +159,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "wizard" => wizard(&cfg),
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
+        "watchdog" => watchdog(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -349,6 +361,7 @@ fn state(cfg: &Config) -> Res<()> {
         "readiness": readiness,
         "wizard": wizard_state,
         "gates": fabricate_core::gate::GateReader::new(&cfg.factory.state_root).list()?,
+        "watchdog": fabricate_watchdog::read_report(&cfg.factory.state_root)?,
         "plant_manager": fabricate_core::pm::PmReader::new(&cfg.factory.state_root).list()?,
         "autonomy": autonomy,
         "work": work,
@@ -448,6 +461,47 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     )?;
     let path = Inbox::open(&cfg.factory.state_root)?.emit(&event)?;
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
+/// The outside watchdog (docs/watchdog.md): one check, then exit.
+fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
+    let (mut requeue, mut max) = (false, cfg.watchdog.max_active_secs());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--requeue" => requeue = true,
+            "--max-age" => {
+                max = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--max-age needs a number of seconds (0 turns the age check off)")?;
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let report = fabricate_watchdog::check(
+        &cfg.factory.state_root,
+        &fabricate_watchdog::Options {
+            max_active_secs: Some(max),
+            requeue,
+            now: std::time::SystemTime::now(),
+        },
+    )?;
+    for s in &report.stuck {
+        print(&serde_json::to_value(s)?)?;
+    }
+    let left = report.stuck.iter().filter(|s| !s.requeued).count();
+    print(&json!({
+        "watchdog": if left == 0 { "ok" } else { "stuck" },
+        "active": report.active, "stuck": report.stuck.len(),
+        "requeued": report.requeued, "announced": report.announced,
+        "report": fabricate_watchdog::report_path(&cfg.factory.state_root),
+    }))?;
+    if left == 0 {
+        Ok(())
+    } else {
+        Err(format!("{left} work order(s) are stuck; see the report").into())
+    }
 }
 
 /// The Plant Manager's CLI end: print a briefing, record a decision. No lock.

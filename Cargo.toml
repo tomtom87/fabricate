@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fabricate-core", "crates/fabricate-daemon"]
+members = ["crates/fabricate-core", "crates/fabricate-daemon", "crates/fabricate-watchdog"]
 
 [workspace.package]
 version = "0.0.1"

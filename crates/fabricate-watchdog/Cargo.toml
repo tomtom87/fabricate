@@ -1,0 +1,20 @@
+[package]
+name = "fabricate-watchdog"
+description = "Outside watchdog for stuck Fabricate work orders (docs/watchdog.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fabricate-core = { path = "../fabricate-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
