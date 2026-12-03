@@ -11,6 +11,7 @@
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml wizard
+//! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
 //! ```
 //!
@@ -31,12 +32,16 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
 //! wakes on filesystem events. `--drain` does what is waiting and exits.
 //! `lint` checks one spec file by hand, read-only.
+//!
+//! `resolve` releases (`pass`) or fails a change held at the gate
+//! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
+//! like any other event. It takes no lock.
 //!
 //! `wizard` is the hardware wizard (docs/wizard.md), CLI only: it emits
 //! `wizard.requested`, then runs the dispatcher and the `wizard` lane's
@@ -68,7 +73,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | resolve <ticket> pass|fail [--reason R] [--by NAME] | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -109,6 +114,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
         "wizard" => wizard(&cfg),
+        "resolve" => resolve(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -309,6 +315,7 @@ fn state(cfg: &Config) -> Res<()> {
         "merges": merges,
         "readiness": readiness,
         "wizard": wizard_state,
+        "gates": fabricate_core::gate::GateReader::new(&cfg.factory.state_root).list()?,
         "autonomy": autonomy,
         "work": work,
     }))
@@ -379,6 +386,34 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// Resolve a change held at the gate, by an event. No lock.
+fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
+    let (ticket, rest) = args.split_first().ok_or(USAGE)?;
+    let (decision, mut rest) = rest.split_first().ok_or(USAGE)?;
+    if decision != "pass" && decision != "fail" {
+        return Err(USAGE.into());
+    }
+    let (mut reason, mut by) = (String::new(), "operator".to_owned());
+    while let [flag, value, more @ ..] = rest {
+        match flag.as_str() {
+            "--reason" => reason = value.clone(),
+            "--by" => by = value.clone(),
+            _ => return Err(USAGE.into()),
+        }
+        rest = more;
+    }
+    if !rest.is_empty() {
+        return Err(USAGE.into());
+    }
+    let event = Event::new(
+        "gate.resolve",
+        "cli",
+        json!({ "ticket": ticket, "decision": decision, "reason": reason, "by": by }),
+    )?;
+    let path = Inbox::open(&cfg.factory.state_root)?.emit(&event)?;
+    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
 }
 
 /// The hardware wizard, run by hand: emit `wizard.requested`, then let the
