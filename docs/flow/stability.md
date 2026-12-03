@@ -151,3 +151,19 @@ suite includes the recipe, SHA-256 and version-requirement tests.
 |---|---|---|---|
 | Whole daemon suite (F1–F12) | `d98888c` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `d98888c` | 200 | **0** |
+
+## 2026-12-03: the Plant Manager under load (F13)
+
+After M9's Plant Manager stage and the recipe scratch fix landed, both suites
+were repeated on `2568107` (8 workers × 25 = 200), in a separate worktree of
+that commit. The daemon suite now includes F13 (the daemon plus `coder`,
+`gate`, `merge` and `plant-manager` workers, real git, a local bare remote, a
+fake `gh`, `fabricated pm brief` and `pm decide`, a revise round trip) as well
+as F1–F12. The core suite includes the plant-manager tests, the coder's
+`pm.revise`, and the recipe run that leaves a live factory's machine profile
+alone.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F13) | `2568107` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `2568107` | 200 | **0** |
