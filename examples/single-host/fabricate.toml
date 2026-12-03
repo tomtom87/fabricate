@@ -40,6 +40,14 @@ name = "your-repo"
 # require_ready = true
 # test = ["cargo", "test", "-q"]
 
+# Optional. The hardware wizard (docs/wizard.md): `fabricated wizard` benchmarks
+# this machine, assigns a tier, and runs a flow check and a canary. Needs the
+# wizard lane and routes below.
+# [wizard]
+# flow_runs = 5
+# canary = true
+# require_verified = false
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"
@@ -49,6 +57,11 @@ slots = 1
 name = "ci"
 slots = 1
 
+# [[lanes]]
+# name = "wizard"
+# slots = 1
+# stage = "wizard"
+
 [[routes]]
 kind = "spec.saved"
 lane = "coder"
@@ -56,6 +69,13 @@ lane = "coder"
 [[routes]]
 kind = "ci.*"
 lane = "ci"
+
+# [[routes]]
+# kind = "wizard.requested"
+# lane = "wizard"
+# [[routes]]
+# kind = "wizard.profiled"
+# lane = "wizard"
 
 # Secrets are references only. Never put a value here.
 [secrets.forge_token]

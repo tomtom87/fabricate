@@ -327,9 +327,23 @@ version and copy-on-write filesystem support; writes a machine profile;
 runs the flow check and canary.
 **Exit:** the wizard produces a profile and a pass or fail stability report,
 and tells the operator whether coworktree savings apply.
-**Status (2026-12-03):** the git and copy-on-write probes are built and write
-`state/machine.json` (`fabricated probe` prints them). Not built: CPU, RAM,
-disk and GPU benchmarks, the canary, the stability report, the wizard itself.
+**Status (2026-12-03):** the CLI side is built and demonstrated by
+[F10](flow/F10-wizard.md); design in [wizard.md](wizard.md). `wizard.requested`
+is profiled by a worker (CPU, RAM and disk benchmarks as fixed work timed with
+the one stopwatch; GPU detected through `nvidia-smi` or `system_profiler`, not
+benchmarked, and `no GPU detected` when there is none) and written to
+`state/machine.json` beside the git and copy-on-write probe, with a tier from
+documented defaults labelled as defaults, not measured. `wizard.profiled` is
+verified: the built-in flow check (repeated) and optional real F-scenarios
+(`flow_commands`), and a canary through the real worktree backend, coder
+harness and merge hooks into a scratch remote with a dry-run forge. The
+result is a pass or fail report in `state/wizard/` and `wizard.verified`; the
+operator is told whether coworktree savings apply. `fabricated wizard` exits
+non-zero on a fail. Autonomy can optionally wait on a passing report
+(`[wizard] require_verified`, default off). Not built: the wizard screen (waits
+for M2), a GPU benchmark, AMD/Intel GPU detection on Linux, Windows OS-level
+numbers, measured tier thresholds, and applying the tier to lane slots (it
+only suggests).
 
 ### Phase 2 — Factory loop
 
@@ -342,8 +356,8 @@ tests cover both paths.
 [F4](flow/F4-ticket-worktree.md) and [F5](flow/F5-ticket-closed.md); the
 active backend is recorded on each ticket and in machine state, and closing
 a ticket removes its worktree with that backend (dirty trees are refused,
-the branch is kept). Not built: showing it in a wizard or lane UI (M3
-wizard, M2).
+the branch is kept). The wizard reports it (M3, CLI). Not built: showing it
+in a wizard or lane UI (M2).
 
 **M5. Specs, plans, and grill.** Spec format and lint, size limits from
 [RULES.md](RULES.md), plan then grill by a fresh reviewer, rejected plans

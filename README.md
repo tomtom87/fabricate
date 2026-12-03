@@ -61,6 +61,15 @@ working piece, the event-driven daemon core (M1).
   the coder and merge stages stay blocked until it is ready, all in a worker
   and on events ([docs/readiness.md](docs/readiness.md),
   [F9](docs/flow/F9-repo-readiness.md)).
+- **Hardware wizard (M3, CLI): built.** `fabricated wizard` benchmarks CPU,
+  RAM and disk, detects the GPU (or says there is none), assigns a tier from
+  documented defaults (labelled as defaults, not measured), writes the
+  profile to `state/machine.json` beside the git and copy-on-write probe, runs
+  a flow check and a canary on the machine's real worktree backend, and
+  reports pass or fail and whether coworktree savings apply, all by events
+  (`wizard.requested` → `wizard.profiled` → `wizard.verified`). The wizard
+  screen waits for the GUI ([docs/wizard.md](docs/wizard.md),
+  [F10](docs/flow/F10-wizard.md)).
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -116,8 +125,7 @@ Every command prints one JSON object per line.
 - A Rust core and headless daemon.
 - A cross-platform desktop GUI, starting with an isomorphic stack such as
   Tauri on that Rust core.
-- A setup wizard that benchmarks and tunes the machine, then verifies
-  stability with the flow check and canary.
+- The wizard screen (the CLI wizard is built, see above).
 - A repo readiness gate before autonomy is turned on.
 - `git-coworktree` as the default worktree command, with a fallback to plain
   `git worktree add` when the disk or git version cannot do copy-on-write.
