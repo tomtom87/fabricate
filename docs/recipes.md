@@ -113,9 +113,11 @@ Next to a running daemon the same thing works by events: route
 `recipe.requested` to a lane with `stage = "recipe"`, run
 `fabricated work <lane>`, then `fabricated emit recipe.requested --payload
 '{"recipe": "/path/to/recipe", "out": "/path/for/report.json"}'`. The report is
-also kept in `state/recipes/<name>.json`. The stage runs the wizard's
-profile and flow check with the recipe's settings, so it replaces that factory's
-`machine.json` and wizard report.
+also kept in `state/recipes/<name>.json`. The benchmark runs in a scratch
+directory under the factory's worktrees root (the same disk, so the
+copy-on-write result applies), with its own state root: the factory's
+`machine.json` and wizard report are left alone, and the scratch is removed
+afterwards, even when the run fails.
 
 ## The result report
 

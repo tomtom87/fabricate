@@ -605,6 +605,32 @@ pub fn check_pins(r: &Recipe) -> Vec<PinResult> {
     out
 }
 
+/// A scratch directory, removed when dropped (even on an early return).
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path) -> Result<Scratch, String> {
+        for n in 0..1000u32 {
+            let d = parent.join(format!(".recipe-{}-{n}", std::process::id()));
+            match fs::create_dir(&d) {
+                Ok(()) => return Ok(Scratch(d)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot make a scratch directory: {e}")),
+            }
+        }
+        Err("cannot make a scratch directory: too many in use".into())
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 // ---- the report --------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,7 +877,17 @@ pub fn execute(cfg: &Config, r: &Recipe) -> Result<Report, String> {
     let (mut machine, mut bench, mut expect) = (None, None, Vec::new());
     if pins.iter().all(|p| p.ok) {
         let b = &r.spec.benchmark;
+        // Scratch for the whole benchmark, on the disk the factory's worktrees
+        // use (so the copy-on-write result means something), removed after.
+        // The wizard writes its profile and report into the scratch state
+        // root, never into this factory's `machine.json` or wizard report.
+        let wt_root = cfg.worktrees_root();
+        fs::create_dir_all(&wt_root)
+            .map_err(|e| format!("cannot make {}: {e}", wt_root.display()))?;
+        let scratch = Scratch::new(&wt_root)?;
         let mut c = cfg.clone();
+        c.factory.state_root = scratch.path().join("state");
+        c.worktrees.root = Some(scratch.path().join("worktrees"));
         c.wizard.cpu_work_millions = b.cpu_work_millions.or(c.wizard.cpu_work_millions);
         c.wizard.ram_buffer_mb = b.ram_buffer_mb.or(c.wizard.ram_buffer_mb);
         c.wizard.disk_bench_mb = b.disk_bench_mb.or(c.wizard.disk_bench_mb);

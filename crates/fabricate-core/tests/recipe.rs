@@ -544,3 +544,49 @@ fn the_recipe_stage_refuses_what_it_cannot_run() {
     .unwrap_err();
     assert!(e.contains("schema"), "{e}");
 }
+
+#[test]
+fn a_recipe_run_inside_a_live_factory_leaves_its_machine_profile_and_wizard_report_alone() {
+    use fabricate_core::probe::machine_profile_path;
+    let r = Rig::new();
+    r.write(&r.body());
+    let cfg = r.cfg();
+    let root = &cfg.factory.state_root;
+    let machine = machine_profile_path(root);
+    let wizard = fabricate_core::wizard::report_path(root);
+    for p in [&machine, &wizard] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    std::fs::write(&machine, "{\"marker\": \"the factory's own profile\"}").unwrap();
+    std::fs::write(&wizard, "{\"marker\": \"the factory's own report\"}").unwrap();
+    let (kind, p) = worker::run_stage(
+        &cfg,
+        Stage::Recipe,
+        &job("recipe.requested", json!({"recipe": r.rdir()})),
+    )
+    .unwrap();
+    assert_eq!(kind, "recipe.passed", "{p}");
+    assert!(
+        p["machine"]["tier"]["name"].is_string(),
+        "measured all the same"
+    );
+    assert!(std::fs::read_to_string(&machine)
+        .unwrap()
+        .contains("own profile"));
+    assert!(std::fs::read_to_string(&wizard)
+        .unwrap()
+        .contains("own report"));
+    // The scratch it used is gone; only the recipe's own report is kept.
+    let wt = cfg.worktrees_root();
+    assert!(
+        !wt.exists() || std::fs::read_dir(&wt).unwrap().next().is_none(),
+        "scratch left in {}",
+        wt.display()
+    );
+    assert!(recipe::report_path(root, "unit-recipe").exists());
+    let inbox = root.join("inbox");
+    assert!(
+        !inbox.exists(),
+        "the scratch factory's inbox is not the factory's"
+    );
+}
