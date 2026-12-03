@@ -429,6 +429,19 @@ terminal for ordinary work.
 Gemini, used for interactive review and check-in from the GUI.
 **Exit:** a plan or pull request can be reviewed that way without a
 required metered API key for those providers.
+**Status (2026-12-03):** the parts that need no GUI are built and
+demonstrated by [F13](flow/F13-plant-manager.md); design in
+[plant-manager.md](plant-manager.md). Fabricate never runs the review CLIs:
+it prepares the review and records the decision. A `plant-manager` stage, on
+`pr.opened`, `pr.updated`, `gate.held`, `gate.escalated`, `plan.escalated` or
+`code.escalated`, writes a packet per ticket (spec, plan, grill history, coder
+attempts, gate results, diff summary, test output) and a briefing from a
+replaceable template to `state/plant-manager/<ticket>/`, and announces
+`pm.review.requested`. `fabricated pm brief` prints the briefing for the
+operator's own CLI; `fabricated pm decide <ticket> approve|revise|respec`
+records one decision per review and emits `pm.approved`, `pm.revise` (taken
+by the coder like a review rejection) or `pm.respec`, routed by config. The
+GUI review screen waits for M2.
 
 **M10. Gates and System 1.** Gates as a first-class stage. Support for a
 local-hosted Jev-style System 1 engine. Blast-radius checks, fail-closed

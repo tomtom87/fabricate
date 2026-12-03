@@ -79,6 +79,14 @@ working piece, the event-driven daemon core (M1).
   with a rule-based adapter and a JSON command adapter for a local engine; no
   model is bundled ([docs/gates.md](docs/gates.md),
   [docs/system1.md](docs/system1.md), [F11](docs/flow/F11-gates.md)).
+- **Plant Manager (M9, no GUI): built.** When a ticket reaches review or
+  escalates, a `plant-manager` stage writes a review packet (spec, plan, grill
+  history, gate results, diff summary, test output) and a briefing to
+  `state/plant-manager/<ticket>/` and announces `pm.review.requested`. The
+  operator hands the briefing to their own subscription CLI; Fabricate runs
+  none and needs no API key. `fabricated pm decide` records approve, revise
+  (back to the coder) or respec as `pm.*` events, routed by config
+  ([docs/plant-manager.md](docs/plant-manager.md), [F13](docs/flow/F13-plant-manager.md)).
 - **Recipes (M11): built; telemetry is not.** A recipe pins Fabricate, tools,
   models and config files by version or hash, names a hardware tier, and
   carries a benchmark and canary it must pass. `fabricated recipe check`

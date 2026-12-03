@@ -64,6 +64,12 @@ name = "your-repo"
 # adapter = "rules"          # or "command" with command = ["/path/to/local-engine"]
 # hold_paths = [".github/"]
 
+# Optional. The Plant Manager (docs/plant-manager.md) for a lane with
+# stage = "plant-manager": review packets and a briefing for your own CLI.
+# Fabricate runs no review CLI. Route pr.* and *.escalated to that lane.
+# [plant_manager]
+# template = "briefing.md"
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"

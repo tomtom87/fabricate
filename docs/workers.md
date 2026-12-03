@@ -1,7 +1,7 @@
 # Workers
 
 The dispatcher routes events and hands out lane slots. It never does the
-work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`)
+work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`, `plant-manager`)
 has its work done by **workers**: separate `fabricated work <lane>`
 processes. A slow reviewer or coder holds only its own lane.
 
