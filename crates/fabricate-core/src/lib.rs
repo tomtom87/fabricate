@@ -5,6 +5,7 @@ mod atomic;
 pub mod config;
 pub mod dispatcher;
 pub mod event;
+pub mod grill;
 pub mod inbox;
 pub mod lanes;
 pub mod lock;
