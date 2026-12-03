@@ -695,6 +695,82 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
     out
 }
 
+/// A copy of a briefing (or any text from a packet) with the local absolute
+/// paths taken out, to paste into a hosted CLI, a chat or an issue.
+///
+/// The factory's own roots keep a label (`<state>`, `<worktrees>`,
+/// `<checkout>`); the worktree line is dropped; any other absolute path
+/// (the home directory, build directories in test output, ...) becomes
+/// `<path>`. A path is a word that starts with `/` and has at least two
+/// slashes, so prose (`and/or`), URLs, relative paths and a lone `/tmp` are
+/// left alone. Windows paths are not recognised. This is a convenience, not a
+/// guarantee: read what you share.
+pub fn shareable(cfg: &Config, text: &str) -> String {
+    let mut s: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("- Worktree:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    let mut roots: Vec<(String, &str)> = vec![
+        (cfg.worktrees_root().display().to_string(), "<worktrees>"),
+        (cfg.factory.state_root.display().to_string(), "<state>"),
+    ];
+    if let Some(c) = cfg.repo.as_ref().and_then(|r| r.checkout.as_ref()) {
+        roots.push((c.display().to_string(), "<checkout>"));
+    }
+    roots.retain(|(r, _)| r.len() > 1);
+    roots.sort_by_key(|(r, _)| std::cmp::Reverse(r.len()));
+    for (root, label) in &roots {
+        s = s.replace(root.as_str(), label);
+    }
+    redact_paths(&s)
+}
+
+fn redact_paths(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let is_path = |c: char| {
+        c.is_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '@' | '%' | ':' | '/' | '-')
+    };
+    let starts = |i: usize| {
+        chars[i] == '/'
+            && (i == 0 || {
+                let p = chars[i - 1];
+                p.is_whitespace()
+                    || matches!(p, '"' | '\'' | '`' | '(' | '[' | '{' | '=' | ',' | ';')
+            })
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if starts(i) {
+            let mut j = i;
+            while j < chars.len() && is_path(chars[j]) {
+                j += 1;
+            }
+            // Sentence punctuation after a path is not part of it.
+            let mut end = j;
+            while end > i && matches!(chars[end - 1], '.' | ':') {
+                end -= 1;
+            }
+            let word: String = chars[i..end].iter().collect();
+            if word.matches('/').count() >= 2 {
+                out.push_str("<path>");
+                out.extend(&chars[end..j]);
+            } else {
+                out.extend(&chars[i..j]);
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Record the operator's decision on the latest review of `ticket` and
 /// announce it (`pm.approved`, `pm.revise` or `pm.respec`). One decision per
 /// review; a new review request reopens the ticket. Takes no writer lock.

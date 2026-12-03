@@ -495,3 +495,66 @@ stage = "plant-manager"
         wt = r.dir.path().join("worktrees").display(),
     )
 }
+
+#[test]
+fn a_shareable_briefing_has_no_local_absolute_paths() {
+    let r = rig("");
+    r.on_pr();
+    let local = r.briefing();
+    let here = r.dir.path().display().to_string();
+    assert!(
+        local.contains(&here),
+        "the local briefing names local paths"
+    );
+
+    let s = pm::shareable(&r.cfg, &local);
+    assert!(!s.contains(&here), "a local path leaked:\n{s}");
+    // The known roots keep a label, so it still reads.
+    assert!(
+        s.contains("<state>/state/plant-manager/T-1/packet.json"),
+        "{s}"
+    );
+    // What is not a local path is left alone.
+    assert!(s.contains("src/add.sh") && s.contains("Add two numbers"));
+    assert!(s.contains("fabricated pm decide T-1 approve"));
+    assert!(
+        !s.contains("Worktree:"),
+        "the worktree line says nothing shareable"
+    );
+}
+
+#[test]
+fn redaction_takes_paths_and_leaves_prose_urls_and_relative_paths() {
+    let r = rig("");
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/someone".into());
+    let text = format!(
+        "see {home}/proj/src/main.rs and (/var/tmp/build-1/out.log), \"/opt/tool/bin/x\"\n\
+         error at /tmp/x/y/z.rs:12:5 in `/usr/lib/foo`\n\
+         https://example.invalid/o/n/pull/7 and src/add.sh and and/or a / b and 10/20\n\
+         path=/srv/data/db and [/mnt/disk/a/b]\n"
+    );
+    let s = pm::shareable(&r.cfg, &text);
+    for leaked in [
+        &home,
+        "/var/tmp",
+        "/opt/tool",
+        "/tmp/x",
+        "/usr/lib",
+        "/srv/data",
+        "/mnt/disk",
+    ] {
+        assert!(!s.contains(leaked), "{leaked} leaked:\n{s}");
+    }
+    assert!(s.contains("<path>"));
+    assert!(s.contains("https://example.invalid/o/n/pull/7"));
+    assert!(
+        s.contains("src/add.sh")
+            && s.contains("and/or")
+            && s.contains("a / b")
+            && s.contains("10/20")
+    );
+    assert!(
+        !s.contains("main.rs"),
+        "file names inside a local path go too"
+    );
+}

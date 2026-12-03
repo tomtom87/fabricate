@@ -365,6 +365,16 @@ fn f13_a_pull_request_gets_a_packet_and_the_operator_approves() {
     assert!(b.starts_with("# Plant Manager review: T-13"), "{b}");
     assert!(b.contains("fabricated pm decide T-13 approve"));
     assert!(b.contains("Add two numbers") && b.contains("src/add.sh"));
+    // The shareable form has no local absolute path in it.
+    let here = f.dir.path().display().to_string();
+    assert!(b.contains(&here), "the local briefing is for this machine");
+    let sh = f.run(&["pm", "brief", "T-13", "--shareable"]);
+    assert!(!sh.contains(&here), "{sh}");
+    assert!(sh.contains("<state>/state/plant-manager/T-13/packet.json"));
+    assert!(sh.contains("fabricated pm decide T-13 approve") && sh.contains("src/add.sh"));
+    assert!(!run_raw(&f.cfg, &["pm", "brief", "T-13", "--nope"])
+        .status
+        .success());
 
     let o = f.decide(&[
         "approve",

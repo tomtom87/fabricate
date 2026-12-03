@@ -14,7 +14,7 @@
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
-//! fabricated --config fabricate.toml pm brief <ticket>
+//! fabricated --config fabricate.toml pm brief <ticket> [--shareable]
 //! fabricated pm template
 //! fabricated --config fabricate.toml watchdog [--requeue] [--max-age SECS]
 //! fabricated recipe check <recipe>
@@ -61,7 +61,7 @@
 //! `pm` is the Plant Manager (docs/plant-manager.md). The `plant-manager`
 //! stage writes a review packet and a briefing per ticket; `pm brief`
 //! prints the briefing for the operator to hand to their own CLI (Fabricate
-//! runs none), `pm decide` records the decision once per review and emits
+//! runs none; `--shareable` takes the local absolute paths out first), `pm decide` records the decision once per review and emits
 //! `pm.approved`, `pm.revise` or `pm.respec`, and `pm template` prints the
 //! built-in briefing template. None of them take the writer lock.
 //!
@@ -108,7 +108,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -507,7 +507,7 @@ fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
 /// The Plant Manager's CLI end: print a briefing, record a decision. No lock.
 fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
     use fabricate_core::pm;
-    let usage = "usage: fabricated pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template>";
+    let usage = "usage: fabricated pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template>";
     let (sub, rest) = args.split_first().ok_or(usage)?;
     let (ticket, rest) = rest.split_first().ok_or(usage)?;
     match sub.as_str() {
@@ -517,7 +517,11 @@ fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
             let text = std::fs::read_to_string(&p).map_err(|_| {
                 format!("no briefing for {ticket}: no review has been requested for it yet")
             })?;
-            print!("{text}");
+            match rest {
+                [] => print!("{text}"),
+                [f] if f == "--shareable" => print!("{}", pm::shareable(cfg, &text)),
+                _ => return Err(usage.into()),
+            }
             Ok(())
         }
         "decide" => {
