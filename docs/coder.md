@@ -48,6 +48,13 @@ The coder also gets `FABRICATE_TICKET`, `FABRICATE_ATTEMPT`,
 `FABRICATE_BRIEF`, `FABRICATE_ACCEPTANCE` and `FABRICATE_WORKTREE`, and runs
 with the worktree as its working directory.
 
+## Autonomy gate
+
+The coder only runs once the repo's last readiness audit is ready
+([readiness.md](readiness.md)); until then it answers `code.blocked` with
+`stage: "readiness"` and the reason, and touches nothing. Set
+`[readiness] require_ready = false` for a repo you manage by hand.
+
 ## Events
 
 | Event | When | Payload (plus ticket, plan, spec, worktree, acceptance) |

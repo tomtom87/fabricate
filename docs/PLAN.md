@@ -387,6 +387,22 @@ watchdog for a crashed worker's orders (they stay `active`).
 **M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
 smoke tests, and a TDD audit. Autonomy remains off until the gate is green.
 **Exit:** both paths are demonstrated in flow tests.
+**Status (2026-12-03):** built; both paths are demonstrated by
+[F9](flow/F9-repo-readiness.md), design in [readiness.md](readiness.md). The
+`readiness` stage runs in a worker. Greenfield: `repo.scaffold` lays out a
+clean Python or Rust repo (a passing test, `scripts/check.sh`, pre-commit
+hook, CI stub, RULES.md, example config) only into an empty directory, commits
+it, and the result goes through the same audit. Existing repos: `repo.audit`
+works on a throwaway copy of HEAD, never the checkout; it detects language and
+build tool, finds tests and lint, builds, tests, lints and smoke-tests with
+timings as the benchmarks, and runs a TDD audit (tests exist, run green, and
+fail when a source file is emptied). The report is written to
+`state/readiness/` with a history and announced as `repo.ready` or
+`repo.not_ready` with reasons. The coder and merge stages are blocked until
+the last audit is ready (`[readiness] require_ready`, default true). Not
+built: scaffolds beyond Python and Rust, mutation testing finer than emptying
+a file, any limit on the benchmark timings (no measured data), a re-audit
+trigger when the repo changes, and the watchdog for a hung build.
 
 ### Phase 3 — Operator experience
 

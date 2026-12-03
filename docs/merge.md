@@ -45,6 +45,10 @@ agents are.
 4. **Open the pull request** through the forge adapter, or find the one
    already open for the branch.
 
+The merge stage is part of autonomy: while the repo's last readiness audit is
+not ready it answers `merge.blocked` and does nothing
+([readiness.md](readiness.md)).
+
 ## Events
 
 | Event | When | Payload (plus ticket, plan, spec, branch, base, forge) |

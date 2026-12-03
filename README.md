@@ -53,6 +53,14 @@ working piece, the event-driven daemon core (M1).
   via `gh`, token by reference); `pr.opened` is announced and routed
   ([docs/merge.md](docs/merge.md), [F8](docs/flow/F8-merge-pr.md)). Proven
   against a fake forge and a local bare remote, not a real GitHub.
+- **Repo readiness gate (M7): built.** Greenfield repos are scaffolded
+  cleanly (into an empty directory only); existing repos are audited in a
+  throwaway copy of HEAD for language and build tool, tests, lint, smoke
+  tests, benchmarks and a TDD audit (do tests fail when code breaks). The
+  report goes to state and is announced as `repo.ready` or `repo.not_ready`;
+  the coder and merge stages stay blocked until it is ready, all in a worker
+  and on events ([docs/readiness.md](docs/readiness.md),
+  [F9](docs/flow/F9-repo-readiness.md)).
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.

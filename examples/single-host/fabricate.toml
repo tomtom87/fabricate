@@ -34,6 +34,12 @@ name = "your-repo"
 # [tools]
 # gh = "gh"
 
+# Optional. The repo readiness gate for a lane with stage = "readiness"
+# (docs/readiness.md). Autonomy (code and merge stages) waits on `repo.audit`.
+# [readiness]
+# require_ready = true
+# test = ["cargo", "test", "-q"]
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"
