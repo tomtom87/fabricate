@@ -313,8 +313,8 @@ crates are on `main`, with flow scenarios [F1](flow/F1-event-routed.md)
 into a lane slot, finished, and the next one claimed) and a no-timers guard
 all passing locally. CI runs locally through
 `scripts/check.sh` until the workflow in `docs/ci/` is enabled. Not yet
-covered: a forge webhook source and a control channel (M5), and a worker
-that actually runs a claimed job (M6).
+covered: a forge webhook source and a control channel (M5). Workers that
+run claimed jobs came with M6 ([workers.md](workers.md)).
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
@@ -366,6 +366,17 @@ hooks, merge hooks. A failed spec check returns for re-spec, not a retry
 spiral.
 **Exit:** a canary ticket is implemented in a worktree with hooks, and a
 pull request is opened.
+**Status (2026-12-03):** the harness and hooks are built, covered by
+[F7](flow/F7-coder-hooks.md); see [coder.md](coder.md) and
+[workers.md](workers.md). Stages run in worker processes (`fabricated work
+<lane>`), not in the daemon, on events alone. An approved plan is coded in
+its ticket's worktree by any coder CLI: briefing hook, test first (the
+acceptance test must fail before code changes), end-of-task lint hooks, then
+the TDD hook. Failures and review rejections go back to the coder and are
+revised in place, with every attempt kept; after the budget is spent the
+ticket escalates for re-spec and is blocked until the spec changes. Not
+built: merge hooks, committing the work and opening the pull request (so
+the exit is not met yet), and a real coder adapter.
 
 **M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
 smoke tests, and a TDD audit. Autonomy remains off until the gate is green.

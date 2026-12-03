@@ -114,7 +114,7 @@ Route those on in `fabricate.toml`, for example `plan.revise` and
 - Fabricate does not write specs or plans, or commit them: a planner does
   that (M6 harness). The grill edits the plan's history section in the
   working tree; committing it is the planner's or steward's job.
-- The reviewer runs inside the daemon process until M6 moves workers out;
-  a slow reviewer holds the dispatcher for that round. An outside watchdog
-  (RULES.md §1) is what flags one that never returns.
+- The reviewer runs in a worker process (`fabricated work grill`, see
+  [workers.md](workers.md)), so a slow one holds only its own lane. An
+  outside watchdog (RULES.md §1) is what flags one that never returns.
 - No forge source yet: an issue becomes a ticket by `fabricated open`.

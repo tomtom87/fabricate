@@ -1,0 +1,82 @@
+# The coder harness
+
+A lane with `stage = "code"` codes an approved plan in its ticket's
+worktree, test first, through hooks. It runs in a worker
+([workers.md](workers.md)).
+
+```toml
+[coder]
+command = ["my-coder-cli", "--flag"]        # any CLI; Fabricate binds to no vendor
+test = ["cargo", "test", "--test", "{stem}", "{test}"]   # one acceptance test; exit 0 = pass
+max_attempts = 2                            # failures + rejections per spec version
+
+[hooks]
+briefing = [["git", "log", "--oneline", "-5"]]            # output goes into the brief
+end_of_task = [["cargo", "fmt", "--check"], ["cargo", "clippy", "-q"]]   # fast local lint
+
+[[lanes]]
+name = "coder"
+slots = 1
+stage = "code"
+
+[[routes]]          # also route code.failed and code.rejected to the coder lane
+kind = "plan.approved"
+lane = "coder"
+```
+
+The plan names its ticket with a `Ticket: T-1` header, and the ticket must
+be open (`fabricated open T-1`), so it has a worktree. `{file}`, `{test}`
+and `{stem}` in `test` come from the spec's `Acceptance: file::test`.
+
+## One attempt
+
+1. **Briefing hook.** `.fabricate/brief.md` in the worktree (kept out of git)
+   gets the spec, the plan, the acceptance test, every earlier failure or
+   rejection with its output, and the output of each `[hooks] briefing`
+   command. A failing briefing hook fails the attempt at `briefing`.
+2. **Test first.** The coder runs with `FABRICATE_PHASE=test` and the brief
+   on stdin. It may change only test files (the spec lint's test-path rule):
+   anything else it touched in this phase fails at `test-first`. The
+   acceptance test must then **fail**; if it already passes, that fails at
+   `test-first` too. The red proof is needed once per ticket and is kept.
+3. **Code.** The coder runs with `FABRICATE_PHASE=code`. A non-zero exit
+   fails at `coder`.
+4. **End-of-task hooks.** Every `[hooks] end_of_task` command must exit 0
+   (`end-of-task`), then the acceptance test must pass (`tdd`).
+
+The coder also gets `FABRICATE_TICKET`, `FABRICATE_ATTEMPT`,
+`FABRICATE_BRIEF`, `FABRICATE_ACCEPTANCE` and `FABRICATE_WORKTREE`, and runs
+with the worktree as its working directory.
+
+## Events
+
+| Event | When | Payload (plus ticket, plan, spec, worktree, acceptance) |
+|---|---|---|
+| `code.done` | every check passed | `attempt`, `checks`, `changed` (paths git sees as changed) |
+| `code.failed` | a check failed, budget left | `attempt`, `stage`, `reason`, `tail` (last 3 KB of output), `attempts_left` |
+| `code.escalated` | the budget is spent | `failures` (each attempt's stage and reason), `reason` |
+| `code.blocked` | an escalated ticket comes back with the same spec | `reason` |
+
+`code.rejected` (from a reviewer, with `ticket`, `plan`, `reason`) counts as
+a failure and routes back to the coder like `code.failed`.
+
+## Revise in place, never discard
+
+A failure or a rejection goes back to the coder lane as an event. The next
+attempt runs **in the same worktree**: nothing is reset, and the brief says
+what went wrong. Every attempt is kept in `state/code/<ticket>.json`
+(`fabricated state` shows it). Failures and rejections share one budget per
+spec version; when it is spent the ticket escalates for re-spec, and stays
+blocked until the spec changes. A re-spec starts a new budget on the same
+worktree and keeps the old attempts. That is RULES.md's "a failed spec check
+returns for re-spec, not a retry spiral".
+
+## Not built yet
+
+- **Merge hooks and the pull request** (the M6 exit). Nothing pushes the
+  branch or opens a PR yet.
+- **Committing** the coder's work: it is left in the worktree for review.
+- **A real coder adapter.** The flow uses a fake script; any CLI that reads
+  the brief on stdin and edits the working tree fits.
+- **Reviewing code.** `code.done` routes to a review lane; a reviewer that
+  emits `code.rejected` is configuration and a worker, not built in.

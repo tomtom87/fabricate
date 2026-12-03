@@ -41,6 +41,14 @@ working piece, the event-driven daemon core (M1).
   kept, and escalated after two failed rounds. Oversized plans are reported,
   not sent. All on events ([docs/specs.md](docs/specs.md),
   [F6](docs/flow/F6-spec-plan-grill.md)).
+- **Coder harness and hooks (M6, core): built.** Stages run in worker
+  processes (`fabricated work <lane>`), so a slow reviewer or coder never
+  holds the daemon ([docs/workers.md](docs/workers.md)). An approved plan is
+  coded in its ticket's worktree by any coder CLI, test first, through
+  briefing, end-of-task lint and TDD hooks; failures and rejections are
+  revised in place and escalate for re-spec when the budget is spent
+  ([docs/coder.md](docs/coder.md), [F7](docs/flow/F7-coder-hooks.md)). Merge
+  hooks and pull requests are not built yet.
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -69,6 +77,7 @@ $B --config $C probe      # git version, filesystem, reflink test, and the workt
 $B --config $C open T-1   # ticket.opened; drain (or run) makes a worktree for T-1 on branch fabricate/T-1
                           # (set repo.checkout in the config to a local clone first)
 $B --config $C lint specs/x.md   # check a spec against the format and size limits (read-only)
+$B --config $C work coder --drain   # a worker: does the staged lane's waiting work (without --drain it watches)
 $B --config $C close T-1  # ticket.closed; drain (or run) removes the worktree and keeps the branch
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
                           # (run and drain take the single-writer lock; emit, finish, state do not)

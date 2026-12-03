@@ -18,6 +18,14 @@ name = "your-repo"
 # root = "worktrees"
 # backend = "auto"
 
+# Optional. The coder harness for a lane with stage = "code" (docs/coder.md).
+# Any CLI: it reads the brief on stdin and edits the ticket's worktree.
+# [coder]
+# command = ["your-coder-cli"]
+# test = ["cargo", "test", "--test", "{stem}", "{test}"]
+# [hooks]
+# end_of_task = [["cargo", "fmt", "--check"]]
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"
