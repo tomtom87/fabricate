@@ -72,6 +72,8 @@ failures.
 
 ## The forge adapter
 
+(Run against the real `gh` once, on a private repository: what matched the fake and what it does not show is in [forge-probe.md](forge-probe.md).)
+
 `Forge` (`crates/fabricate-core/src/forge.rs`) is the interface:
 
 ```rust

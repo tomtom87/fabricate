@@ -16,5 +16,5 @@ Design: [docs/merge.md](../merge.md).
 | `f8_a_hook_that_fails_at_merge_goes_back_to_the_coder_and_then_escalates` | an end-of-task hook that fails only at merge → `code.rejected` → coder → `code.done` → `code.rejected` → `code.escalated` to the planner; nothing committed, pushed or opened, and `gh` never called |
 | `f8_a_running_merge_worker_opens_the_pr_on_events_alone` | the live daemon and merge worker: `code.done` → dispatched → `pr.opened` → routed to review, driven by events |
 
-Not covered: a real GitHub (the adapter is tested against a fake `gh`), merging
+Not covered in this flow: a real GitHub (it uses a fake `gh`; the adapter was run once against the real `gh` outside the flows, see [forge-probe.md](../forge-probe.md)), merging
 the pull request, CI gates.

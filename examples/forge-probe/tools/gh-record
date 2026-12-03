@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs the REAL gh and records its arguments, exit status, stdout and stderr
+# (no environment, so no token) in gh-calls.log next to this script.
+here=$(dirname "$0")
+real=$(command -v gh)
+o=$(mktemp); e=$(mktemp)
+"$real" "$@" >"$o" 2>"$e"
+rc=$?
+{
+  echo "--- gh $*"
+  echo "exit: $rc"
+  echo "stdout:"; cat "$o"
+  echo "stderr:"; cat "$e"
+} >> "$here/gh-calls.log"
+cat "$o"; cat "$e" >&2
+rm -f "$o" "$e"
+exit $rc

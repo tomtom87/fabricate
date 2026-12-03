@@ -1,0 +1,64 @@
+[factory]
+name = "forge-probe"
+state_root = "factory"
+
+[repo]
+forge = "github"
+owner = "tomtom87"
+name = "fabricate"
+checkout = "checkout"
+
+[worktrees]
+root = "worktrees"
+backend = "plain"
+
+[tools]
+gh = "tools/gh-record"
+
+[readiness]
+require_ready = false
+
+[coder]
+command = ["tools/coder"]
+test = ["sh", "{file}", "{test}"]
+max_attempts = 1
+
+[merge]
+remote = "origin"
+base = "main"
+author_name = "Tom"
+author_email = "tom@gript.co.uk"
+
+[[lanes]]
+name = "coder"
+slots = 1
+stage = "code"
+
+[[lanes]]
+name = "merge"
+slots = 1
+stage = "merge"
+
+[[lanes]]
+name = "operator"
+slots = 1
+
+[[routes]]
+kind = "plan.approved"
+lane = "coder"
+
+[[routes]]
+kind = "code.done"
+lane = "merge"
+
+[[routes]]
+kind = "pr.*"
+lane = "operator"
+
+[[routes]]
+kind = "merge.failed"
+lane = "operator"
+
+[[routes]]
+kind = "code.failed"
+lane = "operator"

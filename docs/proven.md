@@ -11,12 +11,17 @@ a bug.
   (Debian 13, x86_64, 8 cores, ext4, git 2.47.3, Rust stable). Nothing has been
   run on macOS or Windows, on a copy-on-write filesystem (btrfs, XFS, APFS), or
   on another git version. The worker and watchdog code is Unix-only.
-- **No real model, no real forge.** Everywhere a coder, a plan reviewer, a
-  System 1 engine or GitHub would be, the tests (and the [quickstart](quickstart.md))
-  use a script. No real pull request has ever been opened, on this repository
-  or any other. The `gh` adapter is tested against a fake `gh` that I wrote to
-  accept the calls the adapter makes, so it proves the adapter does what I
-  think `gh` expects, not that real `gh` agrees.
+- **No real model.** Everywhere a coder, a plan reviewer or a System 1 engine
+  would be, the tests (and the [quickstart](quickstart.md)) use a script.
+- **The real forge has been run once.** The tests and the quickstart use a
+  fake `gh`. On 2026-12-03 the merge stage was also run against the real `gh`
+  2.103.0 and the private repository `tomtom87/fabricate`: it pushed a
+  throwaway branch and opened pull request #1, which was then closed without
+  merging and its branch deleted. What real `gh` printed matched what the fake
+  assumed, and the adapter needed no change
+  ([forge-probe.md](forge-probe.md)). That is one repository, one token type,
+  one `gh` version and one platform, and the coder that made the commit was a
+  script.
 - **Fabricate has never driven a review CLI.** By design it does not run Claude,
   Grok Build, Codex or Gemini. The Plant Manager is tested as far as the
   packet, the briefing and the recorded decision. That the briefing is any
@@ -30,7 +35,7 @@ a bug.
   machine, did not flake. It is evidence against a race in the tests and the
   code they reach. It is not evidence about other machines, other load, or
   paths no test takes. They are recorded in [flow/stability.md](flow/stability.md).
-- **Counts** (at the time of writing): 328 tests in `fabricate-core`, 74 in
+- **Counts** (at the time of writing): 332 tests in `fabricate-core`, 74 in
   `fabricate-daemon` (the F-scenarios), 15 in `fabricate-watchdog`.
   `cargo test --workspace` and `scripts/check.sh` are the truth, not this line.
 - **CI is not on.** The workflow is in [docs/ci/](ci/) and waits for a token
@@ -54,7 +59,7 @@ a bug.
 | **M3** hardware wizard | `fabricated wizard` profiles CPU, RAM and disk with fixed work, detects a GPU through `nvidia-smi` or `system_profiler` output, runs the flow check and a canary through the real worktree, coder and merge code into a scratch remote, writes a pass or fail report | [F10](flow/F10-wizard.md), core tests with fake GPU tools | the wizard screen (M2); a GPU benchmark; AMD or Intel GPUs on Linux; Windows; the tier thresholds are defaults, not measured. Never run on a machine with a GPU |
 | **M4** worktrees | Opening a ticket makes a worktree on `fabricate/<ticket>`; closing removes it and keeps the branch; a dirty tree is refused; the backend (plain or `git-coworktree`) is chosen from git version and filesystem and recorded | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md), core probe tests | **`git-coworktree` has only been exercised through fake `git`, `cp` and `git-coworktree` scripts**, never the real tool, and never on a copy-on-write filesystem. The plain backend is the only real one run. No lane UI |
 | **M5** specs, plans, grill | Spec lint (one behaviour, one failing-first acceptance test, file limits, no timers); plan grill: static checks, size budget, a fresh reviewer process per round, revise in place, escalate after two failed rounds, blocked until re-spec; history kept in the plan | [F6](flow/F6-spec-plan-grill.md), core tests | the reviewer is a script. The file-count limits come from 322 runs on Thicket, a different project; they are not measured on Fabricate. No planner writes specs; no forge issue source |
-| **M6** coder, merge | An approved plan is coded in its worktree by a command: briefing, test first (the test must fail), end-of-task hooks, TDD hook; failures and rejections go back and are revised in place; after the budget it escalates; the merge stage commits only the spec's files, pushes without force and opens a pull request through the forge adapter; workers are separate processes that run on events | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md), core tests | **the coder is a script that writes one line of shell.** Whether a real coder CLI works with the briefing and hooks is untested. **No real pull request**: fake `gh`, local bare remote. GitHub only, through `gh`; no other forge; Fabricate does not merge the PR |
+| **M6** coder, merge | An approved plan is coded in its worktree by a command: briefing, test first (the test must fail), end-of-task hooks, TDD hook; failures and rejections go back and are revised in place; after the budget it escalates; the merge stage commits only the spec's files, pushes without force and opens a pull request through the forge adapter; workers are separate processes that run on events | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md), core tests | **the coder is a script that writes one line of shell.** Whether a real coder CLI works with the briefing and hooks is untested. **The GitHub adapter has opened one real pull request** with the real `gh` (probe PR #1, closed unmerged: [forge-probe.md](forge-probe.md)); everything else is fake `gh` and a local bare remote. GitHub only, through `gh`; no other forge; Fabricate does not merge the PR |
 | **M7** repo readiness | Greenfield scaffold (Python, Rust) into an empty directory, and an audit of an existing repo on a throwaway copy of HEAD: language, build, tests, lint, a TDD audit; autonomy stays off until the audit is ready | [F9](flow/F9-repo-readiness.md), core tests that build fixture projects (Python and a Rust crate) | other languages in a flow; mutation testing beyond emptying a file; no limit on benchmark timings (no measured data); no re-audit when the repo changes |
 | **M8** floor view | nothing | | not started: needs the GUI |
 | **M9** Plant Manager | A review packet (spec, plan, grill history, coder attempts, gate results, diff summary, test output) and a briefing are written per ticket and announced on a pull request or an escalation; `pm decide approve\|revise\|respec` records one decision per review and emits the routed event; a revise goes back to the coder and returns for review; a shareable briefing has no local paths | [F13](flow/F13-plant-manager.md), core tests | the GUI review screen (M2); no review CLI has ever read a briefing; **the decision is not posted to the forge** (it waits for Tom); redaction of paths is by replacing known prefixes, not a proof that nothing private is in a briefing (the spec and the diff are copied in as they are) |
@@ -76,7 +81,7 @@ Each runs the real binary. "Stress" is the 200-run record in
 | [F5](flow/F5-ticket-closed.md) | closing removes the worktree and keeps the branch; a dirty tree is refused | |
 | [F6](flow/F6-spec-plan-grill.md) | spec lint, a failed and revised grill round with history kept in the repo, escalation after two rounds, blocked until a re-spec, an oversized plan never sent | a real reviewer |
 | [F7](flow/F7-coder-hooks.md) | the coder harness and hooks, revise in place, escalation; a slow coder in its own process does not hold the factory | a real coder CLI |
-| [F8](flow/F8-merge-pr.md) | the merge hooks commit only the spec's files, push without force and open a pull request; rejections go back | a real GitHub; merging the PR; CI gates |
+| [F8](flow/F8-merge-pr.md) | the merge hooks commit only the spec's files, push without force and open a pull request; rejections go back | a real GitHub (the flow uses a fake `gh`; the real run is the [forge probe](forge-probe.md), not a flow); merging the PR; CI gates |
 | [F9](flow/F9-repo-readiness.md) | greenfield scaffold and existing-repo audit, with autonomy off until ready | languages beyond Python and Rust |
 | [F10](flow/F10-wizard.md) | the wizard's profile, flow check and canary, as a pass or fail report | a GPU machine; a measured tier |
 | [F11](flow/F11-gates.md) | the gate stage: pass, fail back to the coder, hold and resolve, escalate and block | a real System 1 engine; coverage other than LCOV |

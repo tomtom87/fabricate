@@ -1,0 +1,8 @@
+#!/bin/sh
+cat >/dev/null
+mkdir -p probe tests
+if [ "$FABRICATE_PHASE" = test ]; then
+  printf 'test -f probe/forge-probe.txt\n' > tests/forge-probe.sh
+else
+  printf 'Throwaway file from a Fabricate forge probe. Safe to delete.\n' > probe/forge-probe.txt
+fi
