@@ -106,6 +106,83 @@ fn the_github_adapter_opens_a_pull_request_with_gh_and_the_referenced_token() {
     );
 }
 
+/// A process can already have a `GH_TOKEN` (or `GITHUB_TOKEN`) in its
+/// environment. `[merge] token` must still win: the child `gh` sees the
+/// referenced secret, not the inherited value. This is the path a factory
+/// uses when the operator names a token by file or env, rather than
+/// signing `gh` in for the process.
+#[test]
+fn a_referenced_token_overrides_an_inherited_gh_token() {
+    let r = rig(
+        "github",
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+case "$GH_TOKEN" in
+  inherited-bad) echo inherited >> "$here/gh.log"; exit 1 ;;
+  tok-from-file) echo from-file >> "$here/gh.log" ;;
+  *) echo "token-unexpected" >> "$here/gh.log"; exit 1 ;;
+esac
+echo '[]'
+"#,
+        Some("tok-from-file"),
+    );
+    let mut env = EnvGuard::lock();
+    env.set("GH_TOKEN", "inherited-bad");
+    env.set("GITHUB_TOKEN", "inherited-bad");
+    assert_eq!(
+        forge_for(&r.cfg)
+            .unwrap()
+            .find_open(&spec().repo, "fabricate/T-1")
+            .unwrap(),
+        None
+    );
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(log.contains("from-file"), "{log}");
+    assert!(!log.contains("inherited"), "{log}");
+    assert!(
+        !log.contains("tok-from-file"),
+        "the token must not be written to the log: {log}"
+    );
+}
+
+/// Restores a process environment variable when dropped, so a test that
+/// overrides `GH_TOKEN` cannot leak a sentinel (or the original) into
+/// other tests. Holding `ENV_LOCK` for the guard's life keeps those tests
+/// from interleaving.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn lock() -> Self {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            saved: Vec::new(),
+            _lock,
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: &str) {
+        self.saved.push((key, std::env::var_os(key)));
+        std::env::set_var(key, value);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, old) in self.saved.drain(..).rev() {
+            match old {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 #[test]
 fn an_already_open_pull_request_for_the_branch_is_found() {
     let r = rig(
