@@ -30,7 +30,7 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
@@ -266,6 +266,7 @@ fn state(cfg: &Config) -> Res<()> {
     let machine = MachineProfile::read(&cfg.factory.state_root)?;
     let plans = fabricate_core::grill::PlanReader::new(&cfg.factory.state_root).list()?;
     let code = fabricate_core::coder::CodeReader::new(&cfg.factory.state_root).list()?;
+    let merges = fabricate_core::merge::MergeReader::new(&cfg.factory.state_root).list()?;
     let mut work = serde_json::Map::new();
     for l in cfg.lanes.iter().filter(|l| l.stage.is_some()) {
         let q = fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, &l.name);
@@ -281,6 +282,7 @@ fn state(cfg: &Config) -> Res<()> {
         "machine": machine,
         "plans": plans,
         "code": code,
+        "merges": merges,
         "work": work,
     }))
 }
