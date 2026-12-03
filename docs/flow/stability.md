@@ -68,3 +68,17 @@ spec lint, grill and stage tests.
 |---|---|---|---|
 | Whole daemon suite (F1–F6) | `d149a98` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `d149a98` | 200 | **0** |
+
+## 2026-12-03: workers and the coder harness under load (F7)
+
+After M6's workers and coder harness landed, both suites were repeated on
+`fc95ab9` (8 workers × 25 = 200), each twice. The daemon suite now includes
+F7 (the daemon plus `work` processes for three lanes, a fake reviewer and a
+fake coder, real git worktrees, and a coder held on a FIFO) as well as F1–F6,
+which now also run their stages in worker processes. The core suite includes
+the work-queue and coder-harness tests.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F7) | `fc95ab9` | 200, twice | **0**, **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `fc95ab9` | 200, twice | **0**, **0** |
