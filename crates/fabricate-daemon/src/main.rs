@@ -30,7 +30,7 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
@@ -267,6 +267,17 @@ fn state(cfg: &Config) -> Res<()> {
     let plans = fabricate_core::grill::PlanReader::new(&cfg.factory.state_root).list()?;
     let code = fabricate_core::coder::CodeReader::new(&cfg.factory.state_root).list()?;
     let merges = fabricate_core::merge::MergeReader::new(&cfg.factory.state_root).list()?;
+    let readiness =
+        fabricate_core::readiness::ReadinessReader::new(&cfg.factory.state_root).list()?;
+    let autonomy = match fabricate_core::readiness::autonomy(cfg) {
+        fabricate_core::readiness::Autonomy::NotRequired => {
+            json!({ "required": false, "state": "on" })
+        }
+        fabricate_core::readiness::Autonomy::On => json!({ "required": true, "state": "on" }),
+        fabricate_core::readiness::Autonomy::Off { reason } => {
+            json!({ "required": true, "state": "off", "reason": reason })
+        }
+    };
     let mut work = serde_json::Map::new();
     for l in cfg.lanes.iter().filter(|l| l.stage.is_some()) {
         let q = fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, &l.name);
@@ -283,6 +294,8 @@ fn state(cfg: &Config) -> Res<()> {
         "plans": plans,
         "code": code,
         "merges": merges,
+        "readiness": readiness,
+        "autonomy": autonomy,
         "work": work,
     }))
 }

@@ -103,6 +103,9 @@ backend = "plain"
 reviewer = ["tools/reviewer"]
 reviewer_name = "fresh-reviewer"
 
+[readiness]
+require_ready = false
+
 [coder]
 command = ["tools/coder"]
 test = ["sh", "{file}", "{test}"]
