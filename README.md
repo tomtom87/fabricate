@@ -26,6 +26,7 @@ working piece, the event-driven daemon core (M1).
   Jobs are queued, claimed into free lane slots, finished, and the next
   waiting job is claimed (flow scenario F2). No GUI yet; M2 waits until the
   GUI stack is locked.
+- **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
 - **Private.** The repo stays private until Tom decides to publish it.
@@ -37,7 +38,7 @@ in [recipes/](recipes/).
 
 ## Try the daemon core
 
-Needs a stable Rust toolchain (see `rust-toolchain.toml`).
+Needs a stable Rust toolchain, 1.89 or newer (see `rust-toolchain.toml`).
 
 ```sh
 cargo build -p fabricate-daemon
@@ -50,6 +51,7 @@ $B --config $C state      # shows the job as running, with its slot
 $B --config $C finish coder <event_id>   # a worker reports it ended (or --status failed)
 $B --config $C drain      # frees the slot and claims the next waiting job
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
+                          # (run and drain take the single-writer lock; emit, finish, state do not)
 ```
 
 Every command prints one JSON object per line.
