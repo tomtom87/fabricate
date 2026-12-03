@@ -39,3 +39,6 @@ secrets/
 inbox/
 runs/
 .fabricate/
+
+# Example factory state
+/examples/*/state/

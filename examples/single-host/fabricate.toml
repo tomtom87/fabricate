@@ -1,0 +1,31 @@
+# Minimal single-host factory. Paths are relative to this file.
+
+[factory]
+name = "single-host"
+state_root = "state"
+
+[repo]
+forge = "github"
+owner = "your-name"
+name = "your-repo"
+
+# One lane per scarce resource.
+[[lanes]]
+name = "coder"
+slots = 1
+
+[[lanes]]
+name = "ci"
+slots = 1
+
+[[routes]]
+kind = "spec.saved"
+lane = "coder"
+
+[[routes]]
+kind = "ci.*"
+lane = "ci"
+
+# Secrets are references only. Never put a value here.
+[secrets.forge_token]
+env = "FABRICATE_FORGE_TOKEN"

@@ -1,0 +1,184 @@
+//! `fabricated`: the headless Fabricate plant daemon.
+//!
+//! ```text
+//! fabricated --config fabricate.toml emit <kind> [--source S] [--payload JSON]
+//! fabricated --config fabricate.toml drain
+//! fabricated --config fabricate.toml state
+//! fabricated --config fabricate.toml run
+//! ```
+//!
+//! `run` drains any backlog, then reacts to filesystem events on
+//! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
+//! `notify`). It does not poll, sleep or use timers (docs/RULES.md §1).
+//! Every command writes one JSON object per line to stdout.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+
+use fabricate_core::config::Config;
+use fabricate_core::dispatcher::{Dispatcher, Outcome};
+use fabricate_core::event::Event;
+use fabricate_core::inbox::Inbox;
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde_json::{json, Value};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | drain | state | run>";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match real_main(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fabricated: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn real_main(args: &[String]) -> Res<()> {
+    let mut config: Option<PathBuf> = None;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--config" => config = Some(it.next().ok_or(USAGE)?.into()),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let config = config.unwrap_or_else(|| PathBuf::from("fabricate.toml"));
+    let cfg = load_config(&config)?;
+    let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
+    match cmd.as_str() {
+        "emit" => emit(&cfg, tail),
+        "drain" => drain(&cfg),
+        "state" => state(&cfg),
+        "run" => run(&cfg),
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// Load config; a relative `state_root` is relative to the config file.
+fn load_config(path: &Path) -> Res<Config> {
+    let mut cfg = Config::load(path)?;
+    if cfg.factory.state_root.is_relative() {
+        let base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        cfg.factory.state_root = base.join(&cfg.factory.state_root);
+    }
+    Ok(cfg)
+}
+
+fn print(v: &Value) -> Res<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn outcome_json(o: &Outcome) -> Option<Value> {
+    match o {
+        Outcome::Routed {
+            event_id,
+            lane,
+            new_job,
+        } => Some(json!({
+            "outcome": "routed", "event_id": event_id, "lane": lane, "new_job": new_job
+        })),
+        Outcome::Rejected { file, reason } => Some(json!({
+            "outcome": "rejected", "file": file, "reason": reason
+        })),
+        Outcome::Gone => None,
+    }
+}
+
+fn emit(cfg: &Config, args: &[String]) -> Res<()> {
+    let (kind, flags) = args.split_first().ok_or(USAGE)?;
+    let mut source = "cli".to_owned();
+    let mut payload = json!({});
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "--source" => source = it.next().ok_or(USAGE)?.clone(),
+            "--payload" => payload = serde_json::from_str(it.next().ok_or(USAGE)?)?,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let event = Event::new(kind, &source, payload)?;
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let path = inbox.emit(&event)?;
+    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
+fn drain(cfg: &Config) -> Res<()> {
+    let d = Dispatcher::open(cfg)?;
+    for o in d.drain()? {
+        if let Some(v) = outcome_json(&o) {
+            print(&v)?;
+        }
+    }
+    Ok(())
+}
+
+fn state(cfg: &Config) -> Res<()> {
+    let d = Dispatcher::open(cfg)?;
+    print(&json!({ "factory": cfg.factory.name, "lanes": d.lanes().snapshot()? }))
+}
+
+fn run(cfg: &Config) -> Res<()> {
+    let d = Dispatcher::open(cfg)?;
+    let events_dir = d.inbox().events_dir();
+
+    // Arm the watcher before draining, so nothing lands in the gap.
+    let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    watcher.watch(&events_dir, RecursiveMode::NonRecursive)?;
+
+    for o in d.drain()? {
+        if let Some(v) = outcome_json(&o) {
+            print(&v)?;
+        }
+    }
+    print(&json!({ "status": "ready", "factory": cfg.factory.name, "watching": events_dir }))?;
+
+    // Block on the next filesystem event. No timeouts, no polling.
+    for res in rx {
+        let ev = match res {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("fabricated: watch error: {e}");
+                continue;
+            }
+        };
+        if !matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+            continue;
+        }
+        for path in ev
+            .paths
+            .iter()
+            .filter(|p| p.parent() == Some(events_dir.as_path()))
+        {
+            if !Inbox::is_event_file(path) {
+                continue;
+            }
+            match d.handle(path) {
+                Ok(o) => {
+                    if let Some(v) = outcome_json(&o) {
+                        print(&v)?;
+                    }
+                }
+                Err(e) => eprintln!("fabricated: {}: {e}", path.display()),
+            }
+        }
+    }
+    Ok(())
+}
