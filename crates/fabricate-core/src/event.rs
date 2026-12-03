@@ -14,9 +14,20 @@ pub const JOB_CLAIMED: &str = "job.claimed";
 /// Whatever ran a job reports that it ended, freeing its slot.
 pub const JOB_FINISHED: &str = "job.finished";
 
+/// Someone opened a ticket: it needs a lane and a worktree.
+pub const TICKET_OPENED: &str = "ticket.opened";
+/// The ticket's worktree exists. Informational.
+pub const TICKET_WORKTREE_READY: &str = "ticket.worktree.ready";
+
 /// Kinds owned by the scheduler. They are never routed to lanes.
 pub fn is_scheduler_kind(kind: &str) -> bool {
     matches!(kind, JOB_QUEUED | JOB_CLAIMED | JOB_FINISHED)
+}
+
+/// Kinds the factory itself handles (scheduler and ticket kinds). They are
+/// never routed to lanes by `fabricate.toml`.
+pub fn is_system_kind(kind: &str) -> bool {
+    is_scheduler_kind(kind) || matches!(kind, TICKET_OPENED | TICKET_WORKTREE_READY)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -82,6 +93,30 @@ impl Event {
             JOB_FINISHED,
             "worker",
             serde_json::json!({ "lane": lane, "event_id": event_id, "status": status }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn ticket_opened(ticket: &str, base: Option<&str>) -> Self {
+        let mut payload = serde_json::json!({ "ticket": ticket });
+        if let Some(base) = base {
+            payload["base"] = serde_json::json!(base);
+        }
+        Self::new(TICKET_OPENED, "cli", payload).expect("static kind is valid")
+    }
+
+    pub fn ticket_worktree_ready(
+        ticket: &str,
+        path: &std::path::Path,
+        branch: &str,
+        backend: crate::probe::Backend,
+    ) -> Self {
+        Self::new(
+            TICKET_WORKTREE_READY,
+            "dispatcher",
+            serde_json::json!({
+                "ticket": ticket, "path": path, "branch": branch, "backend": backend
+            }),
         )
         .expect("static kind is valid")
     }

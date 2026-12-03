@@ -74,7 +74,9 @@ pub fn ticket_branch(ticket: &str) -> Result<String, WorktreeError> {
     Ok(format!("fabricate/{ticket}"))
 }
 
-fn safe_arg(what: &str, s: &str) -> Result<(), WorktreeError> {
+/// Refuse a ref argument that git could mistake for an option, or that has
+/// whitespace or control characters. git validates the rest.
+pub fn safe_arg(what: &str, s: &str) -> Result<(), WorktreeError> {
     if s.is_empty() || s.starts_with('-') || s.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(WorktreeError::BadRequest(format!("unsafe {what} `{s}`")));

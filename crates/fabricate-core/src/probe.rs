@@ -402,7 +402,33 @@ pub struct MachineProfile {
     pub reason: String,
 }
 
+/// `<state_root>/state/machine.json`
+pub fn machine_profile_path(state_root: &Path) -> PathBuf {
+    state_root.join("state").join("machine.json")
+}
+
 impl MachineProfile {
+    /// Read the last recorded profile, or `None` if none was recorded yet.
+    pub fn read(state_root: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read_to_string(machine_profile_path(state_root)) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Record this profile. Crate-private: only the dispatcher, which holds
+    /// the writer lock, writes machine state.
+    pub(crate) fn write(&self, state_root: &Path) -> std::io::Result<()> {
+        let path = machine_profile_path(state_root);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::atomic::write_json_atomic(&path, self)
+    }
+
     /// Probe this machine. Read-only apart from a probe file that is removed
     /// at once: a worktrees root that does not exist yet is probed through
     /// its nearest existing parent and is not created.

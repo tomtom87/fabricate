@@ -5,7 +5,6 @@
 //! always see a whole document.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -142,20 +141,9 @@ pub struct LaneStore {
     _lock: Arc<WriterLock>,
 }
 
-/// Write `value` as JSON by temp file + rename, so readers see whole files.
+/// Write `value` atomically (see [`crate::atomic`]).
 fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), LaneError> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    let tmp = path.with_file_name(format!(".{}.tmp", name.unwrap_or_default()));
-    let body = serde_json::to_vec_pretty(value).map_err(|e| LaneError::Corrupt {
-        path: path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-    {
-        let mut f = fs::File::create(&tmp).map_err(io(&tmp))?;
-        f.write_all(&body).map_err(io(&tmp))?;
-        f.sync_all().map_err(io(&tmp))?;
-    }
-    fs::rename(&tmp, path).map_err(io(path))
+    crate::atomic::write_json_atomic(path, value).map_err(io(path))
 }
 
 impl LaneStore {

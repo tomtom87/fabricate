@@ -8,11 +8,16 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use std::path::PathBuf;
+
 use crate::config::Config;
 use crate::event::{self, Event};
 use crate::inbox::{Inbox, InboxError};
 use crate::lanes::{FinishStatus, LaneError, LaneStore};
+use crate::probe::{Backend, MachineProfile, ProbeInput};
 use crate::router::Router;
+use crate::tickets::{self, TicketError, TicketReader, TicketRecord};
+use crate::worktree::{self, WorktreeRequest, WorktreeTools};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
@@ -20,6 +25,10 @@ pub enum DispatchError {
     Inbox(#[from] InboxError),
     #[error(transparent)]
     Lane(#[from] LaneError),
+    #[error(transparent)]
+    Ticket(#[from] TicketError),
+    #[error("cannot write machine state: {0}")]
+    Machine(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +50,16 @@ pub enum Outcome {
         event_id: String,
         status: FinishStatus,
         claimed: Vec<Claim>,
+    },
+    /// A `ticket.opened` was handled. `created` is false for a replay of a
+    /// ticket that was already open (nothing was touched).
+    TicketOpened {
+        ticket: String,
+        path: PathBuf,
+        branch: String,
+        backend: Backend,
+        reason: String,
+        created: bool,
     },
     /// An informational scheduler event (`job.claimed`), archived.
     Announced { kind: String },
@@ -68,6 +87,7 @@ struct FinishRef {
 
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
+    cfg: Config,
     inbox: Inbox,
     router: Router,
     lanes: LaneStore,
@@ -77,6 +97,7 @@ impl Dispatcher {
     pub fn open(cfg: &Config) -> Result<Self, DispatchError> {
         let root = &cfg.factory.state_root;
         Ok(Dispatcher {
+            cfg: cfg.clone(),
             inbox: Inbox::open(root)?,
             router: Router::new(&cfg.routes),
             lanes: LaneStore::open(root, &cfg.lanes)?,
@@ -109,7 +130,7 @@ impl Dispatcher {
             }
             Err(e) => return Err(e.into()),
         };
-        if event::is_scheduler_kind(&event.kind) {
+        if event::is_system_kind(&event.kind) {
             return self.handle_scheduler(path, &file, &event);
         }
         let Some(lane) = self.router.lane_for(&event.kind) else {
@@ -203,6 +224,7 @@ impl Dispatcher {
                     claimed,
                 })
             }
+            event::TICKET_OPENED => self.handle_ticket_opened(path, file, event),
             _ => {
                 self.inbox.mark_processed(path)?;
                 Ok(Outcome::Announced {
@@ -210,6 +232,139 @@ impl Dispatcher {
                 })
             }
         }
+    }
+
+    fn probe_input<'a>(&'a self, root: &'a std::path::Path) -> ProbeInput<'a> {
+        ProbeInput {
+            git_program: self.cfg.tools.git(),
+            cp_program: self.cfg.tools.cp(),
+            coworktree_program: self.cfg.tools.coworktree(),
+            worktrees_root: root,
+            checkout: self.cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()),
+            preference: self.cfg.worktrees.backend.into(),
+        }
+    }
+
+    /// Probe this machine now and record the result in `state/machine.json`.
+    /// The daemon calls this at start; opening a ticket does too, so the
+    /// recorded backend is always the one that was just used.
+    pub fn record_machine_profile(&self) -> Result<MachineProfile, DispatchError> {
+        let root = self.cfg.worktrees_root();
+        let profile = MachineProfile::probe(&self.probe_input(&root));
+        profile.write(&self.cfg.factory.state_root)?;
+        Ok(profile)
+    }
+
+    fn handle_ticket_opened(
+        &self,
+        path: &Path,
+        file: &str,
+        event: &Event,
+    ) -> Result<Outcome, DispatchError> {
+        #[derive(Deserialize)]
+        struct Opened {
+            ticket: String,
+            #[serde(default)]
+            base: Option<String>,
+        }
+        let req: Opened = match serde_json::from_value(event.payload.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.reject(
+                    path,
+                    file,
+                    format!("bad `ticket.opened` payload (ticket): {e}"),
+                )
+            }
+        };
+        let branch = match worktree::ticket_branch(&req.ticket) {
+            Ok(b) => b,
+            Err(e) => return self.reject(path, file, e.to_string()),
+        };
+        // Validate everything before touching disk.
+        if let Some(base) = req.base.as_deref() {
+            if let Err(e) = worktree::safe_arg("base ref", base) {
+                return self.reject(path, file, e.to_string());
+            }
+        }
+        let state_root = &self.cfg.factory.state_root;
+        let root = self.cfg.worktrees_root();
+        let wt_path = root.join(&req.ticket);
+
+        // A replay of a ticket that is already open changes nothing.
+        if let Some(rec) = TicketReader::new(state_root).get(&req.ticket)? {
+            self.inbox.mark_processed(path)?;
+            return Ok(Outcome::TicketOpened {
+                ticket: rec.ticket,
+                path: rec.path,
+                branch: rec.branch,
+                backend: rec.backend,
+                reason: rec.reason,
+                created: false,
+            });
+        }
+        let Some(checkout) = self.cfg.repo.as_ref().and_then(|r| r.checkout.as_ref()) else {
+            return self.reject(
+                path,
+                file,
+                "no `repo.checkout` is configured to make worktrees from".into(),
+            );
+        };
+        if wt_path.exists() {
+            return self.reject(
+                path,
+                file,
+                format!(
+                    "{} already exists and is not a recorded ticket",
+                    wt_path.display()
+                ),
+            );
+        }
+        if let Err(e) = std::fs::create_dir_all(&root) {
+            return self.reject(path, file, format!("cannot create {}: {e}", root.display()));
+        }
+
+        let profile = self.record_machine_profile()?;
+        let tools = WorktreeTools {
+            git: self.cfg.tools.git().to_owned(),
+            coworktree: profile.coworktree.clone(),
+        };
+        let wt_req = WorktreeRequest {
+            checkout,
+            path: &wt_path,
+            branch: &branch,
+            base: req.base.as_deref(),
+        };
+        if let Err(e) = worktree::add_worktree(profile.backend, &tools, &wt_req) {
+            return self.reject(path, file, e.to_string());
+        }
+        tickets::save(
+            state_root,
+            &TicketRecord {
+                ticket: req.ticket.clone(),
+                branch: branch.clone(),
+                path: wt_path.clone(),
+                backend: profile.backend,
+                reason: profile.reason.clone(),
+                base: req.base.clone(),
+                event_id: event.id.clone(),
+            },
+        )?;
+        self.inbox.emit(&Event::ticket_worktree_ready(
+            &req.ticket,
+            &wt_path,
+            &branch,
+            profile.backend,
+        ))?;
+        self.inbox.mark_processed(path)?;
+        Ok(Outcome::TicketOpened {
+            ticket: req.ticket,
+            path: wt_path,
+            branch,
+            backend: profile.backend,
+            reason: profile.reason,
+            created: true,
+        })
     }
 
     /// Handle pending events in emit order until the inbox is empty,
