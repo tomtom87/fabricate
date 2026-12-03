@@ -103,25 +103,61 @@ pub fn add_worktree(
         safe_arg("base ref", base)?;
     }
 
-    let mut cmd = match backend {
+    let mut cmd = worktree_command(backend, tools, req.checkout, "add")?;
+    cmd.args(["-b", req.branch]).arg(req.path);
+    if let Some(base) = req.base {
+        cmd.arg(base);
+    }
+    run(backend, cmd)
+}
+
+/// Remove a worktree created earlier. Plain runs `git -C <checkout>
+/// worktree remove <path>`; coworktree runs `git-coworktree remove
+/// <path>` from inside the checkout. Never `--force`: a dirty worktree
+/// is an error with git's message, and the files stay. The branch is
+/// left in the repository. A missing tool is an error, not a silent
+/// fallback. The path must be absolute.
+pub fn remove_worktree(
+    backend: Backend,
+    tools: &WorktreeTools,
+    checkout: &Path,
+    path: &Path,
+) -> Result<(), WorktreeError> {
+    if !path.is_absolute() {
+        return Err(WorktreeError::BadRequest(format!(
+            "worktree path {} must be absolute",
+            path.display()
+        )));
+    }
+    let mut cmd = worktree_command(backend, tools, checkout, "remove")?;
+    cmd.arg(path);
+    run(backend, cmd)
+}
+
+fn worktree_command(
+    backend: Backend,
+    tools: &WorktreeTools,
+    checkout: &Path,
+    subcmd: &str,
+) -> Result<Command, WorktreeError> {
+    match backend {
         Backend::Plain => {
             let mut c = Command::new(&tools.git);
-            c.arg("-C").arg(req.checkout).args(["worktree", "add"]);
-            c
+            c.arg("-C").arg(checkout).args(["worktree", subcmd]);
+            Ok(c)
         }
         Backend::Coworktree => {
             let tool = tools.coworktree.as_ref().ok_or_else(|| {
                 WorktreeError::BadRequest("git-coworktree was chosen but is not installed".into())
             })?;
             let mut c = Command::new(tool);
-            c.current_dir(req.checkout).arg("add");
-            c
+            c.current_dir(checkout).arg(subcmd);
+            Ok(c)
         }
-    };
-    cmd.args(["-b", req.branch]).arg(req.path);
-    if let Some(base) = req.base {
-        cmd.arg(base);
     }
+}
+
+fn run(backend: Backend, mut cmd: Command) -> Result<(), WorktreeError> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let command = format!(
         "{program} {}",
