@@ -179,3 +179,97 @@ fn an_unresolvable_token_reference_is_named_but_nothing_is_run() {
     assert!(m.contains("forge_token"), "{m}");
     assert!(!r.dir.path().join("ran").exists());
 }
+
+// The next three pin the adapter to what real `gh` 2.103.0 printed on
+// 2026-12-03 against tomtom87/fabricate (docs/forge-probe.md). The fake gh
+// prints those exact words, so a change in how errors are classified is
+// caught here and not only against GitHub.
+
+#[test]
+fn real_gh_bad_credentials_text_is_refused() {
+    let r = rig(
+        "github",
+        "echo 'HTTP 401: Bad credentials (https://api.github.com/graphql)' >&2; echo 'Try authenticating with:  gh auth login -h github.com' >&2; exit 1",
+        Some("tok-probe-9"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .find_open(&spec().repo, "fabricate/T-1")
+        .unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Refused(ref m) if m.contains("401")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn real_gh_missing_or_hidden_repository_text_is_a_failure_not_a_refusal() {
+    // GitHub answers the same way for a repository that does not exist and
+    // one the token cannot see, so the adapter cannot call it a refusal.
+    let r = rig(
+        "github",
+        "echo \"GraphQL: Could not resolve to a Repository with the name 'o/n'. (repository)\" >&2; exit 1",
+        Some("tok-probe-9"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .find_open(&spec().repo, "fabricate/T-1")
+        .unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Failed(ref m) if m.contains("Could not resolve to a Repository")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn real_gh_create_failure_for_a_missing_branch_is_a_failure() {
+    let r = rig(
+        "github",
+        "echo \"pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, No commits between main and fabricate/T-1, Head ref must be a branch (createPullRequest)\" >&2; exit 1",
+        Some("tok-probe-9"),
+    );
+    let err = forge_for(&r.cfg).unwrap().open(&spec()).unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Failed(ref m) if m.contains("No commits between")),
+        "{err:?}"
+    );
+}
+
+/// Read-only, against the real `gh` and the real GitHub. Off unless
+/// `FABRICATE_REAL_GH_REPO=owner/name` is set (and `gh` is signed in); it
+/// opens nothing. Run: `FABRICATE_REAL_GH_REPO=tomtom87/fabricate cargo test
+/// -p fabricate-core --test forge real_gh_read_only`.
+#[test]
+fn real_gh_read_only_listing_matches_what_the_adapter_parses() {
+    let Ok(slug) = std::env::var("FABRICATE_REAL_GH_REPO") else {
+        return;
+    };
+    let (owner, name) = slug.split_once('/').expect("owner/name");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_toml_str(&format!(
+        "[factory]\nname = \"real\"\nstate_root = \"{r}/state\"\n\n[repo]\nforge = \"github\"\nowner = \"{owner}\"\nname = \"{name}\"\ncheckout = \"{r}\"\n",
+        r = dir.path().display()
+    ))
+    .unwrap();
+    let forge = forge_for(&cfg).unwrap();
+    let repo = RepoRef {
+        owner: owner.into(),
+        name: name.into(),
+    };
+    // No such branch: the real output is `[]`, which is "none".
+    assert_eq!(
+        forge
+            .find_open(&repo, "fabricate/no-such-branch-for-a-probe")
+            .unwrap(),
+        None
+    );
+    // A repository that does not exist: a plain failure, with GitHub's words.
+    let nope = RepoRef {
+        owner: owner.into(),
+        name: "no-such-repo-for-a-probe".into(),
+    };
+    assert!(matches!(
+        forge.find_open(&nope, "x").unwrap_err(),
+        ForgeError::Failed(ref m) if m.contains("Could not resolve to a Repository")
+    ));
+}
