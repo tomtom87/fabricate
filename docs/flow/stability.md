@@ -19,3 +19,17 @@ routed B. The test now waits until both lines have been seen, in any order.
 
 The pre-fix test was recreated in a temporary file and deleted after the run;
 the failing count shows the race was real and the fix removes it.
+
+## 2026-12-03: "text file busy" in fake-tool test fixtures
+
+The probe tests build fake `git`, `cp` and `git-coworktree` scripts. Tests run
+on several threads, and a `fork` elsewhere while a script is still open for
+writing leaves a child holding that handle until it execs, so running the
+script fails with "text file busy". This is a test-fixture race, not a product
+bug. The shared `script()` helper (`tests/common/mod.rs`) now runs each script
+once before returning it, retrying while that is the error.
+
+| Fixture | Runs (8 workers in parallel) | Failures |
+|---|---|---|
+| Old fixture, recreated | 200 | **22** |
+| Fixed fixture (`probe_backend`, 20 tests) | 200 | **0** |
