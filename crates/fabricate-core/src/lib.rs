@@ -11,5 +11,6 @@ pub mod lock;
 pub mod probe;
 pub mod router;
 pub mod secrets;
+pub mod spec;
 pub mod tickets;
 pub mod worktree;
