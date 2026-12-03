@@ -56,7 +56,8 @@ $B --config $C state      # shows the job as running, with its slot
 $B --config $C finish coder <event_id>   # a worker reports it ended (or --status failed)
 $B --config $C drain      # frees the slot and claims the next waiting job
 $B --config $C probe      # git version, filesystem, reflink test, and the worktree backend it would use (read-only)
-$B --config $C open T-1   # ticket.opened; drain (or run) makes ./worktrees/T-1 on branch fabricate/T-1
+$B --config $C open T-1   # ticket.opened; drain (or run) makes a worktree for T-1 on branch fabricate/T-1
+                          # (set repo.checkout in the config to a local clone first)
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
                           # (run and drain take the single-writer lock; emit, finish, state do not)
 ```

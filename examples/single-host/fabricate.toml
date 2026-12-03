@@ -8,6 +8,15 @@ state_root = "state"
 forge = "github"
 owner = "your-name"
 name = "your-repo"
+# A local git clone that ticket worktrees are made from. Needed for
+# `fabricated open`. Relative paths are relative to this file.
+# checkout = "../../../your-repo"
+
+# Optional. Where ticket worktrees go (default: <state_root>/worktrees), and
+# "auto" (default) or "plain" to never use git-coworktree.
+# [worktrees]
+# root = "worktrees"
+# backend = "auto"
 
 # One lane per scarce resource.
 [[lanes]]
