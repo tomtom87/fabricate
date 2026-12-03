@@ -366,17 +366,23 @@ hooks, merge hooks. A failed spec check returns for re-spec, not a retry
 spiral.
 **Exit:** a canary ticket is implemented in a worktree with hooks, and a
 pull request is opened.
-**Status (2026-12-03):** the harness and hooks are built, covered by
-[F7](flow/F7-coder-hooks.md); see [coder.md](coder.md) and
-[workers.md](workers.md). Stages run in worker processes (`fabricated work
-<lane>`), not in the daemon, on events alone. An approved plan is coded in
-its ticket's worktree by any coder CLI: briefing hook, test first (the
-acceptance test must fail before code changes), end-of-task lint hooks, then
-the TDD hook. Failures and review rejections go back to the coder and are
-revised in place, with every attempt kept; after the budget is spent the
-ticket escalates for re-spec and is blocked until the spec changes. Not
-built: merge hooks, committing the work and opening the pull request (so
-the exit is not met yet), and a real coder adapter.
+**Status (2026-12-03):** built, and the exit is met against a fake forge.
+Covered by [F7](flow/F7-coder-hooks.md) (harness and hooks) and
+[F8](flow/F8-merge-pr.md) (merge hooks and the pull request); see
+[coder.md](coder.md), [merge.md](merge.md) and [workers.md](workers.md).
+Stages run in worker processes (`fabricated work <lane>`), not in the
+daemon, on events alone. An approved plan is coded in its ticket's worktree
+by any coder CLI: briefing hook, test first (the acceptance test must fail
+before code changes), end-of-task lint hooks, then the TDD hook. On
+`code.done` the merge hooks re-run the lint and the test, commit only the
+spec's files on `fabricate/<ticket>`, push without force, and open a pull
+request through a forge adapter (`pr.opened`, announced and routed). Failures
+and rejections go back to the coder and are revised in place, with every
+attempt kept; after the budget the ticket escalates for re-spec. The
+canary was exercised with a fake `gh` and a local bare remote; no real pull
+request has been opened. Not built: GitHub through the API without `gh`,
+other forges, merging the PR, a real coder adapter, and the outside
+watchdog for a crashed worker's orders (they stay `active`).
 
 **M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
 smoke tests, and a TDD audit. Autonomy remains off until the gate is green.
@@ -431,8 +437,9 @@ Still open:
    exact fields before any collection ships. Code and repo details are
    never in scope.
 4. **Forges in v1.** GitHub first is the natural start, because that is
-   where this repo and the lessons come from. Whether v1 also speaks to
-   other forges is unset.
+   where this repo and the lessons come from. The forge adapter is already an
+   interface (`Forge`, [merge.md](merge.md)) so others can follow; whether
+   v1 also ships more than GitHub is unset.
 5. **System 1 packaging.** v1 must support a local-hosted Jev-style
    engine. Whether Fabricate bundles one, or ships an adapter only, is
    unset.

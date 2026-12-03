@@ -41,14 +41,18 @@ working piece, the event-driven daemon core (M1).
   kept, and escalated after two failed rounds. Oversized plans are reported,
   not sent. All on events ([docs/specs.md](docs/specs.md),
   [F6](docs/flow/F6-spec-plan-grill.md)).
-- **Coder harness and hooks (M6, core): built.** Stages run in worker
+- **Coder harness, hooks and merge hooks (M6): built.** Stages run in worker
   processes (`fabricated work <lane>`), so a slow reviewer or coder never
   holds the daemon ([docs/workers.md](docs/workers.md)). An approved plan is
   coded in its ticket's worktree by any coder CLI, test first, through
   briefing, end-of-task lint and TDD hooks; failures and rejections are
   revised in place and escalate for re-spec when the budget is spent
-  ([docs/coder.md](docs/coder.md), [F7](docs/flow/F7-coder-hooks.md)). Merge
-  hooks and pull requests are not built yet.
+  ([docs/coder.md](docs/coder.md), [F7](docs/flow/F7-coder-hooks.md)). On
+  `code.done`, merge hooks re-run the checks, commit only the spec's files,
+  push the branch and open a pull request through a forge adapter (GitHub
+  via `gh`, token by reference); `pr.opened` is announced and routed
+  ([docs/merge.md](docs/merge.md), [F8](docs/flow/F8-merge-pr.md)). Proven
+  against a fake forge and a local bare remote, not a real GitHub.
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.

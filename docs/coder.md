@@ -73,10 +73,11 @@ returns for re-spec, not a retry spiral".
 
 ## Not built yet
 
-- **Merge hooks and the pull request** (the M6 exit). Nothing pushes the
-  branch or opens a PR yet.
-- **Committing** the coder's work: it is left in the worktree for review.
+- **Committing, pushing and the pull request** are the merge hooks, a separate
+  stage: [merge.md](merge.md). The coder leaves its work uncommitted in the
+  worktree.
 - **A real coder adapter.** The flow uses a fake script; any CLI that reads
   the brief on stdin and edits the working tree fits.
 - **Reviewing code.** `code.done` routes to a review lane; a reviewer that
-  emits `code.rejected` is configuration and a worker, not built in.
+  emits `code.rejected` is configuration and a worker, not built in. (The
+  merge hooks can also send `code.rejected` back, see merge.md.)

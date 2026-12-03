@@ -26,6 +26,14 @@ name = "your-repo"
 # [hooks]
 # end_of_task = [["cargo", "fmt", "--check"]]
 
+# Optional. Merge hooks for a lane with stage = "merge" (docs/merge.md): push
+# the ticket's branch and open a pull request. The token is a reference.
+# [merge]
+# base = "main"
+# token = "forge_token"
+# [tools]
+# gh = "gh"
+
 # One lane per scarce resource.
 [[lanes]]
 name = "coder"

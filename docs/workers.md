@@ -1,7 +1,7 @@
 # Workers
 
 The dispatcher routes events and hands out lane slots. It never does the
-work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`)
+work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`)
 has its work done by **workers**: separate `fabricated work <lane>`
 processes. A slow reviewer or coder holds only its own lane.
 
@@ -27,9 +27,14 @@ worker (notify on pending/) ─ rename ─► active/<event_id>.json   (only one
 - **Shared records take turns.** Two grills of one plan, or two coders on
   one ticket, serialise on an OS file lock (`state/plans/.<name>.lock`,
   `state/code/.<ticket>.lock`). The lock is dropped if a worker dies.
-- **A crashed worker** leaves its order in `active/`; `fabricated state`
-  shows `pending`, `active` and `done` per staged lane. Picking it back up is
-  for the outside watchdog (RULES.md §1); nothing in the core polls for it.
+- **A crashed worker leaves its order `active`.** If a worker dies between
+  claiming an order and finishing it, the order stays in `active/`, its job
+  stays running in its lane slot, and nothing retries it: the core has no
+  timers and does not poll. `fabricated state` shows `pending`, `active` and
+  `done` per staged lane, so a stuck order is visible. Noticing it and
+  re-queuing or failing it (an **outside watchdog**, RULES.md §1) is a later
+  slice and is not built. Until then a person can move the file back to
+  `pending/` or emit `job.finished` for it by hand (`fabricated finish`).
 
 ```sh
 fabricated --config fabricate.toml run            # the dispatcher
