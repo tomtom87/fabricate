@@ -167,3 +167,26 @@ alone.
 |---|---|---|---|
 | Whole daemon suite (F1–F13) | `2568107` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `2568107` | 200 | **0** |
+
+## 2026-12-03: the outside watchdog under load (F14)
+
+After the watchdog landed (the `fabricate-watchdog` crate, claim records on
+active orders, `fabricated watchdog`) and `pm brief --shareable`, the suites
+were repeated on `cca3fe3` (8 workers × 25 = 200), in a separate worktree of
+that commit. The daemon suite now includes F14 (a worker killed mid-order by
+its own coder, then found, reported, requeued and finished by a new worker;
+a slow worker that is reported and left alone) as well as F1–F13. The core
+suite includes the process-identity and claim tests; the watchdog crate's
+tests (dead and reused pids, requeue rules, announce-once, the single-run
+lock) were stressed on their own.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F14) | `cca3fe3` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `cca3fe3` | 200 | **0** |
+| Watchdog crate (`STRESS_PKG=fabricate-watchdog`) | `cca3fe3` | 200 | **0** |
+
+One flake was found and fixed while writing it: a test thread that forks (to
+make a process to kill) briefly holds a copy of another test thread's open
+watchdog lock, so the lock looked taken. Real runs are single threaded; the
+watchdog tests now take turns around the fork.
