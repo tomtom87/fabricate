@@ -3,8 +3,10 @@
 //! ```text
 //! fabricated --config fabricate.toml emit <kind> [--source S] [--payload JSON]
 //! fabricated --config fabricate.toml finish <lane> <event_id> [--status ok|failed]
+//! fabricated --config fabricate.toml open <ticket> [--base REF]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
+//! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml run
 //! ```
 //!
@@ -15,6 +17,12 @@
 //! `finish` is how a worker reports a job ended: it emits `job.finished`,
 //! and the running daemon (or the next `drain`) frees the slot and claims
 //! the next waiting job.
+//!
+//! `open` emits `ticket.opened`; the daemon (or the next `drain`) probes the
+//! machine, picks git-coworktree or plain `git worktree add`, creates the
+//! worktree and records the backend in `state/tickets/` and `state/machine.json`.
+//! `probe` prints what this machine supports and what backend would be used;
+//! it takes no lock and creates nothing.
 //!
 //! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
@@ -27,16 +35,18 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use fabricate_core::config::Config;
-use fabricate_core::dispatcher::{Claim, Dispatcher, Outcome};
+use fabricate_core::dispatcher::{probe_machine, Claim, Dispatcher, Outcome};
 use fabricate_core::event::Event;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::lanes::{FinishStatus, LaneReader};
+use fabricate_core::probe::MachineProfile;
+use fabricate_core::tickets::TicketReader;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | drain | state | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | drain | state | probe | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -69,23 +79,24 @@ fn real_main(args: &[String]) -> Res<()> {
     match cmd.as_str() {
         "emit" => emit(&cfg, tail),
         "finish" => finish(&cfg, tail),
+        "open" => open(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
+        "probe" => probe(&cfg),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
 }
 
-/// Load config; a relative `state_root` is relative to the config file.
+/// Load config; relative `state_root`, `repo.checkout` and `worktrees.root`
+/// are relative to the config file.
 fn load_config(path: &Path) -> Res<Config> {
     let mut cfg = Config::load(path)?;
-    if cfg.factory.state_root.is_relative() {
-        let base = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        cfg.factory.state_root = base.join(&cfg.factory.state_root);
-    }
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    cfg.resolve_paths(base);
     Ok(cfg)
 }
 
@@ -180,6 +191,19 @@ fn finish(cfg: &Config, args: &[String]) -> Res<()> {
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
 }
 
+fn open(cfg: &Config, args: &[String]) -> Res<()> {
+    let (ticket, flags) = args.split_first().ok_or(USAGE)?;
+    let base = match flags {
+        [] => None,
+        [flag, r] if flag == "--base" => Some(r.as_str()),
+        _ => return Err(USAGE.into()),
+    };
+    let event = Event::ticket_opened(ticket, base);
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let path = inbox.emit(&event)?;
+    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
 fn drain(cfg: &Config) -> Res<()> {
     let d = Dispatcher::open(cfg)?;
     for o in d.drain()? {
@@ -191,10 +215,22 @@ fn drain(cfg: &Config) -> Res<()> {
 }
 
 /// Read-only: takes no lock and writes nothing, so it is safe next to the
-/// running daemon.
+/// running daemon. `machine` is what the daemon last recorded (null before).
 fn state(cfg: &Config) -> Res<()> {
     let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes);
-    print(&json!({ "factory": cfg.factory.name, "lanes": lanes.snapshot()? }))
+    let tickets = TicketReader::new(&cfg.factory.state_root).list()?;
+    let machine = MachineProfile::read(&cfg.factory.state_root)?;
+    print(&json!({
+        "factory": cfg.factory.name,
+        "lanes": lanes.snapshot()?,
+        "tickets": tickets,
+        "machine": machine,
+    }))
+}
+
+/// Read-only: probes this machine now. No lock, no files created.
+fn probe(cfg: &Config) -> Res<()> {
+    print(&serde_json::to_value(probe_machine(cfg))?)
 }
 
 fn run(cfg: &Config) -> Res<()> {
@@ -205,6 +241,13 @@ fn run(cfg: &Config) -> Res<()> {
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&events_dir, RecursiveMode::NonRecursive)?;
+
+    // Record what this machine can do before taking work.
+    let profile = d.record_machine_profile()?;
+    print(&json!({
+        "status": "probed", "backend": profile.backend, "reason": profile.reason,
+        "git_version": profile.git_version
+    }))?;
 
     // Starting is an event: lanes whose jobs were left waiting get woken.
     d.reconcile()?;

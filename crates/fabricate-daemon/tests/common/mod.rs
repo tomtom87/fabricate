@@ -122,3 +122,128 @@ impl Running {
         }
     }
 }
+
+// ---- git and fake tools (unix) ----
+
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use unix_tools::*;
+
+#[cfg(unix)]
+mod unix_tools {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Write an executable shell script and run it once, retrying while exec
+    /// reports "text file busy" (another thread's fork can briefly hold the
+    /// write handle). Scripts must be harmless with no arguments.
+    pub fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..10_000 {
+            match Command::new(&p).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::yield_now();
+                }
+                _ => return p,
+            }
+        }
+        panic!("{} stayed busy", p.display());
+    }
+
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A repo at `dir/checkout` with a README on `main`.
+    pub fn init_repo(dir: &Path) -> PathBuf {
+        let co = dir.join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        git(&co, &["init", "-q", "-b", "main"]);
+        std::fs::write(co.join("README"), "hello\n").unwrap();
+        git(&co, &["add", "."]);
+        git(&co, &["commit", "-q", "-m", "init"]);
+        co
+    }
+
+    pub fn real_git() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|d| d.join("git"))
+            .find(|p| p.is_file())
+            .expect("git on PATH")
+    }
+
+    pub struct FakeTools {
+        pub dir: tempfile::TempDir,
+        pub git: PathBuf,
+        pub cp: PathBuf,
+        pub coworktree: PathBuf,
+        pub record: PathBuf,
+    }
+
+    /// `git_version` is what the fake git reports; everything else runs the
+    /// real git. `cp_ok` is whether the fake cp "can reflink". The fake
+    /// git-coworktree records `cwd|args` per call, then runs `git worktree add`.
+    pub fn fake_tools(git_version: &str, cp_ok: bool) -> FakeTools {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("coworktree.calls");
+        let real = real_git();
+        let git = script(
+            dir.path(),
+            "git",
+            &format!(
+                "[ \"$#\" -eq 0 ] && exit 0\n[ \"$1\" = \"--version\" ] && {{ echo 'git version {git_version}'; exit 0; }}\nexec {} \"$@\"",
+                real.display()
+            ),
+        );
+        let cp = script(
+            dir.path(),
+            "cp",
+            if cp_ok {
+                "exit 0"
+            } else {
+                "echo 'cp: failed to clone: Operation not supported' >&2; exit 1"
+            },
+        );
+        let coworktree = script(
+            dir.path(),
+            "git-coworktree",
+            &format!(
+                "[ \"$#\" -eq 0 ] && exit 0\necho \"$PWD|$*\" >> '{}'\nshift\nexec {} worktree add \"$@\"",
+                record.display(),
+                real.display()
+            ),
+        );
+        FakeTools {
+            dir,
+            git,
+            cp,
+            coworktree,
+            record,
+        }
+    }
+
+    pub fn coworktree_calls(f: &FakeTools) -> Vec<String> {
+        std::fs::read_to_string(&f.record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}

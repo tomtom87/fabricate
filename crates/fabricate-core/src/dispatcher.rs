@@ -85,6 +85,20 @@ struct FinishRef {
     status: FinishStatus,
 }
 
+/// Probe this machine for the configured repo and worktrees root. Read-only:
+/// takes no lock and creates nothing, so it is safe next to a running daemon.
+pub fn probe_machine(cfg: &Config) -> MachineProfile {
+    let root = cfg.worktrees_root();
+    MachineProfile::probe(&ProbeInput {
+        git_program: cfg.tools.git(),
+        cp_program: cfg.tools.cp(),
+        coworktree_program: cfg.tools.coworktree(),
+        worktrees_root: &root,
+        checkout: cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()),
+        preference: cfg.worktrees.backend.into(),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
     cfg: Config,
@@ -234,23 +248,11 @@ impl Dispatcher {
         }
     }
 
-    fn probe_input<'a>(&'a self, root: &'a std::path::Path) -> ProbeInput<'a> {
-        ProbeInput {
-            git_program: self.cfg.tools.git(),
-            cp_program: self.cfg.tools.cp(),
-            coworktree_program: self.cfg.tools.coworktree(),
-            worktrees_root: root,
-            checkout: self.cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()),
-            preference: self.cfg.worktrees.backend.into(),
-        }
-    }
-
     /// Probe this machine now and record the result in `state/machine.json`.
     /// The daemon calls this at start; opening a ticket does too, so the
     /// recorded backend is always the one that was just used.
     pub fn record_machine_profile(&self) -> Result<MachineProfile, DispatchError> {
-        let root = self.cfg.worktrees_root();
-        let profile = MachineProfile::probe(&self.probe_input(&root));
+        let profile = probe_machine(&self.cfg);
         profile.write(&self.cfg.factory.state_root)?;
         Ok(profile)
     }
