@@ -56,3 +56,15 @@ After ticket-close landed, both suites were repeated on `185561f`
 |---|---|---|---|
 | Whole daemon suite (F1–F5) | `185561f` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `185561f` | 200 | **0** |
+
+## 2026-12-03: specs, plans and grill under load (F6)
+
+After M5 landed, both suites were repeated on `d149a98` (8 workers × 25 =
+200). The daemon suite now includes F6 (spec → plan → grill, with a fake
+reviewer process per round) as well as F1–F5. The core suite includes the
+spec lint, grill and stage tests.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F6) | `d149a98` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `d149a98` | 200 | **0** |
