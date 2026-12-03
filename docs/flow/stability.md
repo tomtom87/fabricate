@@ -82,3 +82,16 @@ the work-queue and coder-harness tests.
 |---|---|---|---|
 | Whole daemon suite (F1–F7) | `fc95ab9` | 200, twice | **0**, **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `fc95ab9` | 200, twice | **0**, **0** |
+
+## 2026-12-03: merge hooks and the forge adapter under load (F8)
+
+After the merge hooks landed, both suites were repeated on `c2528b6`
+(8 workers × 25 = 200). The daemon suite now includes F8 (daemon plus
+`grill`, `coder` and `merge` workers, real git, a local bare remote, a fake
+`gh`) as well as F1–F7. The core suite includes the forge adapter and merge
+tests.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F8) | `c2528b6` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `c2528b6` | 200 | **0** |
