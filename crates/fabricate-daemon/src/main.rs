@@ -142,6 +142,16 @@ fn outcome_json(o: &Outcome) -> Option<Value> {
             "outcome": "ticket_opened", "ticket": ticket, "path": path, "branch": branch,
             "backend": backend, "reason": reason, "created": created
         })),
+        Outcome::TicketClosed {
+            ticket,
+            path,
+            branch,
+            backend,
+            removed,
+        } => Some(json!({
+            "outcome": "ticket_closed", "ticket": ticket, "path": path, "branch": branch,
+            "backend": backend, "removed": removed
+        })),
         Outcome::Announced { kind } => Some(json!({ "outcome": "announced", "kind": kind })),
         Outcome::Gone => None,
     }

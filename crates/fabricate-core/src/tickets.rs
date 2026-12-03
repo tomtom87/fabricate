@@ -64,6 +64,19 @@ pub(crate) fn save(state_root: &Path, rec: &TicketRecord) -> Result<(), TicketEr
     write_json_atomic(&path, rec).map_err(io(path))
 }
 
+/// Drop a record. Crate-private: only the dispatcher, which holds the
+/// writer lock, may write ticket state. Missing is not an error, so a
+/// close can finish cleaning up after a crash between the worktree
+/// removal and this delete.
+pub(crate) fn remove(state_root: &Path, ticket: &str) -> Result<(), TicketError> {
+    let path = dir(state_root).join(format!("{ticket}.json"));
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(TicketError::Io { path, source }),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TicketReader {
     dir: PathBuf,

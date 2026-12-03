@@ -399,3 +399,210 @@ fn recording_the_machine_profile_writes_machine_json() {
         .unwrap();
     assert_eq!(read, p);
 }
+
+fn close_ticket(r: &Rig, ticket: &str) -> Vec<Outcome> {
+    r.disp.inbox().emit(&Event::ticket_closed(ticket)).unwrap();
+    r.disp.drain().unwrap()
+}
+
+fn closed(outs: &[Outcome]) -> &Outcome {
+    outs.iter()
+        .find(|o| matches!(o, Outcome::TicketClosed { .. }))
+        .unwrap_or_else(|| panic!("no TicketClosed in {outs:?}"))
+}
+
+#[test]
+fn closing_an_open_ticket_removes_the_worktree_and_keeps_the_branch() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-20");
+    let path = r.dir.path().join("worktrees/T-20");
+    assert!(path.join("README").is_file());
+    let outs = close_ticket(&r, "T-20");
+    let Outcome::TicketClosed {
+        ticket,
+        path: closed_path,
+        branch,
+        backend,
+        removed,
+    } = closed(&outs)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (ticket.as_str(), branch.as_str(), *backend, *removed),
+        ("T-20", "fabricate/T-20", Some(Backend::Plain), true)
+    );
+    assert_eq!(closed_path, &path);
+    assert!(!path.exists(), "the worktree directory must be gone");
+    assert!(!git(&r.checkout, &["worktree", "list"]).contains("T-20"));
+    assert!(
+        git(&r.checkout, &["branch", "--list", "fabricate/T-20"]).contains("fabricate/T-20"),
+        "closing does not delete the branch"
+    );
+    assert!(TicketReader::new(&r.cfg.factory.state_root)
+        .get("T-20")
+        .unwrap()
+        .is_none());
+    let kinds = processed_kinds(&r);
+    assert!(
+        kinds.contains(&"ticket.closed".into())
+            && kinds.contains(&"ticket.worktree.removed".into()),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn a_capable_machine_closes_the_ticket_with_git_coworktree_remove() {
+    let r = rig("2.47.3", true, "");
+    open_ticket(&r, "T-21");
+    let path = r.dir.path().join("worktrees/T-21");
+    let outs = close_ticket(&r, "T-21");
+    let Outcome::TicketClosed {
+        backend, removed, ..
+    } = closed(&outs)
+    else {
+        unreachable!()
+    };
+    assert_eq!((*backend, *removed), (Some(Backend::Coworktree), true));
+    let calls = coworktree_calls(&r.tools);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let (cwd, args) = &calls[1];
+    assert_eq!(
+        std::path::Path::new(cwd).canonicalize().unwrap(),
+        r.checkout.canonicalize().unwrap()
+    );
+    assert_eq!(args, &format!("remove {}", path.display()));
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_replayed_ticket_closed_changes_nothing() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-22");
+    close_ticket(&r, "T-22");
+    let removed_before = processed_kinds(&r)
+        .into_iter()
+        .filter(|k| k == "ticket.worktree.removed")
+        .count();
+    let outs = close_ticket(&r, "T-22");
+    let Outcome::TicketClosed {
+        removed, backend, ..
+    } = closed(&outs)
+    else {
+        unreachable!()
+    };
+    assert_eq!((*removed, *backend), (false, None));
+    assert_eq!(
+        processed_kinds(&r)
+            .into_iter()
+            .filter(|k| k == "ticket.worktree.removed")
+            .count(),
+        removed_before,
+        "a replay must not announce a second removal"
+    );
+}
+
+#[test]
+fn closing_a_ticket_that_was_never_opened_is_already_done() {
+    let r = rig("2.47.3", false, "");
+    let outs = close_ticket(&r, "T-never");
+    let Outcome::TicketClosed { removed, .. } = closed(&outs) else {
+        unreachable!()
+    };
+    assert!(!*removed);
+    assert!(
+        !r.dir.path().join("worktrees").exists()
+            || !r.dir.path().join("worktrees/T-never").exists()
+    );
+}
+
+#[test]
+fn bad_close_requests_are_rejected_and_touch_nothing() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-23");
+    let ev = Event::new("ticket.closed", "cli", json!({})).unwrap();
+    let p = r.disp.inbox().emit(&ev).unwrap();
+    assert!(matches!(
+        r.disp.handle(&p).unwrap(),
+        Outcome::Rejected { .. }
+    ));
+    let ev = Event::ticket_closed("../escape");
+    let p = r.disp.inbox().emit(&ev).unwrap();
+    assert!(matches!(
+        r.disp.handle(&p).unwrap(),
+        Outcome::Rejected { .. }
+    ));
+    assert!(r.dir.path().join("worktrees/T-23/README").is_file());
+    assert!(TicketReader::new(&r.cfg.factory.state_root)
+        .get("T-23")
+        .unwrap()
+        .is_some());
+    assert!(!r.dir.path().join("escape").exists());
+}
+
+#[test]
+fn a_dirty_worktree_is_rejected_and_kept() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-24");
+    let path = r.dir.path().join("worktrees/T-24");
+    std::fs::write(path.join("scratch"), "keep").unwrap();
+    let outs = close_ticket(&r, "T-24");
+    assert!(
+        outs.iter().any(|o| matches!(o, Outcome::Rejected { reason, .. } if reason.contains("force") || reason.contains("modified") || reason.contains("untracked"))),
+        "{outs:?}"
+    );
+    assert!(path.join("scratch").is_file());
+    assert!(TicketReader::new(&r.cfg.factory.state_root)
+        .get("T-24")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn an_unrecorded_directory_is_not_removed() {
+    let r = rig("2.47.3", false, "");
+    let stray = r.dir.path().join("worktrees/T-stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("keep"), "x").unwrap();
+    let outs = close_ticket(&r, "T-stray");
+    assert!(
+        outs.iter().any(|o| matches!(o, Outcome::Rejected { .. })),
+        "{outs:?}"
+    );
+    assert!(stray.join("keep").is_file());
+}
+
+#[test]
+fn a_vanished_worktree_still_drops_the_ticket_record() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-25");
+    let path = r.dir.path().join("worktrees/T-25");
+    std::fs::remove_dir_all(&path).unwrap();
+    let outs = close_ticket(&r, "T-25");
+    let Outcome::TicketClosed { removed, .. } = closed(&outs) else {
+        unreachable!()
+    };
+    assert!(*removed);
+    assert!(TicketReader::new(&r.cfg.factory.state_root)
+        .get("T-25")
+        .unwrap()
+        .is_none());
+    assert!(!git(&r.checkout, &["worktree", "list"]).contains("T-25"));
+}
+
+#[test]
+fn closing_one_ticket_leaves_the_others() {
+    let r = rig("2.47.3", false, "");
+    open_ticket(&r, "T-a");
+    open_ticket(&r, "T-b");
+    close_ticket(&r, "T-a");
+    let names: Vec<_> = TicketReader::new(&r.cfg.factory.state_root)
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.ticket)
+        .collect();
+    assert_eq!(names, vec!["T-b"]);
+    assert!(r.dir.path().join("worktrees/T-b/README").is_file());
+    assert!(!r.dir.path().join("worktrees/T-a").exists());
+}

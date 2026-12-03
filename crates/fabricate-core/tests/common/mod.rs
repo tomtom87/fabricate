@@ -97,7 +97,7 @@ pub fn fake_tools(git_version: &str, cp_ok: bool) -> FakeTools {
         dir.path(),
         "git-coworktree",
         &format!(
-            "[ \"$#\" -eq 0 ] && exit 0\necho \"$PWD|$*\" >> '{}'\nshift\nexec {} worktree add \"$@\"",
+            "[ \"$#\" -eq 0 ] && exit 0\necho \"$PWD|$*\" >> '{}'\nexec {} worktree \"$@\"",
             record.display(),
             real_git().display()
         ),

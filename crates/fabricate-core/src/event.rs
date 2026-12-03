@@ -18,6 +18,10 @@ pub const JOB_FINISHED: &str = "job.finished";
 pub const TICKET_OPENED: &str = "ticket.opened";
 /// The ticket's worktree exists. Informational.
 pub const TICKET_WORKTREE_READY: &str = "ticket.worktree.ready";
+/// Someone closed a ticket: its worktree should be removed.
+pub const TICKET_CLOSED: &str = "ticket.closed";
+/// The ticket's worktree is gone. Informational.
+pub const TICKET_WORKTREE_REMOVED: &str = "ticket.worktree.removed";
 
 /// Kinds owned by the scheduler. They are never routed to lanes.
 pub fn is_scheduler_kind(kind: &str) -> bool {
@@ -27,7 +31,11 @@ pub fn is_scheduler_kind(kind: &str) -> bool {
 /// Kinds the factory itself handles (scheduler and ticket kinds). They are
 /// never routed to lanes by `fabricate.toml`.
 pub fn is_system_kind(kind: &str) -> bool {
-    is_scheduler_kind(kind) || matches!(kind, TICKET_OPENED | TICKET_WORKTREE_READY)
+    is_scheduler_kind(kind)
+        || matches!(
+            kind,
+            TICKET_OPENED | TICKET_WORKTREE_READY | TICKET_CLOSED | TICKET_WORKTREE_REMOVED
+        )
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -113,6 +121,31 @@ impl Event {
     ) -> Self {
         Self::new(
             TICKET_WORKTREE_READY,
+            "dispatcher",
+            serde_json::json!({
+                "ticket": ticket, "path": path, "branch": branch, "backend": backend
+            }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn ticket_closed(ticket: &str) -> Self {
+        Self::new(
+            TICKET_CLOSED,
+            "cli",
+            serde_json::json!({ "ticket": ticket }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn ticket_worktree_removed(
+        ticket: &str,
+        path: &std::path::Path,
+        branch: &str,
+        backend: crate::probe::Backend,
+    ) -> Self {
+        Self::new(
+            TICKET_WORKTREE_REMOVED,
             "dispatcher",
             serde_json::json!({
                 "ticket": ticket, "path": path, "branch": branch, "backend": backend

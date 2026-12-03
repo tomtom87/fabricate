@@ -61,6 +61,16 @@ pub enum Outcome {
         reason: String,
         created: bool,
     },
+    /// A `ticket.closed` was handled. `removed` is false for a replay of a
+    /// ticket that is already gone (nothing was touched). `backend` is
+    /// `None` when there was no record to read it from.
+    TicketClosed {
+        ticket: String,
+        path: PathBuf,
+        branch: String,
+        backend: Option<Backend>,
+        removed: bool,
+    },
     /// An informational scheduler event (`job.claimed`), archived.
     Announced { kind: String },
     /// The file was already handled (or removed) before we got to it.
@@ -239,6 +249,7 @@ impl Dispatcher {
                 })
             }
             event::TICKET_OPENED => self.handle_ticket_opened(path, file, event),
+            event::TICKET_CLOSED => self.handle_ticket_closed(path, file, event),
             _ => {
                 self.inbox.mark_processed(path)?;
                 Ok(Outcome::Announced {
@@ -366,6 +377,98 @@ impl Dispatcher {
             backend: profile.backend,
             reason: profile.reason,
             created: true,
+        })
+    }
+
+    fn worktree_tools(&self) -> WorktreeTools {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        WorktreeTools {
+            git: self.cfg.tools.git().to_owned(),
+            coworktree: crate::probe::resolve_program(self.cfg.tools.coworktree(), &path_var),
+        }
+    }
+
+    fn handle_ticket_closed(
+        &self,
+        path: &Path,
+        file: &str,
+        event: &Event,
+    ) -> Result<Outcome, DispatchError> {
+        #[derive(Deserialize)]
+        struct Closed {
+            ticket: String,
+        }
+        let req: Closed = match serde_json::from_value(event.payload.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.reject(
+                    path,
+                    file,
+                    format!("bad `ticket.closed` payload (ticket): {e}"),
+                )
+            }
+        };
+        let branch = match worktree::ticket_branch(&req.ticket) {
+            Ok(b) => b,
+            Err(e) => return self.reject(path, file, e.to_string()),
+        };
+        let state_root = &self.cfg.factory.state_root;
+        let wt_path = self.cfg.worktrees_root().join(&req.ticket);
+
+        // A replay (or a close of a ticket that was never opened) of a
+        // path that is not a recorded ticket: do nothing, unless an
+        // unrecorded directory is in the way — we will not delete it.
+        let rec = TicketReader::new(state_root).get(&req.ticket)?;
+        if rec.is_none() {
+            if wt_path.exists() {
+                return self.reject(
+                    path,
+                    file,
+                    format!(
+                        "{} already exists and is not a recorded ticket",
+                        wt_path.display()
+                    ),
+                );
+            }
+            self.inbox.mark_processed(path)?;
+            return Ok(Outcome::TicketClosed {
+                ticket: req.ticket,
+                path: wt_path,
+                branch,
+                backend: None,
+                removed: false,
+            });
+        }
+        let rec = rec.unwrap();
+        let Some(checkout) = self.cfg.repo.as_ref().and_then(|r| r.checkout.as_ref()) else {
+            return self.reject(
+                path,
+                file,
+                "no `repo.checkout` is configured to remove worktrees from".into(),
+            );
+        };
+        let tools = self.worktree_tools();
+        if let Err(e) = worktree::remove_worktree(rec.backend, &tools, checkout, &rec.path) {
+            if rec.path.exists() {
+                return self.reject(path, file, e.to_string());
+            }
+            // The directory is already gone; drop the record anyway so a
+            // vanished worktree does not leave a stale ticket.
+        }
+        tickets::remove(state_root, &rec.ticket)?;
+        self.inbox.emit(&Event::ticket_worktree_removed(
+            &rec.ticket,
+            &rec.path,
+            &rec.branch,
+            rec.backend,
+        ))?;
+        self.inbox.mark_processed(path)?;
+        Ok(Outcome::TicketClosed {
+            ticket: rec.ticket,
+            path: rec.path,
+            branch: rec.branch,
+            backend: Some(rec.backend),
+            removed: true,
         })
     }
 
