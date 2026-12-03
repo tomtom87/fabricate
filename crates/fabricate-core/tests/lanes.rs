@@ -101,3 +101,128 @@ fn snapshot_lists_all_lanes_in_config_order() {
     let names: Vec<_> = s.snapshot().unwrap().into_iter().map(|l| l.lane).collect();
     assert_eq!(names, vec!["coder", "ci"]);
 }
+
+// ---- claiming and finishing (slots) ----
+
+use fabricate_core::lanes::FinishStatus;
+
+fn enqueue_n(s: &LaneStore, lane: &str, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|_| {
+            let ev = Event::new("spec.saved", "t", json!({})).unwrap();
+            s.enqueue(lane, &ev).unwrap();
+            ev.id
+        })
+        .collect()
+}
+
+#[test]
+fn claim_moves_the_oldest_queued_job_to_slot_zero() {
+    let (_d, s) = store();
+    let ids = enqueue_n(&s, "coder", 2);
+    let run = s.claim_next("coder").unwrap().expect("claimed");
+    assert_eq!(run.job.event_id, ids[0]);
+    assert_eq!(run.slot, 0);
+    let st = s.load("coder").unwrap();
+    assert_eq!(st.running, vec![run]);
+    assert_eq!(st.queued.len(), 1);
+    assert_eq!(st.queued[0].event_id, ids[1]);
+}
+
+#[test]
+fn claim_on_an_empty_queue_is_none() {
+    let (_d, s) = store();
+    assert!(s.claim_next("coder").unwrap().is_none());
+}
+
+#[test]
+fn claim_stops_when_every_slot_is_taken() {
+    let (_d, s) = store();
+    enqueue_n(&s, "coder", 2); // 1 slot
+    assert!(s.claim_next("coder").unwrap().is_some());
+    assert!(s.claim_next("coder").unwrap().is_none(), "no free slot");
+    enqueue_n(&s, "ci", 3); // 2 slots
+    let a = s.claim_next("ci").unwrap().unwrap();
+    let b = s.claim_next("ci").unwrap().unwrap();
+    assert_eq!((a.slot, b.slot), (0, 1));
+    assert!(s.claim_next("ci").unwrap().is_none());
+}
+
+#[test]
+fn finish_frees_the_slot_and_records_the_result() {
+    let (dir, s) = store();
+    let ids = enqueue_n(&s, "coder", 2);
+    s.claim_next("coder").unwrap();
+    let fin = s.finish("coder", &ids[0], FinishStatus::Ok).unwrap();
+    assert_eq!(fin.job.event_id, ids[0]);
+    assert_eq!(fin.status, FinishStatus::Ok);
+    assert!(s.load("coder").unwrap().running.is_empty());
+    let rec = dir
+        .path()
+        .join(format!("state/finished/coder/{}.json", ids[0]));
+    assert!(rec.is_file(), "finished record missing");
+    // The freed slot is reused for the next job.
+    let next = s.claim_next("coder").unwrap().unwrap();
+    assert_eq!(
+        (next.job.event_id.as_str(), next.slot),
+        (ids[1].as_str(), 0)
+    );
+}
+
+#[test]
+fn a_failed_finish_is_recorded_as_failed() {
+    let (dir, s) = store();
+    let ids = enqueue_n(&s, "coder", 1);
+    s.claim_next("coder").unwrap();
+    let fin = s.finish("coder", &ids[0], FinishStatus::Failed).unwrap();
+    assert_eq!(fin.status, FinishStatus::Failed);
+    let text = std::fs::read_to_string(
+        dir.path()
+            .join(format!("state/finished/coder/{}.json", ids[0])),
+    )
+    .unwrap();
+    assert!(text.contains("\"failed\""));
+}
+
+#[test]
+fn finishing_a_job_that_is_not_running_is_an_error() {
+    let (_d, s) = store();
+    let ids = enqueue_n(&s, "coder", 1); // queued, never claimed
+    assert!(matches!(
+        s.finish("coder", &ids[0], FinishStatus::Ok),
+        Err(LaneError::NotRunning { .. })
+    ));
+    assert!(matches!(
+        s.finish("coder", "nope", FinishStatus::Ok),
+        Err(LaneError::NotRunning { .. })
+    ));
+}
+
+#[test]
+fn running_jobs_survive_reopen_and_slots_follow_config() {
+    let (dir, s) = store();
+    enqueue_n(&s, "ci", 3);
+    s.claim_next("ci").unwrap();
+    s.claim_next("ci").unwrap();
+    // Config shrinks ci to one slot: running jobs are kept, nothing new is claimed.
+    let lanes = vec![LaneConfig {
+        name: "ci".into(),
+        slots: 1,
+    }];
+    let s2 = LaneStore::open(dir.path(), &lanes).unwrap();
+    assert_eq!(s2.load("ci").unwrap().running.len(), 2);
+    assert!(s2.claim_next("ci").unwrap().is_none());
+}
+
+#[test]
+fn state_files_from_before_slots_still_load() {
+    let (dir, _s) = store();
+    let p = dir.path().join("state/lanes/coder.json");
+    std::fs::write(&p, r#"{"lane":"coder","slots":1,"queued":[]}"#).unwrap();
+    let lanes = vec![LaneConfig {
+        name: "coder".into(),
+        slots: 1,
+    }];
+    let s = LaneStore::open(dir.path(), &lanes).unwrap();
+    assert!(s.load("coder").unwrap().running.is_empty());
+}
