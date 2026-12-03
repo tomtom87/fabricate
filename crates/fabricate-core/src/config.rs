@@ -58,6 +58,10 @@ pub struct Config {
     pub readiness: ReadinessConfig,
     #[serde(default)]
     pub wizard: WizardConfig,
+    #[serde(default)]
+    pub gates: GatesConfig,
+    #[serde(default)]
+    pub system1: System1Config,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -191,6 +195,11 @@ pub enum Stage {
     /// `wizard.profiled` -> flow check and canary -> `wizard.verified`
     /// (pass or fail).
     Wizard,
+    /// `code.done`, `pr.opened`, `pr.updated` or `gate.requested` -> run the
+    /// configured gate checks in the ticket's worktree -> `gate.passed`,
+    /// `gate.failed`, `gate.held`, `gate.escalated` or `gate.blocked`;
+    /// `gate.resolve` -> release or fail a held change.
+    Gate,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -550,5 +559,150 @@ impl WizardConfig {
     }
     pub fn require_verified(&self) -> bool {
         self.require_verified.unwrap_or(false)
+    }
+}
+
+/// Gates (docs/gates.md): the checks a change must pass, in order. Without
+/// any listed, the gate runs `acceptance`, `spec-conformance` and
+/// `blast-radius`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatesConfig {
+    #[serde(default)]
+    pub checks: Vec<GateCheck>,
+    /// Failed gate runs of one ticket (same spec) before it escalates for
+    /// re-spec instead of going back again. Default 2, the grill's and the
+    /// coder's budget.
+    #[serde(default)]
+    pub max_failures: Option<u32>,
+    /// The branch changes are measured against. Default `[merge] base`.
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+impl GatesConfig {
+    pub fn max_failures(&self) -> u32 {
+        self.max_failures.unwrap_or(2).max(1)
+    }
+    /// The checks to run: the configured ones, or the defaults.
+    pub fn checks(&self) -> Vec<GateCheck> {
+        if !self.checks.is_empty() {
+            return self.checks.clone();
+        }
+        [
+            GateKind::Acceptance,
+            GateKind::SpecConformance,
+            GateKind::BlastRadius,
+        ]
+        .into_iter()
+        .map(|kind| GateCheck {
+            kind,
+            ..GateCheck::default()
+        })
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateKind {
+    /// A command run in the worktree (tests, lint); exit 0 passes.
+    #[default]
+    Command,
+    /// The spec's acceptance test, through `[coder] test`.
+    Acceptance,
+    /// Every changed file is listed in the spec, and its tests exist.
+    SpecConformance,
+    /// How much the change touches: files, code files, denied paths.
+    BlastRadius,
+    /// Coverage of the changed code files, from an LCOV report. Fail-closed.
+    Coverage,
+    /// Ask the System 1 adapter (`[system1]`).
+    System1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateCheck {
+    /// Shown in the report. Default: the kind.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub kind: GateKind,
+    /// `command` and `coverage`: the program and its arguments.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// `coverage`: the LCOV file the command writes, relative to the worktree.
+    #[serde(default)]
+    pub report: Option<String>,
+    /// `coverage`: lines of each changed code file that must be covered.
+    /// Default 50, a Fabricate default, not measured.
+    #[serde(default)]
+    pub min_percent: Option<u32>,
+    /// `blast-radius`: changed files, default 7 (RULES.md §5, measured).
+    #[serde(default)]
+    pub max_files: Option<usize>,
+    /// `blast-radius`: changed non-test code files, default 2 (RULES.md §5,
+    /// measured).
+    #[serde(default)]
+    pub max_code_files: Option<usize>,
+    /// `blast-radius`: path prefixes a change may not touch.
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+impl GateCheck {
+    pub fn name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| {
+            serde_json::to_value(self.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+    }
+    pub fn min_percent(&self) -> u32 {
+        self.min_percent.unwrap_or(50).min(100)
+    }
+    pub fn max_files(&self) -> usize {
+        self.max_files.unwrap_or(7)
+    }
+    pub fn max_code_files(&self) -> usize {
+        self.max_code_files.unwrap_or(2)
+    }
+}
+
+/// System 1 (docs/system1.md): the fast local classifier or decision engine
+/// the `system1` gate check asks. Adapter only; no model is bundled.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct System1Config {
+    /// `rules` (default, built in) or `command` (a local engine).
+    #[serde(default)]
+    pub adapter: Option<String>,
+    /// `command`: the engine, a program and its arguments. It reads one
+    /// question as JSON on stdin and prints a decision as JSON.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// `rules`: path prefixes whose changes are held for a person.
+    #[serde(default)]
+    pub hold_paths: Vec<String>,
+    /// `rules`: changes bigger than this many lines (added plus removed)
+    /// are held. Default 400, a Fabricate default, not measured.
+    #[serde(default)]
+    pub hold_over_lines: Option<u64>,
+    /// What an engine error does to the check: `hold` (default) or `fail`.
+    /// Never pass: the gate is fail-closed.
+    #[serde(default)]
+    pub on_error: Option<String>,
+}
+
+impl System1Config {
+    pub fn adapter(&self) -> &str {
+        self.adapter.as_deref().unwrap_or("rules")
+    }
+    pub fn hold_over_lines(&self) -> u64 {
+        self.hold_over_lines.unwrap_or(400)
+    }
+    pub fn on_error_fails(&self) -> bool {
+        self.on_error.as_deref() == Some("fail")
     }
 }

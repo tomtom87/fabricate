@@ -284,6 +284,11 @@ fn previous(record: &CodeRecord) -> String {
     let mut s = String::new();
     for a in record.failures() {
         match a.result.as_str() {
+            "code.rejected" if a.stage.as_deref() == Some("gate") => s.push_str(&format!(
+                "- attempt {} failed at the gate: {}\n",
+                a.attempt,
+                a.reason.as_deref().unwrap_or("")
+            )),
             "code.rejected" => s.push_str(&format!(
                 "- attempt {} was rejected in review: {}\n",
                 a.attempt,
@@ -570,18 +575,24 @@ pub fn code(input: &CodeInput) -> Result<(&'static str, Value), String> {
             "reason": format!("{} failed attempts; back for re-spec", failures.len()),
         }))
     };
-    if job.kind == "code.rejected" {
+    // A failed gate goes back like a rejected review, with its reasons.
+    if job.kind == "code.rejected" || job.kind == "gate.failed" {
+        let from_gate = job.kind == "gate.failed";
         let reason = job
             .payload
             .get("reason")
             .and_then(Value::as_str)
-            .unwrap_or("rejected in review")
+            .unwrap_or(if from_gate {
+                "failed at the gate"
+            } else {
+                "rejected in review"
+            })
             .to_owned();
         record.attempts.push(Attempt {
             attempt: record.runs(),
             event_id: job.id.clone(),
             result: "code.rejected".into(),
-            stage: Some("review".into()),
+            stage: Some(if from_gate { "gate" } else { "review" }.into()),
             reason: Some(reason),
             tail: None,
         });

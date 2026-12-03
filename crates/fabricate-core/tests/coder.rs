@@ -139,6 +139,10 @@ kind = "code.rejected"
 lane = "coder"
 
 [[routes]]
+kind = "gate.failed"
+lane = "coder"
+
+[[routes]]
 kind = "code.done"
 lane = "review"
 
@@ -415,6 +419,29 @@ fn rejected_code_goes_back_with_the_reason_and_is_revised_in_place() {
     let rec = r.record();
     let kinds: Vec<&str> = rec.attempts.iter().map(|a| a.result.as_str()).collect();
     assert_eq!(kinds, vec!["code.done", "code.rejected", "code.done"]);
+}
+
+#[test]
+fn a_failed_gate_goes_back_to_the_coder_with_its_reasons() {
+    let r = rig("good");
+    r.approve();
+    let (reports, _) = r.emit(
+        "gate.failed",
+        json!({"ticket": "T-1", "plan": "plans/add.md", "reason": "blast-radius: touches docs/ci/"}),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    assert_eq!(reports[0].detail["attempt"], 2);
+    let brief = r.brief("code", 2);
+    assert!(
+        brief.contains("failed at the gate") && brief.contains("touches docs/ci/"),
+        "{brief}"
+    );
+    let rec = r.record();
+    let gate = &rec.attempts[1];
+    assert_eq!(
+        (gate.result.as_str(), gate.stage.as_deref()),
+        ("code.rejected", Some("gate"))
+    );
 }
 
 #[test]

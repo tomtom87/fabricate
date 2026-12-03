@@ -201,6 +201,10 @@ pub fn run_stage(
     if stage == Stage::Wizard {
         return crate::wizard::run(cfg, job);
     }
+    // A gate reads the ticket's worktree and decides; it is not autonomy.
+    if stage == Stage::Gate {
+        return crate::gate::run(cfg, job);
+    }
     let checkout = cfg
         .repo
         .as_ref()
@@ -293,7 +297,7 @@ pub fn run_stage(
             Ok((report.verdict.kind(), payload))
         }
         Stage::Readiness => crate::readiness::run(cfg, job),
-        Stage::Wizard => unreachable!("handled before the repo is read"),
+        Stage::Wizard | Stage::Gate => unreachable!("handled before the repo is read"),
         Stage::Merge => {
             let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
             crate::merge::merge(cfg, job, &*forge)
