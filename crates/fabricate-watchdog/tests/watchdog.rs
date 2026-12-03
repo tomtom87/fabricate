@@ -91,6 +91,7 @@ fn dead_worker() -> ProcessId {
 fn opts(max: Option<u64>, requeue: bool, later_secs: u64) -> Options {
     Options {
         max_active_secs: max,
+        pending_grace_secs: None,
         requeue,
         now: SystemTime::now() + Duration::from_secs(later_secs),
     }
@@ -262,4 +263,133 @@ fn two_watchdogs_do_not_run_at_once() {
     held.lock().unwrap();
     let e = check(r.root(), &opts(None, false, 0)).unwrap_err();
     assert!(e.contains("already running"), "{e}");
+}
+
+// ---- pending orders with nobody working -------------------------------------
+
+fn with_grace(grace: Option<u64>, later_secs: u64) -> Options {
+    Options {
+        pending_grace_secs: grace,
+        ..opts(None, false, later_secs)
+    }
+}
+
+impl Rig {
+    fn queued(&self, lane: &str, kind: &str) -> WorkQueue {
+        let q = self.queue(lane);
+        let job = Event::new(kind, "t", json!({"plan": "plans/add.md"})).unwrap();
+        assert!(q.submit(Stage::Code, &job).unwrap());
+        q
+    }
+}
+
+#[test]
+fn orders_waiting_with_no_worker_running_are_reported_once_they_have_waited() {
+    let r = rig();
+    let q = r.queued("coder", "plan.approved");
+    r.queued("coder", "code.failed");
+    // Within the grace period: nobody has had time to start yet.
+    assert!(check(r.root(), &with_grace(Some(300), 10))
+        .unwrap()
+        .unserved
+        .is_empty());
+    // Past it, with no worker on record at all.
+    let rep = check(r.root(), &with_grace(Some(300), 600)).unwrap();
+    assert_eq!(rep.unserved.len(), 1);
+    let u = &rep.unserved[0];
+    assert_eq!((u.lane.as_str(), u.pending), ("coder", 2));
+    assert!(u.oldest_age_secs >= 590);
+    assert_eq!((u.workers_on_record, u.workers_running), (0, 0));
+    assert_eq!(
+        u.kinds,
+        vec!["code.failed".to_owned(), "plan.approved".to_owned()]
+    );
+    // Report only: nothing was moved, nothing started.
+    assert_eq!(q.pending().unwrap().len(), 2);
+    assert!(rep.announced);
+    let ev = r.events();
+    assert_eq!(ev[0]["payload"]["unserved"][0]["lane"], "coder");
+    assert_eq!(
+        ev[0]["payload"]["count"], 0,
+        "no stuck active order, one unserved lane"
+    );
+}
+
+#[test]
+fn a_worker_that_is_running_means_the_lane_is_served() {
+    let r = rig();
+    let q = r.queued("coder", "plan.approved");
+    let _guard = q.register_worker().unwrap();
+    let rep = check(r.root(), &with_grace(Some(300), 100_000)).unwrap();
+    assert!(rep.unserved.is_empty());
+    assert!(r.events().is_empty());
+}
+
+#[test]
+fn a_worker_on_record_that_is_gone_does_not_serve_the_lane() {
+    let r = rig();
+    let q = r.queued("coder", "plan.approved");
+    let dead = dead_worker();
+    let d = r.root().join("state/work/coder/workers");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join(format!("{}.json", dead.pid)),
+        serde_json::to_vec(&dead).unwrap(),
+    )
+    .unwrap();
+    let rep = check(r.root(), &with_grace(Some(300), 600)).unwrap();
+    let u = &rep.unserved[0];
+    assert_eq!((u.workers_on_record, u.workers_running), (1, 0));
+    drop(q);
+}
+
+#[test]
+fn the_pending_check_can_be_turned_off_and_does_not_look_at_empty_lanes() {
+    let r = rig();
+    r.queued("coder", "plan.approved");
+    for g in [None, Some(0)] {
+        assert!(check(r.root(), &with_grace(g, 100_000))
+            .unwrap()
+            .unserved
+            .is_empty());
+    }
+    let r2 = rig();
+    // An active order only (its worker is alive): not an unserved lane.
+    r2.taken("grill", "plan.saved");
+    assert!(check(r2.root(), &with_grace(Some(1), 100_000))
+        .unwrap()
+        .unserved
+        .is_empty());
+}
+
+#[test]
+fn an_unserved_lane_is_announced_once_and_a_requeued_order_can_land_in_one() {
+    let r = rig();
+    r.queued("coder", "plan.approved");
+    assert!(
+        check(r.root(), &with_grace(Some(300), 600))
+            .unwrap()
+            .announced
+    );
+    let again = check(r.root(), &with_grace(Some(300), 600)).unwrap();
+    assert_eq!(again.unserved.len(), 1, "still reported");
+    assert!(!again.announced);
+    assert_eq!(r.events().len(), 1);
+
+    // A dead worker's order, requeued with nobody left to take it, is
+    // pending in a lane with no worker: the same run says so.
+    let r = rig();
+    let (q, active) = r.taken("coder", "plan.approved");
+    r.claim_as(&q, &active, dead_worker());
+    let rep = check(
+        r.root(),
+        &Options {
+            requeue: true,
+            ..with_grace(Some(300), 600)
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.requeued, 1);
+    assert_eq!(rep.unserved.len(), 1);
+    assert_eq!(rep.unserved[0].pending, 1);
 }

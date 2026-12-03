@@ -74,6 +74,7 @@ name = "your-repo"
 # `fabricated watchdog` from a systemd timer or cron, not from the factory.
 # [watchdog]
 # max_active_secs = 7200     # 0 = only look for dead workers
+# pending_grace_secs = 300   # 0 = do not look for lanes with no worker
 
 # One lane per scarce resource.
 [[lanes]]

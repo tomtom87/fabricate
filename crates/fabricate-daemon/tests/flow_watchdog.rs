@@ -360,3 +360,67 @@ fn f14_a_healthy_factory_is_a_clean_check_and_the_threshold_is_configurable() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("--max-age"));
     assert_eq!(f.watchdog_events(), 0);
 }
+
+#[test]
+fn f14_orders_waiting_with_no_worker_running_are_reported_and_a_worker_clears_it() {
+    let f = rig();
+    f.approve();
+    assert_eq!((f.active(), f.pending()), (0, 1));
+    // Just queued: nobody has had time to start a worker.
+    let (ok, l) = f.lines(&["watchdog", "--pending-grace", "1"]);
+    assert!(ok && l.last().unwrap()["unserved"] == 0, "{l:?}");
+    // A moment past the one second grace (harness only).
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let (ok, l) = f.lines(&["watchdog", "--pending-grace", "1"]);
+    assert!(!ok, "an unattended lane fails the check");
+    let u = &l[0]["unserved"];
+    assert_eq!(
+        (u["lane"].as_str(), u["pending"].as_u64()),
+        (Some("coder"), Some(1))
+    );
+    assert_eq!(u["kinds"][0], "plan.approved");
+    assert_eq!(u["workers_running"], 0);
+    assert_eq!(l.last().unwrap()["watchdog"], "stuck");
+    assert_eq!(l.last().unwrap()["announced"], true);
+    assert_eq!(f.state()["watchdog"]["unserved"][0]["lane"], "coder");
+    // Report only: the order is untouched, and nothing was started.
+    assert_eq!((f.active(), f.pending()), (0, 1));
+    // Not announced twice.
+    let (_, l) = f.lines(&["watchdog", "--pending-grace", "1"]);
+    assert_eq!(l.last().unwrap()["announced"], false);
+    assert_eq!(f.watchdog_events(), 1);
+    // The grace can be turned off.
+    let (ok, _) = f.lines(&["watchdog", "--pending-grace", "0"]);
+    assert!(ok);
+
+    // A worker takes the order, and leaves no record behind when it stops.
+    let out = f.run(&["work", "coder", "--drain"]);
+    assert!(
+        out.lines().map(json).any(|l| l["result"] == "code.done"),
+        "{out}"
+    );
+    let workers = f.dir.path().join("root/state/work/coder/workers");
+    assert_eq!(std::fs::read_dir(&workers).unwrap().count(), 0);
+    let (ok, l) = f.lines(&["watchdog", "--pending-grace", "1"]);
+    assert!(ok && l.last().unwrap()["unserved"] == 0, "{l:?}");
+}
+
+#[test]
+fn f14_a_running_worker_is_on_record_and_serves_its_lane() {
+    let f = rig();
+    let w = Running::start_with(&f.cfg, &["work", "coder"]);
+    w.next_where(&|l| l["status"] == "working");
+    let workers = f.dir.path().join("root/state/work/coder/workers");
+    let files: Vec<_> = std::fs::read_dir(&workers)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(files.len(), 1);
+    let rec = json(&std::fs::read_to_string(files[0].path()).unwrap());
+    assert_eq!(rec["pid"].as_u64().unwrap(), u64::from(w.pid()));
+    assert!(rec["start"].is_string());
+    f.approve();
+    // Whatever it has waited, a lane with a worker running is served.
+    let (ok, l) = f.lines(&["watchdog", "--pending-grace", "1"]);
+    assert!(ok, "{l:?}");
+}

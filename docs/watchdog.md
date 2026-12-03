@@ -26,6 +26,22 @@ For every order in `state/work/<lane>/active/`:
 
 A dead worker that also overran gets both reasons.
 
+**Unserved lanes.** The other half: orders sitting in `pending/` with no worker
+running for the lane at all (nobody started `fabricated work <lane>`, or it
+crashed and nothing restarted it). A worker registers while it runs
+(`state/work/<lane>/workers/<pid>.json`, removed on a clean stop), and the
+watchdog checks the recorded process the same way as for a claim. A lane is
+reported as `unserved` when its oldest pending order has waited longer than the
+grace period (`--pending-grace`, else `[watchdog] pending_grace_secs`, default
+300 seconds; `0` turns it off) and no registered worker is running. A worker
+whose start time was not recorded counts as running: the watchdog does not
+call a lane unattended on a guess. The report gives the lane, how many orders
+wait, the oldest age, their kinds, and how many workers are on record and
+running. **Report only**: the watchdog starts nothing, so there is no flag that
+acts on this; a requeued order that lands in a lane with no worker shows up in
+the same run. It is announced once per lane, like the rest, and it makes the
+exit status non-zero.
+
 **How a dead worker is told from a live one.** When a worker wins an order it
 writes `active/<event_id>.claim` with its pid **and that process's start time**
 (`/proc/<pid>/stat` on Linux, `ps -o lstart` elsewhere). The watchdog asks the
@@ -90,6 +106,7 @@ A non-zero exit shows up in the unit's status or the cron mail.
 ```toml
 [watchdog]
 max_active_secs = 7200     # 0 = only look for dead workers
+pending_grace_secs = 300   # 0 = do not look for unserved lanes
 ```
 
 Route `watchdog.stuck` to a lane (for example an `operator` lane, which has no
@@ -99,8 +116,8 @@ Route `watchdog.stuck` to a lane (for example an `operator` lane, which has no
 
 - Failing an order outright (`job.finished` failed) instead of requeueing.
   `fabricated finish` does that by hand.
-- Orders that are `pending` but never claimed (no worker running at all): the
-  report counts only active orders. `fabricated state` shows `pending`.
+- Starting a worker for an unserved lane. That is a supervisor's job
+  (systemd, a process manager), not the watchdog's.
 - Jobs running in a lane with no stage (nothing to watch but the job itself).
 - Windows: process start times come from `/proc` or `ps`.
 

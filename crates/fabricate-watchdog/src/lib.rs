@@ -13,6 +13,10 @@
 //! - **`too-long`**: the order has been active longer than the threshold.
 //!   A live worker that is merely slow is reported, nothing more.
 //!
+//! - **Unserved lanes**: orders sit in `pending/` longer than the grace
+//!   period and no worker is running for the lane (workers register while
+//!   they run). Report only: the watchdog never starts a worker.
+//!
 //! It writes `state/watchdog/report.json` and announces `watchdog.stuck`
 //! (once for each new problem, not on every run). Report only by default.
 //! With `requeue`, a dead worker's order goes back to `pending/` so a live
@@ -40,6 +44,9 @@ pub const SCHEMA: &str = "fabricate.watchdog.v1";
 pub struct Options {
     /// Flag orders active longer than this many seconds. `None` or `0`: off.
     pub max_active_secs: Option<u64>,
+    /// Flag a lane whose oldest pending order has waited longer than this
+    /// many seconds with no worker running. `None` or `0`: off.
+    pub pending_grace_secs: Option<u64>,
     /// Put a dead worker's order back in `pending/`.
     pub requeue: bool,
     /// The time to measure ages against. The caller reads the clock, so the
@@ -79,6 +86,21 @@ pub struct Stuck {
     pub requeued: bool,
 }
 
+/// A lane with orders waiting and no worker running for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unserved {
+    pub lane: String,
+    pub pending: usize,
+    pub oldest_age_secs: u64,
+    /// The kinds of the waiting jobs' events, sorted, without repeats.
+    pub kinds: Vec<String>,
+    /// Workers that registered for the lane and left a record.
+    pub workers_on_record: usize,
+    /// Of those, the ones still running (or that cannot be told from a
+    /// reused pid).
+    pub workers_running: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub schema: String,
@@ -89,6 +111,10 @@ pub struct Report {
     /// Active orders looked at.
     pub active: usize,
     pub stuck: Vec<Stuck>,
+    /// Lanes with orders waiting and nobody working.
+    #[serde(default)]
+    pub unserved: Vec<Unserved>,
+    pub pending_grace_secs: Option<u64>,
     pub requeued: usize,
     /// Whether this run announced `watchdog.stuck`.
     pub announced: bool,
@@ -234,13 +260,60 @@ pub fn check(state_root: &Path, opts: &Options) -> Result<Report, String> {
         }
     }
 
+    // Orders waiting with nobody to take them. After the requeue above, so
+    // a requeued order that has no worker to go to is seen here too.
+    let grace = opts.pending_grace_secs.filter(|g| *g > 0);
+    let mut unserved = Vec::new();
+    if let Some(g) = grace {
+        for lane in lanes(state_root)? {
+            let q = WorkQueue::new(state_root, &lane);
+            let pend = q.pending().map_err(|e| e.to_string())?;
+            let oldest = pend
+                .iter()
+                .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+                .map(|t| secs(opts.now).saturating_sub(secs(t)))
+                .max();
+            let Some(oldest) = oldest.filter(|o| *o > g) else {
+                continue;
+            };
+            let on_record = q.workers().map_err(|e| e.to_string())?.len();
+            let running = q.running_workers().map_err(|e| e.to_string())?;
+            if running > 0 {
+                continue;
+            }
+            let mut kinds: Vec<String> = pend
+                .iter()
+                .filter_map(|p| WorkQueue::read_order(p).ok())
+                .map(|o| o.job.kind)
+                .collect();
+            kinds.sort();
+            kinds.dedup();
+            unserved.push(Unserved {
+                lane,
+                pending: pend.len(),
+                oldest_age_secs: oldest,
+                kinds,
+                workers_on_record: on_record,
+                workers_running: running,
+            });
+        }
+    }
+
+    let before_lanes: Vec<&str> = previous
+        .iter()
+        .flat_map(|p| p.unserved.iter().map(|u| u.lane.as_str()))
+        .collect();
+    let new_unserved = unserved
+        .iter()
+        .any(|u| !before_lanes.contains(&u.lane.as_str()));
     let before: Vec<String> = previous
         .iter()
         .flat_map(|p| p.stuck.iter().filter(|s| !s.requeued).map(key))
         .collect();
-    let news = stuck
-        .iter()
-        .any(|s| s.requeued || !before.contains(&key(s)));
+    let news = new_unserved
+        || stuck
+            .iter()
+            .any(|s| s.requeued || !before.contains(&key(s)));
     let mut report = Report {
         schema: SCHEMA.into(),
         checked_at: secs(opts.now),
@@ -248,6 +321,8 @@ pub fn check(state_root: &Path, opts: &Options) -> Result<Report, String> {
         requeue_enabled: opts.requeue,
         active: active_n,
         stuck,
+        unserved,
+        pending_grace_secs: grace,
         requeued,
         announced: false,
     };
@@ -259,6 +334,7 @@ pub fn check(state_root: &Path, opts: &Options) -> Result<Report, String> {
                 "count": report.stuck.len(),
                 "requeued": requeued,
                 "stuck": report.stuck,
+                "unserved": report.unserved,
                 "report": report_path(state_root),
             }),
         )

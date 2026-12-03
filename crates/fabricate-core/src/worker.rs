@@ -50,6 +50,18 @@ pub struct Claim {
     pub worker: ProcessId,
 }
 
+/// Drops a worker's registration when the worker stops cleanly.
+#[derive(Debug)]
+pub struct WorkerGuard {
+    path: PathBuf,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkQueue {
     root: PathBuf,
@@ -147,6 +159,59 @@ impl WorkQueue {
         let text = fs::read_to_string(&active)?;
         let order = serde_json::from_str(&text).map_err(std::io::Error::other)?;
         Ok(Some((active, order)))
+    }
+
+    fn workers_dir(&self) -> PathBuf {
+        self.root.join("workers")
+    }
+
+    /// Record that this process is a worker for the lane, until the guard is
+    /// dropped. `fabricated work` holds one for as long as it runs, so the
+    /// outside watchdog can tell a lane with orders waiting and nobody
+    /// working from one that is merely between orders. A worker that crashes
+    /// leaves its record behind; the watchdog checks the process, not the
+    /// record.
+    pub fn register_worker(&self) -> std::io::Result<WorkerGuard> {
+        let me = ProcessId::current();
+        let path = self.dir("workers")?.join(format!("{}.json", me.pid));
+        write_json_atomic(&path, &me)?;
+        Ok(WorkerGuard { path })
+    }
+
+    /// Every worker on record for the lane, running or not.
+    pub fn workers(&self) -> std::io::Result<Vec<ProcessId>> {
+        let rd = match fs::read_dir(self.workers_dir()) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                if let Ok(id) = fs::read_to_string(&p)
+                    .map_err(std::io::Error::other)
+                    .and_then(|t| {
+                        serde_json::from_str::<ProcessId>(&t).map_err(std::io::Error::other)
+                    })
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out.sort_by_key(|i| i.pid);
+        Ok(out)
+    }
+
+    /// Workers on record that are running, or might be (a recorded process
+    /// whose start time is unknown counts: it cannot be told from a reused
+    /// pid, and the watchdog must not call a lane unattended on a guess).
+    pub fn running_workers(&self) -> std::io::Result<usize> {
+        Ok(self
+            .workers()?
+            .iter()
+            .filter(|w| w.liveness() != crate::procinfo::Liveness::Gone)
+            .count())
     }
 
     fn claim_path(active: &Path) -> PathBuf {

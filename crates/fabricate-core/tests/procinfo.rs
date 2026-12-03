@@ -125,3 +125,69 @@ fn an_order_that_was_finished_meanwhile_is_not_requeued() {
     assert!(!q.requeue(&active).unwrap());
     assert!(q.pending().unwrap().is_empty());
 }
+
+#[test]
+fn a_worker_registers_while_it_runs_and_unregisters_when_it_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = WorkQueue::new(dir.path(), "grill");
+    assert!(q.workers().unwrap().is_empty());
+    {
+        let _guard = q.register_worker().unwrap();
+        let w = q.workers().unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0], ProcessId::current());
+        // Registering again (a second guard in one process) is harmless.
+        let _again = q.register_worker().unwrap();
+        assert_eq!(q.workers().unwrap().len(), 1);
+    }
+    assert!(
+        q.workers().unwrap().is_empty(),
+        "a clean stop leaves no record"
+    );
+    // The registrations are not orders.
+    assert!(q.pending().unwrap().is_empty() && q.active().unwrap().is_empty());
+}
+
+#[test]
+fn a_crashed_workers_registration_is_there_but_does_not_count_as_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = WorkQueue::new(dir.path(), "grill");
+    let mut child = Command::new("sh")
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let dead = ProcessId::of(child.id());
+    let d = dir.path().join("state/work/grill/workers");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join(format!("{}.json", dead.pid)),
+        serde_json::to_vec(&dead).unwrap(),
+    )
+    .unwrap();
+    let _live = q.register_worker().unwrap();
+    assert_eq!(q.workers().unwrap().len(), 2, "both are on record");
+    assert_eq!(
+        q.running_workers().unwrap(),
+        2,
+        "the child is still running"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(q.running_workers().unwrap(), 1, "only this process now");
+}
+
+#[test]
+fn a_registration_that_cannot_be_told_from_a_reused_pid_counts_as_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = WorkQueue::new(dir.path(), "grill");
+    let d = dir.path().join("state/work/grill/workers");
+    std::fs::create_dir_all(&d).unwrap();
+    let id = ProcessId {
+        pid: std::process::id(),
+        start: None,
+    };
+    std::fs::write(d.join("1.json"), serde_json::to_vec(&id).unwrap()).unwrap();
+    // Unknown is not gone: the watchdog must not cry "no worker".
+    assert_eq!(q.running_workers().unwrap(), 1);
+}

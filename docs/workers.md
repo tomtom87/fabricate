@@ -35,7 +35,9 @@ worker (notify on pending/) ─ rename ─► active/<event_id>.json   (only one
   (`active/<event_id>.claim`: the worker's pid and process start time), and
   the **outside watchdog** (`fabricated watchdog`, run by an external health
   check) uses it to report a dead worker or an order running too long, and
-  with `--requeue` to put a dead worker's order back
+  with `--requeue` to put a dead worker's order back. A running worker also
+  registers under `workers/`, so the watchdog can report orders waiting in a
+  lane nobody serves
   ([docs/watchdog.md](watchdog.md), [F14](flow/F14-watchdog.md)). By hand, a
   person can still move the file back to `pending/` or emit `job.finished`
   for it (`fabricated finish`).

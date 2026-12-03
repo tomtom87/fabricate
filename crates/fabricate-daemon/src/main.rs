@@ -16,7 +16,7 @@
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
 //! fabricated --config fabricate.toml pm brief <ticket> [--shareable]
 //! fabricated pm template
-//! fabricated --config fabricate.toml watchdog [--requeue] [--max-age SECS]
+//! fabricated --config fabricate.toml watchdog [--requeue] [--max-age SECS] [--pending-grace SECS]
 //! fabricated recipe check <recipe>
 //! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
 //! fabricated recipe verify <recipe> <report.json>
@@ -69,7 +69,9 @@
 //! external health check (systemd timer, cron) to run. The core has no
 //! timers; this is the allowed exception (RULES §1). It reports work orders
 //! whose worker process died, and orders active longer than `--max-age`
-//! seconds (default `[watchdog] max_active_secs`, 7200), writes
+//! seconds (default `[watchdog] max_active_secs`, 7200), and lanes whose pending
+//! orders have waited `--pending-grace` seconds (default 300) with no worker
+//! running (report only), writes
 //! `state/watchdog/report.json` and announces `watchdog.stuck`. With
 //! `--requeue` it puts a dead worker's order back; it never kills a process
 //! and never requeues an order whose worker is alive. Exits non-zero while
@@ -108,7 +110,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -407,8 +409,11 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
             "stage": r.stage, "result": r.result, "detail": r.detail
         }))
     };
-    let pending =
-        fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, lane).pending_dir();
+    let queue = fabricate_core::worker::WorkQueue::new(&cfg.factory.state_root, lane);
+    // On record for as long as this process works, so the watchdog can tell
+    // a lane nobody serves from one between orders.
+    let _registered = queue.register_worker()?;
+    let pending = queue.pending_dir();
     std::fs::create_dir_all(&pending)?;
     // Arm the watcher before draining, so nothing lands in the gap.
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
@@ -465,7 +470,11 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
 
 /// The outside watchdog (docs/watchdog.md): one check, then exit.
 fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
-    let (mut requeue, mut max) = (false, cfg.watchdog.max_active_secs());
+    let (mut requeue, mut max, mut grace) = (
+        false,
+        cfg.watchdog.max_active_secs(),
+        cfg.watchdog.pending_grace_secs(),
+    );
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -476,6 +485,11 @@ fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
                     .and_then(|v| v.parse().ok())
                     .ok_or("--max-age needs a number of seconds (0 turns the age check off)")?;
             }
+            "--pending-grace" => {
+                grace = it.next().and_then(|v| v.parse().ok()).ok_or(
+                    "--pending-grace needs a number of seconds (0 turns the pending check off)",
+                )?;
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -483,6 +497,7 @@ fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
         &cfg.factory.state_root,
         &fabricate_watchdog::Options {
             max_active_secs: Some(max),
+            pending_grace_secs: Some(grace),
             requeue,
             now: std::time::SystemTime::now(),
         },
@@ -490,17 +505,24 @@ fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
     for s in &report.stuck {
         print(&serde_json::to_value(s)?)?;
     }
-    let left = report.stuck.iter().filter(|s| !s.requeued).count();
+    for u in &report.unserved {
+        print(&json!({ "unserved": u }))?;
+    }
+    let left = report.stuck.iter().filter(|s| !s.requeued).count() + report.unserved.len();
     print(&json!({
         "watchdog": if left == 0 { "ok" } else { "stuck" },
         "active": report.active, "stuck": report.stuck.len(),
+        "unserved": report.unserved.len(),
         "requeued": report.requeued, "announced": report.announced,
         "report": fabricate_watchdog::report_path(&cfg.factory.state_root),
     }))?;
     if left == 0 {
         Ok(())
     } else {
-        Err(format!("{left} work order(s) are stuck; see the report").into())
+        Err(
+            format!("{left} problem(s) found (stuck orders or unattended lanes); see the report")
+                .into(),
+        )
     }
 }
 

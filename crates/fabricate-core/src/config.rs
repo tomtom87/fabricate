@@ -697,9 +697,17 @@ pub struct WatchdogConfig {
     /// (a hung build or reviewer). Default 7200; 0 turns the check off.
     #[serde(default)]
     pub max_active_secs: Option<u64>,
+    /// Flag a lane whose oldest pending order has waited longer than this
+    /// many seconds with no worker running for it. Default 300; 0 turns the
+    /// check off.
+    #[serde(default)]
+    pub pending_grace_secs: Option<u64>,
 }
 
 impl WatchdogConfig {
+    pub fn pending_grace_secs(&self) -> u64 {
+        self.pending_grace_secs.unwrap_or(300)
+    }
     pub fn max_active_secs(&self) -> u64 {
         self.max_active_secs.unwrap_or(7200)
     }

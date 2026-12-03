@@ -11,9 +11,11 @@ Design: [docs/watchdog.md](../watchdog.md).
 |---|---|
 | `f14_a_worker_that_dies_mid_order_is_found_and_its_order_requeued` | the killed worker leaves the order in `active/`; `fabricated watchdog` reports `worker-dead` (worker `gone`, plan named), leaves the order alone, exits non-zero, writes `state/watchdog/report.json` and shows it in `state`; a second run is still reported but not announced again (one `watchdog.stuck`), and the daemon routes the announcement; `--requeue` moves the order to `pending/` and exits zero; a new worker finishes it (`code.done`), the slot is free, and the next check is clean |
 | `f14_a_slow_worker_is_reported_but_never_requeued_or_killed` | a live worker blocked in its coder past `--max-age 1` is `too-long` with the worker `alive`; `--requeue` does not touch it, its pid is still alive afterwards, and when the coder is released it finishes normally (`code.done`) |
+| `f14_orders_waiting_with_no_worker_running_are_reported_and_a_worker_clears_it` | a queued order with no worker is fine inside the grace and `unserved` after it (lane, count, kinds, no worker running), exit non-zero, announced once, shown in `state`, left untouched; `--pending-grace 0` turns it off; a `work --drain` takes the order and leaves no registration, and the next check is clean |
+| `f14_a_running_worker_is_on_record_and_serves_its_lane` | `fabricated work coder` writes its pid and start time under `state/work/coder/workers/`; with it running the check is clean |
 | `f14_a_healthy_factory_is_a_clean_check_and_the_threshold_is_configurable` | nothing active is a clean check (exit zero, no event); a bad `--max-age` is refused |
 
-The slow-worker case waits about two seconds in the test harness, past a
+The slow-worker and unserved-lane cases each wait about two seconds in the test harness, past a
 one second threshold; the watchdog itself, like every other part of the
 factory, waits for nothing.
 
