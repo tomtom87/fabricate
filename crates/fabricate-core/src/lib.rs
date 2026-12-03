@@ -2,6 +2,7 @@
 //! contract, routing and lanes. Event-driven; no timers (docs/RULES.md §1).
 
 pub mod config;
+pub mod dispatcher;
 pub mod event;
 pub mod inbox;
 pub mod lanes;
