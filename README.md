@@ -26,6 +26,11 @@ working piece, the event-driven daemon core (M1).
   Jobs are queued, claimed into free lane slots, finished, and the next
   waiting job is claimed (flow scenario F2). No GUI yet; M2 waits until the
   GUI stack is locked.
+- **Ticket worktrees (M4, core): built.** Opening a ticket probes the machine
+  and creates its worktree with `git-coworktree` (git >= 2.36, working
+  reflinks) or plain `git worktree add`, and records which one is active
+  ([F4](docs/flow/F4-ticket-worktree.md)). The probes are the first pieces of
+  M3; the wizard (benchmarks, stability report) and the lane UI are not built.
 - **Single writer:** only one process writes lane state (an OS file lock, [F3](docs/flow/F3-single-writer.md)); `emit`, `finish` and `state` are safe next to a running daemon.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
@@ -50,6 +55,8 @@ $B --config $C drain      # routes it onto the `coder` lane; the free slot claim
 $B --config $C state      # shows the job as running, with its slot
 $B --config $C finish coder <event_id>   # a worker reports it ended (or --status failed)
 $B --config $C drain      # frees the slot and claims the next waiting job
+$B --config $C probe      # git version, filesystem, reflink test, and the worktree backend it would use (read-only)
+$B --config $C open T-1   # ticket.opened; drain (or run) makes ./worktrees/T-1 on branch fabricate/T-1
 $B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
                           # (run and drain take the single-writer lock; emit, finish, state do not)
 ```
@@ -64,7 +71,9 @@ Every command prints one JSON object per line.
 | Lane state: queued and running jobs per slot (`state/lanes/<lane>.json`, atomic, idempotent per event), finished records (`state/finished/`) | `crates/fabricate-core/src/lanes.rs` |
 | Dispatcher and scheduler (inbox -> route -> lane; `job.queued` / `job.finished` -> claim) | `crates/fabricate-core/src/dispatcher.rs` |
 | Daemon and CLI (`fabricated`; filesystem events, no polling) | `crates/fabricate-daemon/src/main.rs` |
-| Flow scenarios F1 (event routed) and F2 (job lifecycle) | [docs/flow/](docs/flow/) |
+| Machine probes (git version, filesystem, reflink test, backend choice) | `crates/fabricate-core/src/probe.rs` |
+| Worktrees and ticket records (`state/tickets/`, `state/machine.json`) | `crates/fabricate-core/src/{worktree,tickets}.rs` |
+| Flow scenarios F1 (event routed), F2 (job lifecycle), F3 (single writer), F4 (ticket worktree) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)

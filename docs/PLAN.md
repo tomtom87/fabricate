@@ -327,6 +327,9 @@ version and copy-on-write filesystem support; writes a machine profile;
 runs the flow check and canary.
 **Exit:** the wizard produces a profile and a pass or fail stability report,
 and tells the operator whether coworktree savings apply.
+**Status (2026-12-03):** the git and copy-on-write probes are built and write
+`state/machine.json` (`fabricated probe` prints them). Not built: CPU, RAM,
+disk and GPU benchmarks, the canary, the stability report, the wizard itself.
 
 ### Phase 2 — Factory loop
 
@@ -335,6 +338,10 @@ newer and the filesystem is APFS, btrfs, or XFS; otherwise `git worktree
 add`. The wizard and the lane UI show which path is active.
 **Exit:** opening a ticket lane creates a worktree with the chosen backend;
 tests cover both paths.
+**Status (2026-12-03):** the core is built and covered on both paths by
+[F4](flow/F4-ticket-worktree.md); the active backend is recorded on each ticket
+and in machine state. Not built: showing it in a wizard or lane UI (M3 wizard,
+M2), and cleaning up a ticket's worktree when it closes.
 
 **M5. Specs, plans, and grill.** Spec format and lint, size limits from
 [RULES.md](RULES.md), plan then grill by a fresh reviewer, rejected plans
