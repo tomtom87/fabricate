@@ -1,0 +1,102 @@
+use fabricate_core::config::{Config, ConfigError, LaneConfig};
+
+const SAMPLE: &str = r#"
+[factory]
+name = "homelab"
+state_root = "/srv/fabricate"
+
+[repo]
+forge = "github"
+owner = "example"
+name = "widgets"
+
+[[lanes]]
+name = "coder"
+slots = 1
+
+[[lanes]]
+name = "ci"
+slots = 2
+
+[[routes]]
+kind = "spec.saved"
+lane = "coder"
+
+[[routes]]
+kind = "ci.*"
+lane = "ci"
+
+[secrets.forge_token]
+env = "FABRICATE_FORGE_TOKEN"
+"#;
+
+#[test]
+fn parses_sample_config() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert_eq!(cfg.factory.name, "homelab");
+    assert_eq!(cfg.factory.state_root.to_str(), Some("/srv/fabricate"));
+    assert_eq!(cfg.repo.as_ref().map(|r| r.name.as_str()), Some("widgets"));
+    assert_eq!(
+        cfg.lanes,
+        vec![
+            LaneConfig {
+                name: "coder".into(),
+                slots: 1
+            },
+            LaneConfig {
+                name: "ci".into(),
+                slots: 2
+            },
+        ]
+    );
+    assert_eq!(cfg.routes.len(), 2);
+    assert!(cfg.secrets.contains_key("forge_token"));
+}
+
+#[test]
+fn rejects_route_to_unknown_lane() {
+    let bad = SAMPLE.replace("lane = \"ci\"", "lane = \"nope\"");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::UnknownLane { route, lane }) => {
+            assert_eq!(route, "ci.*");
+            assert_eq!(lane, "nope");
+        }
+        other => panic!("expected UnknownLane, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_duplicate_lane_names() {
+    let bad = SAMPLE.replace("name = \"ci\"\nslots = 2", "name = \"coder\"\nslots = 2");
+    assert!(matches!(
+        Config::from_toml_str(&bad),
+        Err(ConfigError::DuplicateLane(name)) if name == "coder"
+    ));
+}
+
+#[test]
+fn rejects_zero_slot_lane() {
+    let bad = SAMPLE.replace("slots = 2", "slots = 0");
+    assert!(matches!(
+        Config::from_toml_str(&bad),
+        Err(ConfigError::ZeroSlots(name)) if name == "ci"
+    ));
+}
+
+#[test]
+fn rejects_unknown_fields() {
+    let bad = format!("{SAMPLE}\n[factory_typo]\nx = 1\n");
+    assert!(matches!(
+        Config::from_toml_str(&bad),
+        Err(ConfigError::Parse(_))
+    ));
+}
+
+#[test]
+fn loads_from_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fabricate.toml");
+    std::fs::write(&path, SAMPLE).unwrap();
+    let cfg = Config::load(&path).expect("load");
+    assert_eq!(cfg.factory.name, "homelab");
+}

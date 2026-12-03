@@ -1,0 +1,5 @@
+//! Fabricate core: config, secrets by reference, events, the inbox
+//! contract, routing and lanes. Event-driven; no timers (docs/RULES.md §1).
+
+pub mod config;
+pub mod secrets;
