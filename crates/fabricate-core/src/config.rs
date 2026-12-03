@@ -56,6 +56,8 @@ pub struct Config {
     pub merge: MergeConfig,
     #[serde(default)]
     pub readiness: ReadinessConfig,
+    #[serde(default)]
+    pub wizard: WizardConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -115,6 +117,9 @@ pub struct ToolsConfig {
     coworktree: Option<String>,
     cp: Option<String>,
     gh: Option<String>,
+    nvidia_smi: Option<String>,
+    lspci: Option<String>,
+    system_profiler: Option<String>,
 }
 
 impl ToolsConfig {
@@ -130,6 +135,17 @@ impl ToolsConfig {
     /// The GitHub CLI, used by the GitHub forge adapter.
     pub fn gh(&self) -> &str {
         self.gh.as_deref().unwrap_or("gh")
+    }
+    /// GPU detection (the hardware wizard): NVIDIA first, then PCI, then
+    /// macOS.
+    pub fn nvidia_smi(&self) -> &str {
+        self.nvidia_smi.as_deref().unwrap_or("nvidia-smi")
+    }
+    pub fn lspci(&self) -> &str {
+        self.lspci.as_deref().unwrap_or("lspci")
+    }
+    pub fn system_profiler(&self) -> &str {
+        self.system_profiler.as_deref().unwrap_or("system_profiler")
     }
 }
 
@@ -170,6 +186,11 @@ pub enum Stage {
     /// `repo.scaffolded`. Autonomy (the code and merge stages) stays off
     /// until the last audit is ready.
     Readiness,
+    /// `wizard.requested` -> measure the machine (CPU, RAM, disk, GPU),
+    /// assign a tier, write it to `state/machine.json` -> `wizard.profiled`;
+    /// `wizard.profiled` -> flow check and canary -> `wizard.verified`
+    /// (pass or fail).
+    Wizard,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -464,5 +485,70 @@ impl ReadinessConfig {
     }
     pub fn min_caught_percent(&self) -> u32 {
         self.min_caught_percent.unwrap_or(50).min(100)
+    }
+}
+
+/// The hardware wizard (docs/wizard.md). Every number here is a Fabricate
+/// default for how much work the benchmarks do, not a measured limit; the
+/// work is a fixed amount, timed with a stopwatch, never waited on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WizardConfig {
+    /// Millions of integer operations per CPU thread. Default 200.
+    #[serde(default)]
+    pub cpu_work_millions: Option<u64>,
+    /// Size of the buffer copied for the RAM benchmark. Default 256 MiB.
+    #[serde(default)]
+    pub ram_buffer_mb: Option<u64>,
+    /// File size written and read back for the disk benchmark. Default
+    /// 256 MiB.
+    #[serde(default)]
+    pub disk_bench_mb: Option<u64>,
+    /// Small files created, read and removed for the metadata benchmark.
+    /// Default 2000.
+    #[serde(default)]
+    pub small_files: Option<u64>,
+    /// How many times the built-in flow check repeats. Default 5.
+    #[serde(default)]
+    pub flow_runs: Option<u32>,
+    /// Run the canary: a scratch ticket through the real worktree backend,
+    /// coder harness and merge hooks, with a dry-run forge. Default true.
+    #[serde(default)]
+    pub canary: Option<bool>,
+    /// Extra flow scenarios to run, each a program and its arguments, for
+    /// example `["cargo", "test", "-p", "fabricate-daemon", "--test",
+    /// "flow_tickets"]` in a source checkout. Run in `flow_dir`.
+    #[serde(default)]
+    pub flow_commands: Vec<Vec<String>>,
+    /// Where `flow_commands` run. Default the current directory.
+    #[serde(default)]
+    pub flow_dir: Option<PathBuf>,
+    /// Autonomy (coding and merging) also waits for a passing wizard report.
+    /// Default false: the wizard advises, it does not gate, unless asked.
+    #[serde(default)]
+    pub require_verified: Option<bool>,
+}
+
+impl WizardConfig {
+    pub fn cpu_work_millions(&self) -> u64 {
+        self.cpu_work_millions.unwrap_or(200).max(1)
+    }
+    pub fn ram_buffer_mb(&self) -> u64 {
+        self.ram_buffer_mb.unwrap_or(256).max(1)
+    }
+    pub fn disk_bench_mb(&self) -> u64 {
+        self.disk_bench_mb.unwrap_or(256).max(1)
+    }
+    pub fn small_files(&self) -> u64 {
+        self.small_files.unwrap_or(2000).max(1)
+    }
+    pub fn flow_runs(&self) -> u32 {
+        self.flow_runs.unwrap_or(5).max(1)
+    }
+    pub fn canary(&self) -> bool {
+        self.canary.unwrap_or(true)
+    }
+    pub fn require_verified(&self) -> bool {
+        self.require_verified.unwrap_or(false)
     }
 }

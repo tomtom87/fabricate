@@ -289,6 +289,7 @@ pub fn run_stage(
             Ok((report.verdict.kind(), payload))
         }
         Stage::Readiness => crate::readiness::run(cfg, job),
+        Stage::Wizard => Err("the wizard stage is not wired yet".into()),
         Stage::Merge => {
             let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
             crate::merge::merge(cfg, job, &*forge)

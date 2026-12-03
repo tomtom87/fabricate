@@ -9,6 +9,7 @@ pub mod dispatcher;
 pub mod event;
 pub mod forge;
 pub mod grill;
+pub mod hardware;
 pub mod inbox;
 pub mod lanes;
 pub mod lock;
