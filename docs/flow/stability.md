@@ -95,3 +95,17 @@ tests.
 |---|---|---|---|
 | Whole daemon suite (F1–F8) | `c2528b6` | 200 | **0** |
 | Whole core suite (`STRESS_PKG=fabricate-core`) | `c2528b6` | 200 | **0** |
+
+## 2026-12-03: the readiness gate under load (F9)
+
+After M7 landed, both suites were repeated on `7cd32f0` (8 workers × 25 =
+200). The daemon suite now includes F9 (scaffold, audit, gate; a `readiness`
+worker; real git and fixture repos) as well as F1–F8. The core suite includes
+the readiness and scaffold tests, which build and test fixture projects
+(Python, and one Rust crate with `cargo clippy` and `cargo test`), so it is
+the slowest suite: about 3 minutes for 200 runs.
+
+| Suite | Commit | Runs (8 workers in parallel) | Failures |
+|---|---|---|---|
+| Whole daemon suite (F1–F9) | `7cd32f0` | 200 | **0** |
+| Whole core suite (`STRESS_PKG=fabricate-core`) | `7cd32f0` | 200 | **0** |
