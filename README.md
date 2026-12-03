@@ -23,7 +23,9 @@ working piece, the event-driven daemon core (M1).
   [docs/PLAN.md](docs/PLAN.md).
 - **M1 (daemon core): built and passing locally.** There is a Rust
   workspace with an event-driven core and a headless daemon, `fabricated`.
-  No GUI yet; M2 waits until the GUI stack is locked.
+  Jobs are queued, claimed into free lane slots, finished, and the next
+  waiting job is claimed (flow scenario F2). No GUI yet; M2 waits until the
+  GUI stack is locked.
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
 - **Private.** The repo stays private until Tom decides to publish it.
@@ -43,9 +45,11 @@ B=target/debug/fabricated
 C=examples/single-host/fabricate.toml
 
 $B --config $C emit spec.saved --payload '{"spec":"001"}'
-$B --config $C drain      # routes it onto the `coder` lane
-$B --config $C state      # shows the job as lane state
-$B --config $C run        # daemon: drains the backlog, then reacts to new events
+$B --config $C drain      # routes it onto the `coder` lane; the free slot claims it
+$B --config $C state      # shows the job as running, with its slot
+$B --config $C finish coder <event_id>   # a worker reports it ended (or --status failed)
+$B --config $C drain      # frees the slot and claims the next waiting job
+$B --config $C run        # daemon: wakes waiting lanes, drains the backlog, then reacts to new events
 ```
 
 Every command prints one JSON object per line.
@@ -55,10 +59,10 @@ Every command prints one JSON object per line.
 | `fabricate.toml`, with secrets by reference (`env` or `file`, never a value) | `crates/fabricate-core/src/{config,secrets}.rs` |
 | Events and the on-disk inbox contract (`inbox/{tmp,events,processed,rejected}`) | `crates/fabricate-core/src/{event,inbox}.rs` |
 | Routing (exact kind, then the longest `prefix.*` glob) | `crates/fabricate-core/src/router.rs` |
-| Lane state (`state/lanes/<lane>.json`, atomic, idempotent per event) | `crates/fabricate-core/src/lanes.rs` |
-| Dispatcher (inbox -> route -> lane -> archive) | `crates/fabricate-core/src/dispatcher.rs` |
+| Lane state: queued and running jobs per slot (`state/lanes/<lane>.json`, atomic, idempotent per event), finished records (`state/finished/`) | `crates/fabricate-core/src/lanes.rs` |
+| Dispatcher and scheduler (inbox -> route -> lane; `job.queued` / `job.finished` -> claim) | `crates/fabricate-core/src/dispatcher.rs` |
 | Daemon and CLI (`fabricated`; filesystem events, no polling) | `crates/fabricate-daemon/src/main.rs` |
-| Flow scenario F1 | [docs/flow/F1-event-routed.md](docs/flow/F1-event-routed.md) |
+| Flow scenarios F1 (event routed) and F2 (job lifecycle) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)

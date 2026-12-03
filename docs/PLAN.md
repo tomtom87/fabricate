@@ -308,11 +308,13 @@ timers in the core.
 **Exit:** unit tests plus a first flow scenario: an event is emitted, routed,
 and observed as state.
 **Status (2026-12-03):** built. The `fabricate-core` and `fabricate-daemon`
-crates are on `main`, with 47 tests passing locally, including flow scenario
-[F1](flow/F1-event-routed.md) and a no-timers guard. CI runs locally through
+crates are on `main`, with flow scenarios [F1](flow/F1-event-routed.md)
+(event routed) and [F2](flow/F2-job-lifecycle.md) (a job is queued, claimed
+into a lane slot, finished, and the next one claimed) and a no-timers guard
+all passing locally. CI runs locally through
 `scripts/check.sh` until the workflow in `docs/ci/` is enabled. Not yet
-covered: a forge webhook source, a control channel, and taking jobs off a
-lane. Those land with M5 and M6.
+covered: a forge webhook source and a control channel (M5), and a worker
+that actually runs a claimed job (M6).
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder

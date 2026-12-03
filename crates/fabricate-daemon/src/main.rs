@@ -2,12 +2,17 @@
 //!
 //! ```text
 //! fabricated --config fabricate.toml emit <kind> [--source S] [--payload JSON]
+//! fabricated --config fabricate.toml finish <lane> <event_id> [--status ok|failed]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml run
 //! ```
 //!
-//! `run` drains any backlog, then reacts to filesystem events on
+//! `finish` is how a worker reports a job ended: it emits `job.finished`,
+//! and the running daemon (or the next `drain`) frees the slot and claims
+//! the next waiting job.
+//!
+//! `run` wakes lanes with waiting jobs, drains any backlog, then reacts to filesystem events on
 //! `inbox/events/` (inotify, FSEvents or ReadDirectoryChangesW via
 //! `notify`). It does not poll, sleep or use timers (docs/RULES.md §1).
 //! Every command writes one JSON object per line to stdout.
@@ -21,12 +26,13 @@ use fabricate_core::config::Config;
 use fabricate_core::dispatcher::{Claim, Dispatcher, Outcome};
 use fabricate_core::event::Event;
 use fabricate_core::inbox::Inbox;
+use fabricate_core::lanes::FinishStatus;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | drain | state | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | drain | state | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +64,7 @@ fn real_main(args: &[String]) -> Res<()> {
     let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
     match cmd.as_str() {
         "emit" => emit(&cfg, tail),
+        "finish" => finish(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
         "run" => run(&cfg),
@@ -139,6 +146,25 @@ fn emit(cfg: &Config, args: &[String]) -> Res<()> {
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
 }
 
+fn finish(cfg: &Config, args: &[String]) -> Res<()> {
+    let [lane, event_id, flags @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let status = match flags {
+        [] => FinishStatus::Ok,
+        [flag, s] if flag == "--status" => match s.as_str() {
+            "ok" => FinishStatus::Ok,
+            "failed" => FinishStatus::Failed,
+            _ => return Err(USAGE.into()),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    let event = Event::job_finished(lane, event_id, status);
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let path = inbox.emit(&event)?;
+    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
 fn drain(cfg: &Config) -> Res<()> {
     let d = Dispatcher::open(cfg)?;
     for o in d.drain()? {
@@ -163,6 +189,8 @@ fn run(cfg: &Config) -> Res<()> {
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&events_dir, RecursiveMode::NonRecursive)?;
 
+    // Starting is an event: lanes whose jobs were left waiting get woken.
+    d.reconcile()?;
     for o in d.drain()? {
         if let Some(v) = outcome_json(&o) {
             print(&v)?;
