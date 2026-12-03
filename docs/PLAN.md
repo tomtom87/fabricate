@@ -1,0 +1,415 @@
+# Fabricate — product plan
+
+**Status:** foundation, 2026-12-03 ICT. This is the agreed plan for the
+new repository, not an implementation.
+**Licence:** MIT. Copyright (c) 2026 Tom Whitbread. See [LICENSE](../LICENSE).
+**Visibility:** this repository stays private until Tom decides otherwise.
+**Supersedes:** the 2026-11-20 packaging design log in Thicket
+(`docs/design/fabricate-packaging.md` in `tomtom87/countrycoyote`). That
+document proposed extracting the live Python pipeline into a package. The
+2026-11-26 direction below replaces that shape. Useful inventory from the
+November 20 log — what is generic versus product-specific, config and
+secrets rules, and the risk of leaking private history — is carried forward
+in §6.
+
+This plan records decisions Tom made on 26 November and 3 December 2026.
+Open decisions still for Tom are listed in §8. The licence is decided and
+is not in that list.
+
+## 1. Vision
+
+Fabricate is a software factory that anyone can run: a portable plant for
+turning tickets into reviewed, tested, merged work, using the methodology
+that made a production pipeline trustworthy, without requiring that
+pipeline's hardware or its product.
+
+People should be able to enjoy it on a single-GPU homelab or on a
+multi-slot or cloud host. The factory is modular across those tiers. A
+wizard measures the machine, tunes it, and proves it is stable before
+autonomy is switched on.
+
+## 2. What it is, and what it is not
+
+**It is:**
+
+- A rock-solid **headless daemon in Rust**.
+- A beautiful **cross-platform desktop GUI**. Users log in and manage the
+  factory from the GUI. The starting stack is an isomorphic multi-platform
+  one such as **Tauri on the Rust core**.
+- A plant you operate, not a script you babysit in a terminal.
+
+**It is not:**
+
+- A terminal-only or TUI-only product. A CLI may exist for automation and
+  debugging; it is not the product.
+- A lift-and-shift of Thicket's Python tree, or a publish of Thicket git
+  history. This is a fresh repository.
+- A headless loop that bills frontier APIs in the background. Subscription
+  tools join as an interactive Plant Manager layer, through the user's
+  official CLI.
+- A fork of someone else's review or floor-view codebase. Design references
+  are listed in §5; their code is not copied.
+
+## 3. Architecture
+
+### 3.1 Headless daemon (Rust)
+
+The daemon is the plant floor. It owns events, lanes, state, hooks, and
+talks to git and to coder processes. It must be safe to run unattended on
+a home server or a cloud box, with the GUI connected locally or remotely.
+
+It is event-driven, as [RULES.md](RULES.md) §1 requires. Timers, cron, and
+polling do not belong in the core.
+
+Configuration is one file, `fabricate.toml`, covering the repo, state root,
+lanes, model hosts, mode presets, plugins, health checks, and alert
+recipients **by reference**. Secrets stay out of the config: each secret is
+named by an environment variable or a file path and resolved at runtime.
+Hosts are a list of roles (`orchestrator`, `llm`, `ci`, `backup`, and later
+ones as needed) with an address and a transport (local or ssh). Nothing
+assumes a particular LAN.
+
+The on-disk state layout (`inbox/`, `specs/`, `runs/`, and the like) is a
+stable contract, so the flow test and the GUI can rely on it.
+
+### 3.2 Desktop GUI
+
+The GUI is how a person signs in, watches the floor, answers a "Need you"
+prompt, reviews a gate, and runs the wizard. It talks to the local (or
+configured) daemon. Early builds can target a documented subset of
+platforms; the intended product runs on the major desktop systems.
+
+Tauri on the Rust core is the recommended starting stack because the daemon
+and the app can share the core. That choice is a recommendation, not a
+locked decision; see §8.
+
+### 3.3 Event-driven core
+
+Work starts because something changed. The dispatcher routes file-drop
+events, forge webhooks, job results, and control messages onto lanes. One
+lane owns one scarce resource (a local coder slot, CI, a merge train).
+
+Idle work is allowed only as a framework that yields the moment a real
+event arrives. Idle jobs are plugins, not hard-coded product tasks.
+
+### 3.4 Floor view
+
+The operator's main surface is a live floor:
+
+- A live lane per ticket.
+- The agent currently on each lane.
+- ETAs drawn from run history, not guesses.
+- Stale data dims, so a quiet lane is not mistaken for a fresh one.
+- A **Need you** bar for anything that is blocked on the operator.
+
+Visual design is fresh. Ideas from
+[theexperiencecompany/inflight](https://github.com/theexperiencecompany/inflight)
+are a design reference only. As of 28 November 2026 that project had no
+licence. **Do not copy its code.**
+
+### 3.5 Gates and System 1
+
+Gates are a first-class stage and decision layer, not a side script. A
+change can be held, scored, and released from the GUI.
+
+Fabricate will support a **local-hosted Jev-style System 1 engine** as a
+gate and review aid. Support is required; whether v1 bundles an engine or
+ships an adapter is an open decision (§8).
+
+### 3.6 Plant Manager
+
+Claude, Grok Build, Codex, and Gemini slot in as an interactive **Plant
+Manager**: review, check-in, and grilling, through the user's official CLI
+and existing subscription. This is a person-in-the-loop (or official-CLI
+session-in-the-loop) layer.
+
+It is not a headless multi-provider loop, and it must not require a
+separate metered API bill to use the factory.
+
+### 3.7 Hardware wizard and portability
+
+A setup wizard, or local agent, benchmarks the machine and tunes the
+factory to it: CPU, RAM, disk, GPU count and memory, git version, and
+whether the filesystem can do copy-on-write worktrees. It then verifies
+stability with the **flow check and canary**, and writes a machine profile.
+
+The same factory should degrade cleanly from a multi-slot or cloud host
+down to a single-GPU homelab: fewer lanes, smaller models, same contracts.
+
+### 3.8 Repo readiness gate
+
+Onboarding a repo is a gate, not a courtesy checklist. Autonomy stays off
+until it is green.
+
+- **Greenfield repos** are scaffolded cleanly (layout, tests, hooks, CI
+  stubs, rules).
+- **Existing repos** get benchmarks, smoke tests, and a TDD audit. Gaps are
+  reported; the operator decides what to fix before autonomy.
+
+### 3.9 Engineering methodology, as defaults
+
+Fabricate installs and enforces the methodology in [RULES.md](RULES.md):
+
+- Phased plans.
+- Reset prompts when a slice is picked up.
+- Git worktrees (§3.10).
+- Briefing hooks before a coder starts.
+- Fast local lint and TDD hooks at the end of a task.
+- Merge hooks.
+- Small specs: one behaviour, at most two non-test code files.
+- The repository is the single source of truth.
+- The flow test is the definition of done.
+
+### 3.10 Worktrees and git-coworktree
+
+Tom chose [git-coworktree](https://github.com/dwisiswant0/git-coworktree)
+(Apache-2.0) as Fabricate's **default worktree command** (3 December 2026).
+It is a drop-in for `git worktree`. On filesystems that support
+copy-on-write it shares disk blocks with the original checkout instead of
+copying every file. The author's figures for a new Linux-kernel worktree
+are about 1.65 GB down to about 39 MB.
+
+Copy-on-write savings apply only when:
+
+- the filesystem is **APFS** (macOS), **btrfs**, or **XFS**, and
+- **git is 2.36 or newer**.
+
+Otherwise Fabricate falls back to plain `git worktree add`, which is
+correct and safe and saves no space. The wizard reports which path is
+active.
+
+Note for our own machines: gcmail's disks are ext4 and its git is 2.34.1,
+so coworktree would take the fallback there and save nothing. That is
+expected, and it does not change the default.
+
+### 3.11 Reviewer
+
+Review in the factory should be a lightweight, homelab-native step:
+
+- Blast-radius checks: what does this change actually touch?
+- Fail-closed coverage gates: if coverage cannot be shown, the gate does
+  not open.
+- Anti-spiral re-verification: a failed check goes back for a re-spec or a
+  fresh review, not into an unbounded retry loop.
+
+Ideas from [airshelf/graph-review](https://github.com/airshelf/graph-review)
+inform this design. **Do not fork its LangGraph stack.**
+
+### 3.12 Community recipes and telemetry
+
+`recipes/` holds machine-verifiable setups: pinned versions plus a
+benchmark and canary report. See [recipes/README.md](../recipes/README.md).
+Shared benchmarks live alongside recipes once the harness can produce them.
+
+Optional **anonymous opt-out telemetry** may ship later:
+
+- **Tier 1:** a working heartbeat (the factory is up).
+- **Tier 2:** anonymous performance stats.
+- **Never:** code, repo names, file paths, prompts, or ticket text.
+
+Nothing is collected in this foundation slice. Fields and the default
+(on, with a clear disclosure and an off switch) should be confirmed before
+any collection ships (§8).
+
+### 3.13 Intended repository layout (later)
+
+This skeleton does not add a Rust workspace yet. When implementation
+starts, the expected shape is:
+
+```
+fabricate/
+  crates/
+    fabricate-core/      # events, config, state contracts, rules helpers
+    fabricate-daemon/    # headless plant
+    fabricate-gui/       # Tauri (or chosen) desktop app
+  recipes/               # already present; machine-verifiable later
+  docs/                  # PLAN, RULES, later a lessons log and quickstart
+  examples/              # single-host and later multi-host
+  tests/flow/            # flow scenarios and canaries
+```
+
+User plugins (idle jobs, health checks, gates) register through a single
+registry. Product-specific work from any one company stays out of the core.
+
+## 4. Lessons from Thicket to bake in
+
+These are product defaults, not folklore:
+
+1. **Event-driven, not timers.** If you need to wait, name the event that
+   will arrive.
+2. **Spec-first TDD.** The test asserts trigger → handler → effect before
+   the behaviour is written.
+3. **Plans are grilled by a fresh reviewer before coding.**
+4. **Small specs:** one behaviour, at most two non-test code files, and a
+   short file list.
+5. **The repository is the single source of truth.**
+6. **Never discard rejected plans; revise them.**
+7. **The flow test is the definition of done.** Every incident adds a
+   scenario.
+8. **Keep a lessons log**, and turn lessons into checks.
+
+The factory core should also stay generic: no hard-coded product paths,
+operator names, or LAN layout. The November 20 review of Thicket found
+dozens of those couplings; Fabricate must not repeat them.
+
+## 5. Design references
+
+| Reference | Use | Constraint |
+|---|---|---|
+| [dwisiswant0/git-coworktree](https://github.com/dwisiswant0/git-coworktree) | Default worktree command | Apache-2.0; invoke it, do not vend unless later needed. Fallback is plain `git worktree add`. |
+| [theexperiencecompany/inflight](https://github.com/theexperiencecompany/inflight) | Floor-view ideas | Design reference only. No licence as of 28 November 2026. Do not copy code. |
+| [airshelf/graph-review](https://github.com/airshelf/graph-review) | Review-gate ideas | Ideas only. Do not fork the LangGraph stack. |
+
+## 6. Relationship to the 20 November 2026 packaging log
+
+The November 20 log is a useful inventory of the live Thicket pipeline
+(dispatcher, lanes, grill, coder harness, idle framework, CI and merge
+train, health, ops UI, flow test) and of what is generic versus
+product-specific. It proposed a Python package extracted from that tree,
+then a later rewrite.
+
+That packaging shape is **not** the plan for this repository. Fabricate
+starts here as a Rust daemon and a desktop GUI, in a fresh repo, under MIT.
+Thicket remains its own product. If Thicket later consumes Fabricate, that
+will be a pinned dependency with Thicket-specific plugins, not a reason to
+publish Thicket history.
+
+Carried forward from that log:
+
+- One config file; secrets by reference, never in git.
+- Hosts as roles and transports, not a hard-coded LAN.
+- A documented state-directory contract.
+- Publish only a fresh history, and scan for secrets before any public
+  release.
+- Do not overclaim autonomy until the factory has completed real tickets
+  unaided. Frame early releases honestly.
+
+## 7. Milestone plan
+
+Path from this empty repository to a usable v1. Dates are not committed.
+A milestone is not done until it meets its exit, including a flow-test
+scenario where one is named.
+
+Implementation of the daemon and GUI is **out of scope for this foundation
+slice**. The slice ends when this plan is on `main`.
+
+### Phase 0 — Foundation
+
+**M0. Plan and skeleton (this slice).** README, this plan, [RULES.md](RULES.md),
+MIT `LICENSE`, contributing notes, `recipes/` placeholder, and a
+`.gitignore` that keeps secrets out. The repository remains private.
+**Exit:** this commit is on `main`.
+
+### Phase 1 — Core plant
+
+**M1. Daemon core.** Rust workspace, event bus, `fabricate.toml`, secrets
+by reference, an inbox contract, and routing onto at least one lane. No
+timers in the core.
+**Exit:** unit tests plus a first flow scenario: an event is emitted, routed,
+and observed as state.
+
+**M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
+operator can sign in or unlock the local factory and see a placeholder
+floor and daemon health.
+**Exit:** the app starts on a documented platform set and shows live health
+from the daemon.
+
+**M3. Hardware wizard.** Benchmarks CPU, RAM, disk, and GPU; detects git
+version and copy-on-write filesystem support; writes a machine profile;
+runs the flow check and canary.
+**Exit:** the wizard produces a profile and a pass or fail stability report,
+and tells the operator whether coworktree savings apply.
+
+### Phase 2 — Factory loop
+
+**M4. Worktrees.** `git-coworktree` is the default when git is 2.36 or
+newer and the filesystem is APFS, btrfs, or XFS; otherwise `git worktree
+add`. The wizard and the lane UI show which path is active.
+**Exit:** opening a ticket lane creates a worktree with the chosen backend;
+tests cover both paths.
+
+**M5. Specs, plans, and grill.** Spec format and lint, size limits from
+[RULES.md](RULES.md), plan then grill by a fresh reviewer, rejected plans
+kept and revised.
+**Exit:** a sample ticket goes issue → spec → plan → grill pass or fail,
+with history preserved in the repo.
+
+**M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
+hooks, merge hooks. A failed spec check returns for re-spec, not a retry
+spiral.
+**Exit:** a canary ticket is implemented in a worktree with hooks, and a
+pull request is opened.
+
+**M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
+smoke tests, and a TDD audit. Autonomy remains off until the gate is green.
+**Exit:** both paths are demonstrated in flow tests.
+
+### Phase 3 — Operator experience
+
+**M8. Floor view.** Live lane per ticket, agent on each lane, ETAs from
+run history, stale-data dimming, and a Need you bar. Fresh visual design.
+**Exit:** an operator can watch and act from the GUI without using the
+terminal for ordinary work.
+
+**M9. Plant Manager.** Official CLIs for Claude, Grok Build, Codex, and
+Gemini, used for interactive review and check-in from the GUI.
+**Exit:** a plan or pull request can be reviewed that way without a
+required metered API key for those providers.
+
+**M10. Gates and System 1.** Gates as a first-class stage. Support for a
+local-hosted Jev-style System 1 engine. Blast-radius checks, fail-closed
+coverage, anti-spiral re-verification.
+**Exit:** a change can be held at a gate and resolved from the GUI.
+
+### Phase 4 — Community and usable v1
+
+**M11. Recipes and telemetry.** At least one verifiable recipe (pinned
+versions plus a benchmark and canary report). Optional opt-out anonymous
+telemetry as in §3.12, off or unused until fields are confirmed.
+**Exit:** the example recipe verifies on a clean machine; telemetry can be
+disabled and cannot send code or repo details.
+
+**M12. Usable v1.** Quickstart, docs, single-host notes, and a honest
+description of what is proven. A new operator can install the app, run the
+wizard, onboard a repo, and complete one ticket from the GUI.
+**Exit:** that path is flow-tested on a supported machine. Public release
+is still a separate decision by Tom (§8), even after v1 is usable.
+
+## 8. Open decisions for Tom
+
+The licence is **MIT** (3 December 2026), the same as the public
+[Portage](https://github.com/tomtom87/Portage) repository, with copyright
+held by Tom Whitbread. That is no longer an open question.
+
+Still open:
+
+1. **When to make the repository public.** It stays private until Tom says
+   otherwise. A secrets scan and a third-party licence check should precede
+   any publish, even though this is already a fresh repo.
+2. **GUI stack lock.** Tauri on the Rust core is the recommended start.
+   Confirm or name another isomorphic multi-platform stack before M2.
+3. **Telemetry default and fields.** Opt-out anonymous heartbeat and
+   performance stats are agreed in principle. Confirm the default and the
+   exact fields before any collection ships. Code and repo details are
+   never in scope.
+4. **Forges in v1.** GitHub first is the natural start, because that is
+   where this repo and the lessons come from. Whether v1 also speaks to
+   other forges is unset.
+5. **System 1 packaging.** v1 must support a local-hosted Jev-style
+   engine. Whether Fabricate bundles one, or ships an adapter only, is
+   unset.
+6. **Inflight.** Still a design reference only, with no licence recorded
+   as of 28 November 2026. Closer collaboration would be a separate
+   decision.
+
+The working name is **Fabricate**, matching this repository. "Fabric" was
+an earlier alternative and is not used here unless Tom reopens it.
+
+## 9. Out of scope for this slice
+
+- A Rust or Tauri implementation, beyond mentioning the intended layout.
+- Choosing or changing repository visibility. It stays private.
+- Publishing, tagging a release, or adding a docs site.
+- Extracting or copying code from Thicket, inflight, or graph-review.
+- Enabling telemetry.
+- Any change to Thicket production, staging, queues, or pipeline controls.
