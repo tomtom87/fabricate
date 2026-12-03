@@ -180,7 +180,7 @@ pub fn repo_path(checkout: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(checkout.join(p))
 }
 
-fn header<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim()
@@ -190,7 +190,7 @@ fn header<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// FNV-1a, enough to tell "did this file change" without a dependency.
-fn hash(s: &str) -> String {
+pub(crate) fn hash(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         h ^= u64::from(b);

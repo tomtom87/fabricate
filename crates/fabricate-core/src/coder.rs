@@ -1,0 +1,648 @@
+//! The coder harness (docs/coder.md).
+//!
+//! A `plan.approved` job codes the plan's ticket in the ticket's worktree:
+//!
+//! 1. **Briefing.** `.fabricate/brief.md` in the worktree (kept out of git)
+//!    gets the spec, the plan, the acceptance test, what went wrong on
+//!    earlier attempts, and the output of the `[hooks] briefing` commands.
+//! 2. **Test first.** The coder runs with `FABRICATE_PHASE=test` and may
+//!    only touch tests. The acceptance test must then fail. That red proof
+//!    is needed once per ticket and is kept.
+//! 3. **Code.** The coder runs with `FABRICATE_PHASE=code`.
+//! 4. **End of task.** The `[hooks] end_of_task` commands (fast local lint)
+//!    must pass, then the acceptance test must pass (the TDD hook).
+//!
+//! The result is `code.done`, or `code.failed` with the stage, reason and
+//! output kept. `code.failed` and `code.rejected` (from review) route back
+//! to the coder, which revises in place: the worktree is never reset.
+//! After `max_attempts` failures the ticket is `code.escalated` for
+//! re-spec, and stays `code.blocked` until its spec changes. No retry
+//! spiral.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::atomic::write_json_atomic;
+use crate::config::{CoderConfig, HooksConfig};
+use crate::event::Event;
+use crate::grill::{hash, header, plan_history, repo_path};
+use crate::spec::{is_test_path, Spec};
+use crate::tickets::TicketReader;
+
+/// The checks a done ticket passed, in order.
+pub const CHECKS: [&str; 5] = ["briefing", "test-first", "coder", "end-of-task", "tdd"];
+
+/// Output kept per failure: enough to see why, small enough for a brief.
+const TAIL_BYTES: usize = 3000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeStatus {
+    Coding,
+    Done,
+    Failed,
+    Escalated,
+}
+
+/// One coder run, or one review rejection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub attempt: u32,
+    pub event_id: String,
+    /// `code.done`, `code.failed` or `code.rejected`.
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+}
+
+/// `state/code/<ticket>.json`: every attempt on the ticket, kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeRecord {
+    pub ticket: String,
+    pub plan: String,
+    pub spec: String,
+    pub spec_hash: String,
+    pub status: CodeStatus,
+    /// The acceptance test was seen to fail before any code changed.
+    pub red_proven: bool,
+    /// Attempts before this index were against an earlier spec.
+    #[serde(default)]
+    pub epoch_start: usize,
+    pub attempts: Vec<Attempt>,
+}
+
+impl CodeRecord {
+    fn failures(&self) -> Vec<&Attempt> {
+        self.attempts[self.epoch_start..]
+            .iter()
+            .filter(|a| a.result != "code.done")
+            .collect()
+    }
+    fn runs(&self) -> u32 {
+        self.attempts
+            .iter()
+            .filter(|a| a.result != "code.rejected")
+            .count() as u32
+    }
+}
+
+fn code_dir(state_root: &Path) -> PathBuf {
+    state_root.join("state").join("code")
+}
+
+/// Lock-free reads of the code records.
+pub struct CodeReader {
+    dir: PathBuf,
+}
+
+impl CodeReader {
+    pub fn new(state_root: &Path) -> Self {
+        CodeReader {
+            dir: code_dir(state_root),
+        }
+    }
+    pub fn get(&self, ticket: &str) -> std::io::Result<Option<CodeRecord>> {
+        match fs::read_to_string(self.dir.join(format!("{ticket}.json"))) {
+            Ok(t) => serde_json::from_str(&t)
+                .map(Some)
+                .map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn list(&self) -> std::io::Result<Vec<CodeRecord>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for e in entries.filter_map(Result::ok) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(t) = name.strip_suffix(".json") {
+                if !t.starts_with('.') {
+                    out.extend(self.get(t)?);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.ticket.cmp(&b.ticket));
+        Ok(out)
+    }
+}
+
+pub struct CodeInput<'a> {
+    pub checkout: &'a Path,
+    pub state_root: &'a Path,
+    pub job: &'a Event,
+    pub coder: &'a CoderConfig,
+    pub hooks: &'a HooksConfig,
+}
+
+struct Fail {
+    stage: &'static str,
+    reason: String,
+    tail: String,
+}
+
+fn fail(stage: &'static str, reason: impl Into<String>, tail: &str) -> Fail {
+    Fail {
+        stage,
+        reason: reason.into(),
+        tail: tail_of(tail),
+    }
+}
+
+fn tail_of(s: &str) -> String {
+    if s.len() <= TAIL_BYTES {
+        return s.to_owned();
+    }
+    let mut i = s.len() - TAIL_BYTES;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    s[i..].to_owned()
+}
+
+/// Run a command in `dir`; returns (success, stdout then stderr).
+fn run(cmd: &[String], dir: &Path, stdin: &str, env: &[(&str, String)]) -> (bool, String) {
+    let Some((prog, args)) = cmd.split_first() else {
+        return (false, "empty command".into());
+    };
+    let mut c = Command::new(prog);
+    c.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return (false, format!("cannot run `{prog}`: {e}")),
+    };
+    // Feed stdin from a thread so a chatty child cannot deadlock us.
+    let feeder = child.stdin.take().map(|mut w| {
+        let input = stdin.to_owned();
+        std::thread::spawn(move || {
+            let _ = w.write_all(input.as_bytes());
+        })
+    });
+    let out = child.wait_with_output();
+    if let Some(f) = feeder {
+        let _ = f.join();
+    }
+    match out {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            (o.status.success(), text)
+        }
+        Err(e) => (false, format!("`{prog}` failed: {e}")),
+    }
+}
+
+/// Paths git sees as changed (tracked or new), without `.fabricate/`.
+fn changed_paths(wt: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["status", "--porcelain", "-uall", "-z"])
+        .output()
+        .map_err(|e| format!("cannot run git status: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut paths = Vec::new();
+    let mut fields = text.split('\0');
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        let (xy, p) = f.split_at(3);
+        // A rename or copy is followed by its source path.
+        if xy.starts_with('R') || xy.starts_with('C') {
+            fields.next();
+        }
+        if !p.starts_with(".fabricate/") {
+            paths.push(p.to_owned());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Changed paths and their content now, to tell what a phase touched.
+fn snapshot(wt: &Path) -> Result<BTreeMap<String, String>, String> {
+    Ok(changed_paths(wt)?
+        .into_iter()
+        .map(|p| {
+            let h = fs::read(wt.join(&p))
+                .map(|b| hash(&String::from_utf8_lossy(&b)))
+                .unwrap_or_else(|_| "deleted".into());
+            (p, h)
+        })
+        .collect())
+}
+
+fn test_command(template: &[String], file: &str, test: &str) -> Vec<String> {
+    let stem = Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    template
+        .iter()
+        .map(|a| {
+            a.replace("{file}", file)
+                .replace("{test}", test)
+                .replace("{stem}", &stem)
+        })
+        .collect()
+}
+
+fn previous(record: &CodeRecord) -> String {
+    let mut s = String::new();
+    for a in record.failures() {
+        match a.result.as_str() {
+            "code.rejected" => s.push_str(&format!(
+                "- attempt {} was rejected in review: {}\n",
+                a.attempt,
+                a.reason.as_deref().unwrap_or("")
+            )),
+            _ => {
+                s.push_str(&format!(
+                    "- attempt {} failed at {}: {}\n",
+                    a.attempt,
+                    a.stage.as_deref().unwrap_or("?"),
+                    a.reason.as_deref().unwrap_or("")
+                ));
+                if let Some(t) = a.tail.as_deref().filter(|t| !t.trim().is_empty()) {
+                    s.push_str(&format!("```\n{}\n```\n", t.trim_end()));
+                }
+            }
+        }
+    }
+    s
+}
+
+struct Job<'a> {
+    ticket: String,
+    plan_rel: String,
+    spec_rel: String,
+    spec: Spec,
+    plan_body: String,
+    acceptance: String,
+    test_cmd: Vec<String>,
+    worktree: PathBuf,
+    input: &'a CodeInput<'a>,
+}
+
+impl Job<'_> {
+    fn env(&self, phase: &str, attempt: u32, brief: &Path) -> Vec<(&'static str, String)> {
+        vec![
+            ("FABRICATE_PHASE", phase.to_owned()),
+            ("FABRICATE_TICKET", self.ticket.clone()),
+            ("FABRICATE_ATTEMPT", attempt.to_string()),
+            ("FABRICATE_BRIEF", brief.to_string_lossy().into_owned()),
+            ("FABRICATE_ACCEPTANCE", self.acceptance.clone()),
+            (
+                "FABRICATE_WORKTREE",
+                self.worktree.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
+
+    fn acceptance_passes(&self) -> (bool, String) {
+        run(&self.test_cmd, &self.worktree, "", &[])
+    }
+
+    /// The briefing, test-first, coder, end-of-task and TDD checks.
+    fn attempt(&self, record: &mut CodeRecord, attempt: u32) -> Result<Vec<String>, Fail> {
+        let wt = &self.worktree;
+        let dot = wt.join(".fabricate");
+        fs::create_dir_all(&dot).map_err(|e| fail("briefing", e.to_string(), ""))?;
+        fs::write(dot.join(".gitignore"), "*\n")
+            .map_err(|e| fail("briefing", e.to_string(), ""))?;
+        let brief_path = dot.join("brief.md");
+
+        // 1. Briefing.
+        let mut brief = format!(
+            "# Brief: {ticket}, attempt {attempt}\n\nYou are coding ticket {ticket} in its \
+             worktree. Work test first: in phase `test` write only the acceptance test \
+             `{acc}`, which must fail; in phase `code` make it pass. Change nothing outside \
+             the spec's files.\n\n## Spec ({spec})\n\n{spec_text}\n\n## Plan ({plan})\n\n{plan_body}\n",
+            ticket = self.ticket,
+            acc = self.acceptance,
+            spec = self.spec_rel,
+            spec_text = self.spec.text.trim_end(),
+            plan = self.plan_rel,
+            plan_body = self.plan_body.trim_end(),
+        );
+        let prev = previous(record);
+        if !prev.is_empty() {
+            brief.push_str(&format!(
+                "\n## Earlier attempts (fix these; the worktree still has that work)\n\n{prev}"
+            ));
+        }
+        for hook in &self.input.hooks.briefing {
+            let (ok, out) = run(hook, wt, "", &self.env("briefing", attempt, &brief_path));
+            if !ok {
+                return Err(fail(
+                    "briefing",
+                    format!("briefing hook `{}` failed", hook.join(" ")),
+                    &out,
+                ));
+            }
+            brief.push_str(&format!(
+                "\n## `{}`\n\n{}\n",
+                hook.join(" "),
+                out.trim_end()
+            ));
+        }
+        fs::write(&brief_path, &brief).map_err(|e| fail("briefing", e.to_string(), ""))?;
+
+        // 2. Test first.
+        let coder = &self.input.coder.command;
+        let before = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
+        let (ok, out) = run(
+            coder,
+            wt,
+            &format!("{brief}\nphase: test\n"),
+            &self.env("test", attempt, &brief_path),
+        );
+        if !ok {
+            return Err(fail("coder", "the coder failed in the test phase", &out));
+        }
+        let after = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
+        let touched: Vec<&str> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|p| !is_test_path(p) && before.get(*p) != after.get(*p))
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !touched.is_empty() {
+            return Err(fail(
+                "test-first",
+                format!(
+                    "the test phase changed code before the test failed: {}",
+                    touched.join(", ")
+                ),
+                &out,
+            ));
+        }
+        if !record.red_proven {
+            let (passes, test_out) = self.acceptance_passes();
+            if passes {
+                return Err(fail(
+                    "test-first",
+                    format!(
+                        "acceptance test {} passes before coding; it must fail first",
+                        self.acceptance
+                    ),
+                    &test_out,
+                ));
+            }
+            record.red_proven = true;
+        }
+
+        // 3. Code.
+        let (ok, out) = run(
+            coder,
+            wt,
+            &format!("{brief}\nphase: code\n"),
+            &self.env("code", attempt, &brief_path),
+        );
+        if !ok {
+            return Err(fail("coder", "the coder failed in the code phase", &out));
+        }
+
+        // 4. End-of-task hooks, then TDD.
+        for hook in &self.input.hooks.end_of_task {
+            let (ok, out) = run(hook, wt, "", &self.env("end-of-task", attempt, &brief_path));
+            if !ok {
+                return Err(fail(
+                    "end-of-task",
+                    format!("end-of-task hook `{}` failed", hook.join(" ")),
+                    &out,
+                ));
+            }
+        }
+        let (passes, test_out) = self.acceptance_passes();
+        if !passes {
+            return Err(fail(
+                "tdd",
+                format!(
+                    "acceptance test {} still fails after coding",
+                    self.acceptance
+                ),
+                &test_out,
+            ));
+        }
+        changed_paths(wt).map_err(|e| fail("tdd", e, ""))
+    }
+}
+
+/// Code one job. `Err` is a request that cannot be worked (no ticket, no
+/// coder configured); the worker finishes the job failed with the reason.
+pub fn code(input: &CodeInput) -> Result<(&'static str, Value), String> {
+    let job = input.job;
+    let plan_rel = job
+        .payload
+        .get("plan")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{}` payload needs `plan`", job.kind))?
+        .to_owned();
+    if input.coder.command.is_empty() || input.coder.test.is_empty() {
+        return Err("`[coder] command` and `[coder] test` must be configured".into());
+    }
+    let plan_text = fs::read_to_string(repo_path(input.checkout, &plan_rel)?)
+        .map_err(|e| format!("cannot read plan {plan_rel}: {e}"))?;
+    let (plan_body, _) = plan_history(&plan_text);
+    let ticket = header(plan_body, "Ticket")
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("plan {plan_rel} names no `Ticket:`"))?
+        .to_owned();
+    let spec_rel = header(plan_body, "Spec")
+        .ok_or_else(|| format!("plan {plan_rel} names no `Spec:`"))?
+        .to_owned();
+    let spec_text = fs::read_to_string(repo_path(input.checkout, &spec_rel)?)
+        .map_err(|e| format!("cannot read spec {spec_rel}: {e}"))?;
+    let spec = Spec::parse(&spec_text);
+    let acc = spec
+        .acceptance
+        .clone()
+        .ok_or_else(|| format!("spec {spec_rel} has no `Acceptance: file::test`"))?;
+    let ticket_rec = TicketReader::new(input.state_root)
+        .get(&ticket)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("ticket {ticket} has no open worktree (emit ticket.opened)"))?;
+
+    // Two workers on one ticket take turns; the OS drops the lock if one dies.
+    let dir = code_dir(input.state_root);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!(".{ticket}.lock")))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+
+    let spec_hash = hash(&spec_text);
+    let mut record = CodeReader::new(input.state_root)
+        .get(&ticket)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(CodeRecord {
+            ticket: ticket.clone(),
+            plan: plan_rel.clone(),
+            spec: spec_rel.clone(),
+            spec_hash: spec_hash.clone(),
+            status: CodeStatus::Coding,
+            red_proven: false,
+            epoch_start: 0,
+            attempts: Vec::new(),
+        });
+    if record.spec_hash != spec_hash {
+        // A re-spec: a fresh budget, with the old attempts kept.
+        record.spec_hash = spec_hash;
+        record.epoch_start = record.attempts.len();
+        record.status = CodeStatus::Coding;
+        record.red_proven = false;
+    }
+    record.plan = plan_rel.clone();
+    record.spec = spec_rel.clone();
+    let save = |r: &CodeRecord| {
+        write_json_atomic(&dir.join(format!("{ticket}.json")), r).map_err(|e| e.to_string())
+    };
+    let base = json!({
+        "ticket": ticket, "plan": plan_rel, "spec": spec_rel,
+        "worktree": ticket_rec.path, "acceptance": format!("{}::{}", acc.file, acc.test),
+    });
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(e.clone());
+        }
+        p
+    };
+    if record.attempts.iter().any(|a| a.event_id == job.id) {
+        return Err(format!("job {} was already coded (a replay)", job.id));
+    }
+    if record.status == CodeStatus::Escalated {
+        return Ok((
+            "code.blocked",
+            with(json!({"reason": "escalated for re-spec; change the spec to unblock"})),
+        ));
+    }
+    let max = input.coder.max_attempts();
+    let escalate = |record: &mut CodeRecord, attempt: u32| {
+        record.status = CodeStatus::Escalated;
+        let failures: Vec<Value> = record
+            .failures()
+            .iter()
+            .map(|a| json!({"attempt": a.attempt, "result": a.result, "stage": a.stage, "reason": a.reason}))
+            .collect();
+        with(json!({
+            "attempt": attempt,
+            "failures": failures,
+            "reason": format!("{} failed attempts; back for re-spec", failures.len()),
+        }))
+    };
+    if job.kind == "code.rejected" {
+        let reason = job
+            .payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("rejected in review")
+            .to_owned();
+        record.attempts.push(Attempt {
+            attempt: record.runs(),
+            event_id: job.id.clone(),
+            result: "code.rejected".into(),
+            stage: Some("review".into()),
+            reason: Some(reason),
+            tail: None,
+        });
+        if record.failures().len() as u32 >= max {
+            let runs = record.runs();
+            let payload = escalate(&mut record, runs);
+            save(&record)?;
+            return Ok(("code.escalated", payload));
+        }
+    }
+
+    let attempt = record.runs() + 1;
+    let work = Job {
+        ticket: ticket.clone(),
+        plan_rel: plan_rel.clone(),
+        spec_rel: spec_rel.clone(),
+        plan_body: plan_body.to_owned(),
+        acceptance: format!("{}::{}", acc.file, acc.test),
+        test_cmd: test_command(&input.coder.test, &acc.file, &acc.test),
+        worktree: ticket_rec.path.clone(),
+        spec,
+        input,
+    };
+    record.status = CodeStatus::Coding;
+    let result = work.attempt(&mut record, attempt);
+    match result {
+        Ok(changed) => {
+            record.attempts.push(Attempt {
+                attempt,
+                event_id: job.id.clone(),
+                result: "code.done".into(),
+                stage: None,
+                reason: None,
+                tail: None,
+            });
+            record.status = CodeStatus::Done;
+            save(&record)?;
+            Ok((
+                "code.done",
+                with(json!({"attempt": attempt, "checks": CHECKS, "changed": changed})),
+            ))
+        }
+        Err(f) => {
+            record.attempts.push(Attempt {
+                attempt,
+                event_id: job.id.clone(),
+                result: "code.failed".into(),
+                stage: Some(f.stage.into()),
+                reason: Some(f.reason.clone()),
+                tail: Some(f.tail.clone()),
+            });
+            let failures = record.failures().len() as u32;
+            if failures >= max {
+                let payload = escalate(&mut record, attempt);
+                save(&record)?;
+                return Ok(("code.escalated", payload));
+            }
+            record.status = CodeStatus::Failed;
+            save(&record)?;
+            Ok((
+                "code.failed",
+                with(json!({
+                    "attempt": attempt, "stage": f.stage, "reason": f.reason,
+                    "tail": f.tail, "attempts_left": max - failures,
+                })),
+            ))
+        }
+    }
+}

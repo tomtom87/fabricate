@@ -46,6 +46,10 @@ pub struct Config {
     pub specs: SpecsConfig,
     #[serde(default)]
     pub grill: GrillConfig,
+    #[serde(default)]
+    pub coder: CoderConfig,
+    #[serde(default)]
+    pub hooks: HooksConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -140,6 +144,10 @@ pub enum Stage {
     /// `plan.escalated`, `plan.oversized`, `plan.blocked` or
     /// `plan.reviewer.failed`.
     Grill,
+    /// `plan.approved` (and `code.failed`, `code.rejected`) -> code the
+    /// ticket in its worktree, test first -> `code.done`, `code.failed`,
+    /// `code.escalated` or `code.blocked`.
+    Code,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -265,8 +273,15 @@ impl Config {
         if let Some(r) = self.worktrees.root.as_mut() {
             abs(r);
         }
-        // A reviewer given as a relative path (not a bare name on PATH).
-        if let Some(cmd) = self.grill.reviewer.first_mut() {
+        // A reviewer or coder given as a relative path (not a bare name on
+        // PATH).
+        for cmd in [
+            self.grill.reviewer.first_mut(),
+            self.coder.command.first_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if cmd.contains('/') && Path::new(cmd.as_str()).is_relative() {
                 *cmd = base.join(cmd.as_str()).to_string_lossy().into_owned();
             }
@@ -293,4 +308,46 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The coder harness (docs/coder.md). The coder is any CLI: Fabricate
+/// binds to no vendor.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoderConfig {
+    /// The coder command and its arguments. It runs in the ticket's
+    /// worktree, reads the brief on stdin, and is told the phase (`test`,
+    /// then `code`) in `FABRICATE_PHASE`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Runs one acceptance test in the worktree; exit 0 is a pass.
+    /// `{file}`, `{test}` and `{stem}` are filled in from the spec's
+    /// `Acceptance: file::test`. Example: `["cargo", "test", "--test",
+    /// "{stem}", "{test}"]`.
+    #[serde(default)]
+    pub test: Vec<String>,
+    /// Failed or rejected attempts before the ticket escalates for re-spec.
+    /// Default 2, the same budget as the grill.
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+}
+
+impl CoderConfig {
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts.unwrap_or(2).max(1)
+    }
+}
+
+/// Commands run in the ticket's worktree around the coder. Each is a
+/// command and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    /// Before the coder starts. Their output is appended to the brief.
+    #[serde(default)]
+    pub briefing: Vec<Vec<String>>,
+    /// After the coder finishes: fast local checks (lint, format). All must
+    /// exit 0; then the acceptance test must pass (the TDD hook).
+    #[serde(default)]
+    pub end_of_task: Vec<Vec<String>>,
 }

@@ -268,5 +268,12 @@ pub fn run_stage(
             }
             Ok((report.verdict.kind(), payload))
         }
+        Stage::Code => crate::coder::code(&crate::coder::CodeInput {
+            checkout,
+            state_root: &cfg.factory.state_root,
+            job,
+            coder: &cfg.coder,
+            hooks: &cfg.hooks,
+        }),
     }
 }
