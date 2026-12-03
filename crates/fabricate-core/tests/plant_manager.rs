@@ -1,0 +1,497 @@
+#![cfg(unix)]
+//! The Plant Manager (M9, no GUI): a review packet per ticket, written to
+//! `state/plant-manager/<ticket>/` and announced as `pm.review.requested`
+//! when a ticket reaches review or escalates, a briefing the operator hands
+//! to their own CLI, and a decision (`approve`, `revise`, `respec`) recorded
+//! and announced as `pm.approved`, `pm.revise` or `pm.respec`. Fabricate
+//! never runs the operator's CLI.
+
+mod common;
+use common::*;
+
+use fabricate_core::config::{Config, Stage};
+use fabricate_core::dispatcher::Dispatcher;
+use fabricate_core::event::Event;
+use fabricate_core::pm::{self, Decision, PmReader, PmStatus};
+use fabricate_core::tickets::TicketReader;
+use fabricate_core::worker;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+const SPEC: &str = "\
+# add: Add two numbers
+Behaviour: `add 2 3` prints 5.
+Wiring: none
+Files:
+- src/add.sh
+- tests/add.sh
+
+## Tests
+Acceptance: tests/add.sh::adds
+New: tests/add.sh::adds
+Update: none
+";
+
+const PLAN: &str = "\
+# Plan: add
+Spec: specs/add.md
+Ticket: T-1
+Author: planner
+
+## Steps
+1. Write tests/add.sh.
+2. Fix add in src/add.sh.
+";
+
+struct Rig {
+    dir: tempfile::TempDir,
+    cfg: Config,
+}
+
+fn rig(extra: &str) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let (co, _) = init_repo(dir.path());
+    for d in ["specs", "plans", "src"] {
+        std::fs::create_dir_all(co.join(d)).unwrap();
+    }
+    std::fs::write(co.join("specs/add.md"), SPEC).unwrap();
+    std::fs::write(co.join("plans/add.md"), PLAN).unwrap();
+    std::fs::write(co.join("src/add.sh"), "add() { echo 0; }\n").unwrap();
+    git(&co, &["add", "."]);
+    git(&co, &["commit", "-q", "-m", "add spec"]);
+    let toml = format!(
+        r#"
+[factory]
+name = "pm"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[worktrees]
+root = "{root}/worktrees"
+backend = "plain"
+
+[coder]
+command = ["true"]
+test = ["sh", "{{file}}", "{{test}}"]
+
+{extra}
+
+[[lanes]]
+name = "plant-manager"
+slots = 1
+stage = "plant-manager"
+"#,
+        root = dir.path().display(),
+        co = co.display(),
+    );
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+    disp.inbox()
+        .emit(&Event::ticket_opened("T-1", None))
+        .unwrap();
+    disp.drain().unwrap();
+    let r = Rig { dir, cfg };
+    r.history();
+    r
+}
+
+impl Rig {
+    fn root(&self) -> &Path {
+        &self.cfg.factory.state_root
+    }
+    fn wt(&self) -> PathBuf {
+        TicketReader::new(self.root())
+            .get("T-1")
+            .unwrap()
+            .unwrap()
+            .path
+    }
+    /// What the factory has seen: a grill that took two rounds, a coder
+    /// attempt that failed its test, a good change in the worktree, a gate.
+    fn history(&self) {
+        let st = self.root().join("state");
+        std::fs::create_dir_all(st.join("plans")).unwrap();
+        std::fs::create_dir_all(st.join("code")).unwrap();
+        std::fs::write(
+            st.join("plans/add.json"),
+            json!({
+                "name": "add", "plan": "plans/add.md", "spec": "specs/add.md",
+                "status": "approved", "failed_rounds": 0,
+                "rounds": [
+                    {"round": 1, "event_id": "e1", "outcome": "failed", "by": "reviewer",
+                     "objections": ["step 2 does not say which test proves it"],
+                     "estimated_tokens": 900, "plan_hash": "a", "spec_hash": "b"},
+                    {"round": 2, "event_id": "e2", "outcome": "passed", "by": "reviewer",
+                     "objections": [], "estimated_tokens": 950, "plan_hash": "c", "spec_hash": "b"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            st.join("code/T-1.json"),
+            json!({
+                "ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md",
+                "spec_hash": "b", "status": "done", "red_proven": true, "epoch_start": 0,
+                "attempts": [
+                    {"attempt": 1, "event_id": "c1", "result": "code.failed", "stage": "acceptance",
+                     "reason": "the acceptance test still fails", "tail": "FAIL adds: expected 5, got 0"},
+                    {"attempt": 2, "event_id": "c2", "result": "code.done"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let wt = self.wt();
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        std::fs::write(wt.join("src/add.sh"), "add() { echo $(($1 + $2)); }\n").unwrap();
+        std::fs::write(
+            wt.join("tests/add.sh"),
+            ". ./src/add.sh\n[ \"$(add 2 3)\" = 5 ]\n",
+        )
+        .unwrap();
+        let job = Event::new(
+            "code.done",
+            "test",
+            json!({"ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md"}),
+        )
+        .unwrap();
+        let (k, _) = worker::run_stage(&self.cfg, Stage::Gate, &job).unwrap();
+        assert_eq!(k, "gate.passed");
+    }
+    fn review(&self, kind: &str, payload: Value) -> Result<(&'static str, Value), String> {
+        let job = Event::new(kind, "test", payload).unwrap();
+        worker::run_stage(&self.cfg, Stage::PlantManager, &job)
+    }
+    fn on_pr(&self) -> Value {
+        let (k, p) = self
+            .review(
+                "pr.opened",
+                json!({"ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md",
+                       "number": 7, "url": "https://example.invalid/pr/7"}),
+            )
+            .unwrap();
+        assert_eq!(k, "pm.review.requested", "{p}");
+        p
+    }
+    fn packet(&self) -> Value {
+        let p = self.root().join("state/plant-manager/T-1/packet.json");
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+    fn briefing(&self) -> String {
+        std::fs::read_to_string(self.root().join("state/plant-manager/T-1/briefing.md")).unwrap()
+    }
+    fn inbox_kinds(&self) -> Vec<String> {
+        let d = self.root().join("inbox/events");
+        let mut out: Vec<(String, String)> = std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| {
+                let t = std::fs::read_to_string(e.path()).unwrap();
+                let v: Value = serde_json::from_str(&t).unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    v["kind"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        out.sort();
+        out.into_iter().map(|(_, k)| k).collect()
+    }
+}
+
+#[test]
+fn a_ticket_at_review_gets_a_packet_with_everything_a_reviewer_needs() {
+    let r = rig("");
+    let p = r.on_pr();
+    assert_eq!(p["ticket"], "T-1");
+    assert_eq!(p["trigger"], "pr.opened");
+    assert_eq!(p["revision"], 1);
+    assert_eq!(
+        (p["plan"].as_str(), p["spec"].as_str()),
+        (Some("plans/add.md"), Some("specs/add.md"))
+    );
+    assert!(
+        Path::new(p["packet"].as_str().unwrap()).ends_with("state/plant-manager/T-1/packet.json")
+    );
+    assert!(
+        Path::new(p["briefing"].as_str().unwrap()).ends_with("state/plant-manager/T-1/briefing.md")
+    );
+
+    let k = r.packet();
+    assert_eq!(k["schema"], "fabricate.pm-packet.v1");
+    assert_eq!(k["ticket"], "T-1");
+    assert_eq!(k["revision"], 1);
+    assert_eq!(k["trigger"]["kind"], "pr.opened");
+    assert!(k["spec"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Add two numbers"));
+    assert!(k["plan"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Write tests/add.sh"));
+    // Grill history: both rounds and their objections.
+    let rounds = k["grill"]["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 2);
+    assert!(rounds[0]["objections"][0]
+        .as_str()
+        .unwrap()
+        .contains("which test"));
+    // Gate results: the latest verdict and each check.
+    assert_eq!(k["gate"]["status"], "passed");
+    assert_eq!(k["gate"]["latest"]["checks"].as_array().unwrap().len(), 3);
+    // Diff summary against the base.
+    assert_eq!(k["diff"]["files"], json!(["src/add.sh", "tests/add.sh"]));
+    assert!(k["diff"]["stats"]["lines_added"].as_u64().unwrap() >= 3);
+    // Test output: the coder's failed attempt and the gate's checks.
+    let tests = k["tests"].as_array().unwrap();
+    assert!(
+        tests.iter().any(|t| t["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("expected 5, got 0")),
+        "{tests:?}"
+    );
+    assert!(tests.iter().any(|t| t["source"] == "gate"), "{tests:?}");
+    assert_eq!(k["code"]["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(k["refs"]["number"], 7);
+    assert_eq!(
+        k["refs"]["branch"].as_str().map(|b| b.contains("T-1")),
+        Some(true)
+    );
+
+    // The briefing is filled in and ends with the decision commands.
+    let b = r.briefing();
+    assert!(!b.contains("{{"), "unfilled placeholders: {b}");
+    assert!(b.contains("T-1") && b.contains("Add two numbers"));
+    assert!(b.contains("step 2 does not say which test proves it"));
+    assert!(b.contains("src/add.sh"));
+    for d in ["approve", "revise", "respec"] {
+        assert!(b.contains(&format!("fabricated pm decide T-1 {d}")), "{b}");
+    }
+
+    let rec = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    assert_eq!(rec.status, PmStatus::Awaiting);
+    assert_eq!(rec.reviews.len(), 1);
+    assert_eq!(rec.reviews[0].packet_sha256.len(), 64);
+}
+
+#[test]
+fn escalations_ask_for_review_too_and_say_why() {
+    let r = rig("");
+    let (k, p) = r
+        .review(
+            "gate.escalated",
+            json!({"ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md",
+                   "reason": "2 failed gate runs; back for re-spec"}),
+        )
+        .unwrap();
+    assert_eq!(k, "pm.review.requested");
+    assert_eq!(p["trigger"], "gate.escalated");
+    assert!(p["reason"].as_str().unwrap().contains("failed gate runs"));
+    let (_, p) = r
+        .review(
+            "code.escalated",
+            json!({"ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md",
+                   "reason": "2 failed attempts; back for re-spec"}),
+        )
+        .unwrap();
+    assert_eq!(p["revision"], 2);
+    assert!(r.briefing().contains("2 failed attempts"));
+    // A plan escalates before it has a ticket of its own: the ticket comes
+    // from the plan's `Ticket:` line, and the objections travel.
+    let (_, p) = r
+        .review(
+            "plan.escalated",
+            json!({"plan": "plans/add.md", "spec": "specs/add.md", "name": "add", "rounds": 2,
+                   "objections": ["the plan never names the test file"]}),
+        )
+        .unwrap();
+    assert_eq!(p["ticket"], "T-1");
+    assert_eq!(p["revision"], 3);
+    assert_eq!(
+        r.packet()["trigger"]["objections"][0],
+        "the plan never names the test file"
+    );
+    assert!(r.briefing().contains("the plan never names the test file"));
+}
+
+#[test]
+fn a_packet_says_what_it_could_not_collect_instead_of_failing() {
+    let r = rig("");
+    let co = r.dir.path().join("checkout");
+    std::fs::write(co.join("plans/sub.md"), PLAN.replace("T-1", "T-9")).unwrap();
+    let (k, p) = r
+        .review(
+            "plan.escalated",
+            json!({"plan": "plans/sub.md", "spec": "specs/add.md"}),
+        )
+        .unwrap();
+    assert_eq!(k, "pm.review.requested", "{p}");
+    assert_eq!(p["ticket"], "T-9");
+    let k = serde_json::from_str::<Value>(
+        &std::fs::read_to_string(r.root().join("state/plant-manager/T-9/packet.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        k["diff"]["missing"].as_str().unwrap().contains("worktree"),
+        "{k}"
+    );
+    assert!(k["gate"]["missing"].is_string());
+    assert!(k["spec"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Add two numbers"));
+}
+
+#[test]
+fn bad_requests_are_errors_and_replays_are_refused() {
+    let r = rig("");
+    assert!(r
+        .review("pr.merged", json!({"ticket": "T-1"}))
+        .unwrap_err()
+        .contains("pr.merged"));
+    assert!(r.review("pr.opened", json!({})).is_err());
+    assert!(r.review("pr.opened", json!({"ticket": "../etc"})).is_err());
+    let job = Event::new(
+        "pr.opened",
+        "test",
+        json!({"ticket": "T-1", "plan": "plans/add.md"}),
+    )
+    .unwrap();
+    worker::run_stage(&r.cfg, Stage::PlantManager, &job).unwrap();
+    let e = worker::run_stage(&r.cfg, Stage::PlantManager, &job).unwrap_err();
+    assert!(e.contains("replay"), "{e}");
+}
+
+#[test]
+fn a_decision_is_recorded_once_and_announced_by_event() {
+    let r = rig("");
+    let e = pm::decide(&r.cfg, "T-1", Decision::Approve, None, "tom").unwrap_err();
+    assert!(e.contains("no review"), "{e}");
+    r.on_pr();
+    let ev = pm::decide(
+        &r.cfg,
+        "T-1",
+        Decision::Revise,
+        Some("name the helper add_two"),
+        "tom",
+    )
+    .unwrap();
+    assert_eq!(ev.kind, "pm.revise");
+    assert_eq!(ev.payload["ticket"], "T-1");
+    assert_eq!(ev.payload["plan"], "plans/add.md");
+    assert_eq!(ev.payload["spec"], "specs/add.md");
+    assert_eq!(ev.payload["note"], "name the helper add_two");
+    assert_eq!(ev.payload["reason"], "name the helper add_two");
+    assert_eq!(ev.payload["by"], "tom");
+    assert_eq!(ev.payload["revision"], 1);
+    assert!(r.inbox_kinds().contains(&"pm.revise".to_owned()));
+    let rec = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    assert_eq!(rec.status, PmStatus::Revise);
+    assert_eq!(rec.decisions.len(), 1);
+    assert_eq!(rec.decisions[0].event_id, ev.id);
+
+    // Once is enough: a second decision on the same packet is refused.
+    let e = pm::decide(&r.cfg, "T-1", Decision::Approve, None, "tom").unwrap_err();
+    assert!(e.contains("already decided"), "{e}");
+
+    // A new review reopens it.
+    r.on_pr();
+    let ev = pm::decide(&r.cfg, "T-1", Decision::Approve, None, "tom").unwrap();
+    assert_eq!(
+        (ev.kind.as_str(), ev.payload["revision"].as_u64()),
+        ("pm.approved", Some(2))
+    );
+    r.on_pr();
+    let ev = pm::decide(
+        &r.cfg,
+        "T-1",
+        Decision::Respec,
+        Some("the spec is two features"),
+        "tom",
+    )
+    .unwrap();
+    assert_eq!(ev.kind, "pm.respec");
+    let rec = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    assert_eq!(rec.status, PmStatus::Respec);
+    assert_eq!(rec.decisions.len(), 3);
+    assert_eq!(Decision::parse("approve"), Some(Decision::Approve));
+    assert_eq!(Decision::parse("ship"), None);
+}
+
+#[test]
+fn the_operator_can_bring_their_own_briefing_template() {
+    let r = rig("");
+    let t = r.dir.path().join("brief.md");
+    std::fs::write(
+        &t,
+        "Review {{ticket}} ({{trigger}}).\nFiles:\n{{diff}}\nThen: {{decide}}\n",
+    )
+    .unwrap();
+    let cfg = Config::from_toml_str(&format!(
+        "{}\n[plant_manager]\ntemplate = \"{}\"\n",
+        toml_of(&r),
+        t.display()
+    ))
+    .unwrap();
+    let job = Event::new(
+        "pr.opened",
+        "test",
+        json!({"ticket": "T-1", "plan": "plans/add.md"}),
+    )
+    .unwrap();
+    worker::run_stage(&cfg, Stage::PlantManager, &job).unwrap();
+    let b = r.briefing();
+    assert!(b.starts_with("Review T-1 (pr.opened)."), "{b}");
+    assert!(b.contains("src/add.sh") && b.contains("fabricated pm decide T-1 approve"));
+    // A template that cannot be read is an error, not an empty briefing.
+    let bad = Config::from_toml_str(&format!(
+        "{}\n[plant_manager]\ntemplate = \"{}/nope.md\"\n",
+        toml_of(&r),
+        r.dir.path().display()
+    ))
+    .unwrap();
+    let job = Event::new(
+        "pr.opened",
+        "test",
+        json!({"ticket": "T-1", "plan": "plans/add.md"}),
+    )
+    .unwrap();
+    assert!(worker::run_stage(&bad, Stage::PlantManager, &job)
+        .unwrap_err()
+        .contains("template"));
+    assert!(pm::DEFAULT_TEMPLATE.contains("{{decide}}"));
+}
+
+/// The rig's config as TOML, to add a section to.
+fn toml_of(r: &Rig) -> String {
+    format!(
+        r#"
+[factory]
+name = "pm"
+state_root = "{root}"
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+[worktrees]
+root = "{wt}"
+backend = "plain"
+[[lanes]]
+name = "plant-manager"
+slots = 1
+stage = "plant-manager"
+"#,
+        root = r.root().display(),
+        co = r.dir.path().join("checkout").display(),
+        wt = r.dir.path().join("worktrees").display(),
+    )
+}

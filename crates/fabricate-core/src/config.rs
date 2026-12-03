@@ -62,6 +62,8 @@ pub struct Config {
     pub gates: GatesConfig,
     #[serde(default)]
     pub system1: System1Config,
+    #[serde(default)]
+    pub plant_manager: PlantManagerConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -204,6 +206,12 @@ pub enum Stage {
     /// canary, write a sealed result report -> `recipe.passed` or
     /// `recipe.failed`.
     Recipe,
+    /// `pr.opened`, `pr.updated`, `gate.held`, `gate.escalated`,
+    /// `plan.escalated`, `code.escalated` or `pm.review.request` -> write a
+    /// review packet and a briefing to `state/plant-manager/<ticket>/` ->
+    /// `pm.review.requested`. The decision comes from the operator
+    /// (`fabricated pm decide`), never from a CLI Fabricate runs.
+    PlantManager,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -328,6 +336,9 @@ impl Config {
         }
         if let Some(r) = self.worktrees.root.as_mut() {
             abs(r);
+        }
+        if let Some(t) = self.plant_manager.template.as_mut() {
+            abs(t);
         }
         // A reviewer or coder given as a relative path (not a bare name on
         // PATH).
@@ -675,6 +686,17 @@ impl GateCheck {
 }
 
 /// System 1 (docs/system1.md): the fast local classifier or decision engine
+/// The Plant Manager (docs/plant-manager.md): review packets and the
+/// briefing the operator hands to their own CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlantManagerConfig {
+    /// A briefing template of your own (`{{placeholders}}`, see
+    /// `fabricated pm template`). Default: the built-in one.
+    #[serde(default)]
+    pub template: Option<PathBuf>,
+}
+
 /// the `system1` gate check asks. Adapter only; no model is bundled.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

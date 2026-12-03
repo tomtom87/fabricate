@@ -15,6 +15,7 @@ pub mod inbox;
 pub mod lanes;
 pub mod lock;
 pub mod merge;
+pub mod pm;
 pub mod probe;
 pub mod readiness;
 pub mod recipe;
