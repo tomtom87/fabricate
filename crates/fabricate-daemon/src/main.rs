@@ -13,6 +13,9 @@
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
+//! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
+//! fabricated --config fabricate.toml pm brief <ticket>
+//! fabricated pm template
 //! fabricated recipe check <recipe>
 //! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
 //! fabricated recipe verify <recipe> <report.json>
@@ -35,7 +38,7 @@
 //! `probe` prints what this machine supports and what backend would be used;
 //! it takes no lock and creates nothing.
 //!
-//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`) hands each
+//! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`, `plant-manager`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
 //! separate process that claims orders, does them, and reports by events,
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
@@ -53,6 +56,13 @@
 //! when the stability report is a fail. It takes the writer lock like
 //! `drain`; next to a running daemon, `emit wizard.requested` and a
 //! `work wizard` process do the same by events.
+//!
+//! `pm` is the Plant Manager (docs/plant-manager.md). The `plant-manager`
+//! stage writes a review packet and a briefing per ticket; `pm brief`
+//! prints the briefing for the operator to hand to their own CLI (Fabricate
+//! runs none), `pm decide` records the decision once per review and emits
+//! `pm.approved`, `pm.revise` or `pm.respec`, and `pm template` prints the
+//! built-in briefing template. None of them take the writer lock.
 //!
 //! `recipe` (docs/recipes.md) works on a recipe, a pinned, machine-verifiable
 //! setup with a benchmark and canary. `check` confirms the schema and every
@@ -87,7 +97,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -115,6 +125,10 @@ fn real_main(args: &[String]) -> Res<()> {
         }
     }
     let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
+    if cmd == "pm" && tail.first().map(String::as_str) == Some("template") {
+        print!("{}", fabricate_core::pm::DEFAULT_TEMPLATE);
+        return Ok(());
+    }
     if cmd == "recipe" {
         // A recipe needs no factory config of your own: handled first.
         return recipe(tail, config.as_deref());
@@ -133,6 +147,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "work" => work(&cfg, tail),
         "wizard" => wizard(&cfg),
         "resolve" => resolve(&cfg, tail),
+        "pm" => plant_manager(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -334,6 +349,7 @@ fn state(cfg: &Config) -> Res<()> {
         "readiness": readiness,
         "wizard": wizard_state,
         "gates": fabricate_core::gate::GateReader::new(&cfg.factory.state_root).list()?,
+        "plant_manager": fabricate_core::pm::PmReader::new(&cfg.factory.state_root).list()?,
         "autonomy": autonomy,
         "work": work,
     }))
@@ -432,6 +448,48 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     )?;
     let path = Inbox::open(&cfg.factory.state_root)?.emit(&event)?;
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
+/// The Plant Manager's CLI end: print a briefing, record a decision. No lock.
+fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
+    use fabricate_core::pm;
+    let usage = "usage: fabricated pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> | template>";
+    let (sub, rest) = args.split_first().ok_or(usage)?;
+    let (ticket, rest) = rest.split_first().ok_or(usage)?;
+    match sub.as_str() {
+        "brief" => {
+            fabricate_core::worktree::ticket_branch(ticket)?;
+            let p = pm::ticket_dir(&cfg.factory.state_root, ticket).join("briefing.md");
+            let text = std::fs::read_to_string(&p).map_err(|_| {
+                format!("no briefing for {ticket}: no review has been requested for it yet")
+            })?;
+            print!("{text}");
+            Ok(())
+        }
+        "decide" => {
+            let (word, mut rest) = rest.split_first().ok_or(usage)?;
+            let decision = pm::Decision::parse(word)
+                .ok_or_else(|| format!("`{word}` is not a decision; use approve|revise|respec"))?;
+            let (mut note, mut by) = (None, "operator".to_owned());
+            while let [flag, value, more @ ..] = rest {
+                match flag.as_str() {
+                    "--note" => note = Some(value.clone()),
+                    "--by" => by = value.clone(),
+                    _ => return Err(usage.into()),
+                }
+                rest = more;
+            }
+            if !rest.is_empty() {
+                return Err(usage.into());
+            }
+            let ev = pm::decide(cfg, ticket, decision, note.as_deref(), &by)?;
+            print(&json!({
+                "event_id": ev.id, "kind": ev.kind, "ticket": ticket,
+                "revision": ev.payload["revision"], "decision": ev.payload["decision"],
+            }))
+        }
+        _ => Err(usage.into()),
+    }
 }
 
 /// The hardware wizard, run by hand: emit `wizard.requested`, then let the
