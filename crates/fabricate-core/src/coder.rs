@@ -289,6 +289,11 @@ fn previous(record: &CodeRecord) -> String {
                 a.attempt,
                 a.reason.as_deref().unwrap_or("")
             )),
+            "code.rejected" if a.stage.as_deref() == Some("plant-manager") => s.push_str(&format!(
+                "- attempt {} was sent back by the plant manager: {}\n",
+                a.attempt,
+                a.reason.as_deref().unwrap_or("")
+            )),
             "code.rejected" => s.push_str(&format!(
                 "- attempt {} was rejected in review: {}\n",
                 a.attempt,
@@ -576,23 +581,27 @@ pub fn code(input: &CodeInput) -> Result<(&'static str, Value), String> {
         }))
     };
     // A failed gate goes back like a rejected review, with its reasons.
-    if job.kind == "code.rejected" || job.kind == "gate.failed" {
-        let from_gate = job.kind == "gate.failed";
-        let reason = job
-            .payload
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or(if from_gate {
-                "failed at the gate"
-            } else {
-                "rejected in review"
-            })
+    // So does a plant manager's `revise`, with the operator's note.
+    if matches!(
+        job.kind.as_str(),
+        "code.rejected" | "gate.failed" | "pm.revise"
+    ) {
+        let (stage, default) = match job.kind.as_str() {
+            "gate.failed" => ("gate", "failed at the gate"),
+            "pm.revise" => ("plant-manager", "sent back by the plant manager"),
+            _ => ("review", "rejected in review"),
+        };
+        let reason = ["reason", "note"]
+            .iter()
+            .find_map(|k| job.payload.get(*k).and_then(Value::as_str))
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or(default)
             .to_owned();
         record.attempts.push(Attempt {
             attempt: record.runs(),
             event_id: job.id.clone(),
             result: "code.rejected".into(),
-            stage: Some(if from_gate { "gate" } else { "review" }.into()),
+            stage: Some(stage.into()),
             reason: Some(reason),
             tail: None,
         });

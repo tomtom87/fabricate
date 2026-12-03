@@ -143,6 +143,10 @@ kind = "gate.failed"
 lane = "coder"
 
 [[routes]]
+kind = "pm.revise"
+lane = "coder"
+
+[[routes]]
 kind = "code.done"
 lane = "review"
 
@@ -441,6 +445,29 @@ fn a_failed_gate_goes_back_to_the_coder_with_its_reasons() {
     assert_eq!(
         (gate.result.as_str(), gate.stage.as_deref()),
         ("code.rejected", Some("gate"))
+    );
+}
+
+#[test]
+fn a_plant_manager_revise_goes_back_to_the_coder_with_the_note() {
+    let r = rig("good");
+    r.approve();
+    let (reports, _) = r.emit(
+        "pm.revise",
+        json!({"ticket": "T-1", "plan": "plans/add.md", "note": "name the helper add_two", "by": "tom"}),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    assert_eq!(reports[0].detail["attempt"], 2);
+    let brief = r.brief("code", 2);
+    assert!(
+        brief.contains("plant manager") && brief.contains("name the helper add_two"),
+        "{brief}"
+    );
+    let rec = r.record();
+    let pm = &rec.attempts[1];
+    assert_eq!(
+        (pm.result.as_str(), pm.stage.as_deref()),
+        ("code.rejected", Some("plant-manager"))
     );
 }
 
