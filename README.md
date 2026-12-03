@@ -119,7 +119,7 @@ working piece, the event-driven daemon core (M1).
 - **CI:** the workflow is in [docs/ci/](docs/ci/) and is not on yet (see
   that README). Run `scripts/check.sh` before pushing.
 - **Private.** The repo stays private until Tom decides to publish it.
-- **Licence.** [MIT](LICENSE). Copyright (c) 2026 Tom Whitbread.
+- **Licence.** [MIT](LICENSE). Copyright (c) 2026 Tom Whitbread. Third-party notices: [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).
 
 Factory defaults that Fabricate will follow, and will install into repos it
 manages, live in [docs/RULES.md](docs/RULES.md). Community recipes will live
@@ -184,7 +184,9 @@ this empty-repo foundation to a usable v1.
 ## Licence
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE).
+Copyright (c) 2026 Tom Whitbread.
 
-Third-party tools Fabricate may invoke, such as
+Third-party crates, and the notices some of their licences require, are listed in
+[docs/THIRD-PARTY.md](docs/THIRD-PARTY.md). Tools Fabricate may invoke, such as
 [git-coworktree](https://github.com/dwisiswant0/git-coworktree) (Apache-2.0),
-keep their own licences.
+are not shipped here and keep their own licences.
