@@ -200,6 +200,10 @@ pub enum Stage {
     /// `gate.failed`, `gate.held`, `gate.escalated` or `gate.blocked`;
     /// `gate.resolve` -> release or fail a held change.
     Gate,
+    /// `recipe.requested` -> check a recipe's pins, run its benchmark and
+    /// canary, write a sealed result report -> `recipe.passed` or
+    /// `recipe.failed`.
+    Recipe,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.

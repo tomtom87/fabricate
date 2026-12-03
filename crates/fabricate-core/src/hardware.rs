@@ -544,6 +544,17 @@ const TIERS: [Need; 3] = [
     },
 ];
 
+/// The level of a tier by name (`cpu-only` 0 up to `multi-gpu` 3).
+pub fn tier_level(name: &str) -> Option<u8> {
+    match name {
+        "cpu-only" => Some(0),
+        "homelab" => Some(1),
+        "workstation" => Some(2),
+        "multi-gpu" => Some(3),
+        _ => None,
+    }
+}
+
 const LOW_DISK_GB: u64 = 20;
 const SLOW_WRITE_MB_S: u64 = 50;
 const LOW_AVAILABLE_MB: u64 = 4 * GIB;
