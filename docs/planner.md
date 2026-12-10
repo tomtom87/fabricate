@@ -23,3 +23,32 @@ spec, revising in place with the lint findings. See [specs.md](specs.md) for
 the format and [flow/F16-planner.md](flow/F16-planner.md) for what is shown.
 The planner never has to be a model: the example in `examples/qwen-coder/` can
 be pointed at one the same way.
+
+## The plan writer
+
+```toml
+[plan_writer]
+command = ["my-plan-writer"]   # prompt on stdin (the spec and the plan format), a plan on stdout
+max_attempts = 2
+author = "plan-writer"         # must differ from [grill] reviewer_name
+
+[[lanes]]
+name = "plan-writer"
+slots = 1
+stage = "plan-writer"
+
+[[routes]]
+kind = "spec.linted"
+lane = "plan-writer"
+[[routes]]
+kind = "plan.saved"
+lane = "grill"
+```
+
+A `spec.linted` event (which carries the ticket through from `issue.fetched`)
+becomes `plans/<name>.md`. The plan is checked: its header names the spec, the
+ticket and an author who is not the reviewer, it has numbered steps, and it
+passes the grill's static checks against the real checkout. On findings the
+command runs again with its previous output and the findings; when attempts run
+out nothing is written and `plan.write.escalated` is announced. An existing plan
+file is never overwritten. [flow/F17-plan-writer.md](flow/F17-plan-writer.md).
