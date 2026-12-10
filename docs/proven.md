@@ -43,7 +43,7 @@ a bug.
   machine, did not flake. It is evidence against a race in the tests and the
   code they reach. It is not evidence about other machines, other load, or
   paths no test takes. They are recorded in [flow/stability.md](flow/stability.md).
-- **Counts** (at the time of writing): 333 tests in `fabricate-core`, 74 in
+- **Counts** (at the time of writing): 344 tests in `fabricate-core`, 80 in
   `fabricate-daemon` (the F-scenarios), 15 in `fabricate-watchdog`.
   `cargo test --workspace` and `scripts/check.sh` are the truth, not this line.
 - **CI is not on.** The workflow is in [docs/ci/](ci/) and waits for a token
@@ -103,6 +103,7 @@ Each runs the real binary. "Stress" is the 200-run record in
 | [F13](flow/F13-plant-manager.md) | the review packet and briefing, decisions routed by config, a revise round trip, an escalation review | a review CLI reading it; posting to the forge |
 | [F14](flow/F14-watchdog.md) | a worker killed mid-order is found and its order requeued; a slow worker is reported and left alone; orders waiting with no worker running are reported | Windows; stopping a hung worker (it only reports an order that overruns, and never kills); starting workers |
 | [F15](flow/F15-quickstart.md) | the [quickstart](quickstart.md) runs from a fresh checkout to a recorded decision, and every command on the page is run by the script | the stand-ins it uses |
+| [F16](flow/F16-planner.md) | `fabricated issue N` (fake `gh`) writes the issue and emits `issue.fetched`; a `planner` lane runs a scripted planner command, lints and retries with the findings, and emits `spec.saved` (then `spec.linted` by the spec-lint lane) or `spec.escalated` | a real model as planner; real `gh issue view`; a planner's yield on real issues |
 
 ## Things worth knowing that no flow shows
 

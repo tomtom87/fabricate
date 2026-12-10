@@ -195,6 +195,11 @@ pub struct LaneConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    /// `issue.fetched` -> plan the issue into a spec with the `[planner]
+    /// command`, lint it against the `[specs] limits` and save a clean one
+    /// to the checkout -> `spec.saved` or `spec.escalated` when every
+    /// attempt failed the lint.
+    Planner,
     /// `spec.saved` -> lint the spec -> `spec.linted` or `spec.rejected`.
     SpecLint,
     /// `plan.saved` -> grill the plan -> `plan.approved`, `plan.revise`,

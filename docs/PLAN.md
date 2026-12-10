@@ -306,7 +306,7 @@ is on [proven.md](proven.md).
 | M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
-| M5 | Specs, plans, grill | Built | [F6](flow/F6-spec-plan-grill.md) | a planner; a real reviewer; forge issue source |
+| M5 | Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md) | a real model as the planner; a real reviewer; reading issues from a real forge (run only against fakes); the webhook source |
 | M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
 | M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
 | M8 | Floor view | **Not started** | | M2 |

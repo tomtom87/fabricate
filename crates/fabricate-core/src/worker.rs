@@ -378,6 +378,35 @@ pub fn run_stage(
         }
     }
     match stage {
+        Stage::Planner => {
+            let file = arg("file")?;
+            let ticket = arg("ticket")?;
+            let outcome =
+                crate::planner::plan_spec(cfg, Path::new(&file)).map_err(|e| e.to_string())?;
+            match outcome {
+                crate::planner::PlannerOutcome::Saved {
+                    spec,
+                    name,
+                    attempts,
+                } => Ok((
+                    "spec.saved",
+                    json!({
+                        "spec": spec,
+                        "name": name,
+                        "ticket": ticket,
+                        "attempts": attempts,
+                    }),
+                )),
+                crate::planner::PlannerOutcome::Escalated { attempts, findings } => Ok((
+                    "spec.escalated",
+                    json!({
+                        "ticket": ticket,
+                        "attempts": attempts,
+                        "findings": findings,
+                    }),
+                )),
+            }
+        }
         Stage::SpecLint => {
             let rel = arg("spec")?;
             let p = crate::grill::repo_path(checkout, &rel)?;
