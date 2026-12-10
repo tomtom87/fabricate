@@ -11,6 +11,7 @@
 //! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
+//! fabricated --config fabricate.toml webhook
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
@@ -46,6 +47,13 @@
 //! so a slow reviewer or coder never holds the daemon. It takes no lock and
 //! wakes on filesystem events. `--drain` does what is waiting and exits.
 //! `lint` checks one spec file by hand, read-only.
+//!
+//! `webhook` is the forge webhook listener: it runs the webhook server on
+//! the `[webhook] listen` address and blocks until killed, like a worker.
+//! It listens on loopback only (put a reverse proxy in front otherwise),
+//! verifies each delivery with the `[webhook] secret` and lands it in the
+//! inbox; the running daemon (or the next `drain`) routes it like any
+//! other event. It takes no lock.
 //!
 //! `resolve` releases (`pass`) or fails a change held at the gate
 //! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
@@ -111,7 +119,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | webhook | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -160,6 +168,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "probe" => probe(&cfg),
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
+        "webhook" => webhook(&cfg),
         "wizard" => wizard(&cfg),
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
@@ -508,7 +517,44 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// Resolve a change held at the gate, by an event. No lock.
+/// The forge webhook listener: verify each signed delivery with the
+/// `[webhook] secret` and land it in the inbox. It listens on loopback
+/// only, prints one JSON line with the actual address, then blocks until
+/// killed. It takes no lock, so it is safe next to a running daemon.
+fn webhook(cfg: &Config) -> Res<()> {
+    let name = cfg
+        .webhook
+        .secret
+        .as_deref()
+        .ok_or("no [webhook] secret is configured")?;
+    let ref_ = cfg.secrets.get(name).ok_or_else(|| {
+        format!("`[webhook] secret` names secret `{name}`, which is not declared under [secrets]")
+    })?;
+    let secret = ref_.resolve()?;
+    let listen = cfg.webhook.listen();
+    let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
+        format!("the [webhook] listen address `{listen}` is not a socket address: {e}")
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err("the webhook listens on loopback only; put a reverse proxy in front".into());
+    }
+    let listener = std::net::TcpListener::bind(listen)?;
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    print(&json!({
+        "status": "listening",
+        "addr": listener.local_addr()?,
+        "path": cfg.webhook.path(),
+    }))?;
+    fabricate_core::webhook_server::serve(
+        listener,
+        secret.expose().to_owned(),
+        cfg.webhook.path().to_owned(),
+        inbox,
+    );
+    Ok(())
+}
+
+/// Resolve a change held at the gate, by an event.
 fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     let (ticket, rest) = args.split_first().ok_or(USAGE)?;
     let (decision, mut rest) = rest.split_first().ok_or(USAGE)?;

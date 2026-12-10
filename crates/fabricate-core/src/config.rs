@@ -70,6 +70,8 @@ pub struct Config {
     pub plant_manager: PlantManagerConfig,
     #[serde(default)]
     pub watchdog: WatchdogConfig,
+    #[serde(default)]
+    pub webhook: WebhookConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -844,5 +846,32 @@ impl System1Config {
     }
     pub fn on_error_fails(&self) -> bool {
         self.on_error.as_deref() == Some("fail")
+    }
+}
+
+/// The forge webhook listener (`fabricated webhook`): where a signed
+/// delivery is POSTed and which secret verifies it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// The address to listen on. Default `127.0.0.1:8787`. Loopback only:
+    /// put a reverse proxy in front for anything else.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Name of a `[secrets.*]` entry holding the delivery signing secret.
+    /// Required: without it `fabricated webhook` is an error.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// The path a delivery is POSTed to. Default `/webhook`.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+impl WebhookConfig {
+    pub fn listen(&self) -> &str {
+        self.listen.as_deref().unwrap_or("127.0.0.1:8787")
+    }
+    pub fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or("/webhook")
     }
 }
