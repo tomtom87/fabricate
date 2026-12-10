@@ -10,12 +10,21 @@
 #   QWEN_PLANNER_CMD   the CLI to run (default: qwen); word-split, so it may
 #                      be e.g. /path/to/qwen.sh with its own flags
 #   QWEN_PLANNER_ARGS  optional extra words appended after --approval-mode yolo
+#   QWEN_PLANNER_TASK  optional replacement for the fixed instruction line:
+#                      when set and non-empty, the prompt starts with it
+#                      instead of the default (so the same wrapper can write
+#                      a plan as well as a spec); when unset or empty the
+#                      default instruction is used
 set -u
 
 # Read the whole prompt from stdin, verbatim.
 IFS= read -r -d '' input || true
 
 instruction="Reply with ONLY the spec in the format below, as markdown, no commentary. Do not edit any file."
+# QWEN_PLANNER_TASK, when set and non-empty, replaces the instruction line.
+if [ -n "${QWEN_PLANNER_TASK:-}" ]; then
+  instruction="$QWEN_PLANNER_TASK"
+fi
 
 if [ -z "$input" ]; then
   echo "qwen-planner: empty prompt" >&2

@@ -39,6 +39,8 @@ check() { # check <name> <cmd...>
 }
 
 contains() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+not_contains() { case "$1" in *"$2"*) return 1 ;; *) return 0 ;; esac; }
+starts_with() { case "$1" in "$2"*) return 0 ;; *) return 1 ;; esac; }
 ends_with() { case "$1" in *"$2") return 0 ;; *) return 1 ;; esac; }
 eq() { [ "$1" = "$2" ]; }
 
@@ -81,6 +83,27 @@ $INPUT_TEXT
 
 --approval-mode
 yolo"
+
+# --- QWEN_PLANNER_TASK replaces the instruction line --------------------------
+out="$(FAKE_RC=0 QWEN_PLANNER_CMD="$fake" \
+  QWEN_PLANNER_ARGS="" \
+  QWEN_PLANNER_TASK="Write the plan." \
+  "$planner" < "$input_file" 2>/dev/null)"
+rc=$?
+prompt="$(printf '%s\n' "$out" | prompt_of)"
+check "QWEN_PLANNER_TASK returns the CLI exit code (0)" eq "$rc" 0
+check "QWEN_PLANNER_TASK prompt starts with the task" starts_with "$prompt" "Write the plan."
+check "QWEN_PLANNER_TASK replaces the default instruction" not_contains "$prompt" "$INSTRUCTION"
+check "QWEN_PLANNER_TASK keeps the ## Input line" contains "$prompt" "## Input"
+check "QWEN_PLANNER_TASK keeps the stdin text" contains "$prompt" "$INPUT_TEXT"
+
+# An empty QWEN_PLANNER_TASK (like unset) keeps the default instruction.
+out="$(FAKE_RC=0 QWEN_PLANNER_CMD="$fake" \
+  QWEN_PLANNER_ARGS="" \
+  QWEN_PLANNER_TASK="" \
+  "$planner" < "$input_file" 2>/dev/null)"
+prompt="$(printf '%s\n' "$out" | prompt_of)"
+check "empty QWEN_PLANNER_TASK keeps the default instruction" contains "$prompt" "$INSTRUCTION"
 
 # --- empty stdin: exit 2, CLI not run ----------------------------------------
 out="$(FAKE_RC=9 QWEN_PLANNER_CMD="$fake" \
