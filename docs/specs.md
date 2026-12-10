@@ -117,4 +117,7 @@ Route those on in `fabricate.toml`, for example `plan.revise` and
 - The reviewer runs in a worker process (`fabricated work grill`, see
   [workers.md](workers.md)), so a slow one holds only its own lane. An
   outside watchdog (RULES.md §1) is what flags one that never returns.
-- No forge source yet: an issue becomes a ticket by `fabricated open`.
+- A forge issue source exists outside the spec stage: `fabricated issue N` reads a GitHub
+  issue through `gh` and opens its ticket, and `fabricated webhook` lands signed GitHub
+  deliveries as `forge.*` events ([webhook.md](webhook.md)). `fabricated open` is still the
+  manual way to make a ticket.
