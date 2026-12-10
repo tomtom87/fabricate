@@ -51,6 +51,11 @@ pub fn fetch_issue_file(
 /// `issue.fetched` the planner lane picks up. Other `forge.issue.*` kinds
 /// are not routed to this stage, so they never reach it. No timers, no
 /// polling: one delivery, one fetch.
+///
+/// A redelivery finishes what a crash left undone: when the issue file
+/// exists but no `issue.fetched` for it is in the inbox, the run completes
+/// the fetch — the missing `ticket.opened` and `issue.fetched` only, with
+/// no forge call.
 pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     if job.kind != "forge.issue.opened" {
         return Err(format!(
@@ -79,18 +84,39 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value
         }
     }
 
-    // A manual `fabricated issue` or an earlier delivery got here first: the
-    // file is already the issue, so no second fetch and no second ticket.
     let file = cfg
         .factory
         .state_root
         .join("issues")
         .join(format!("{number}.md"));
     if file.exists() {
-        return Ok((
-            "issue.skipped",
-            json!({ "reason": "already-fetched", "number": number, "file": file }),
-        ));
+        let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+        // A manual `fabricated issue` or an earlier delivery got here first
+        // and announced the fetch: no second fetch and no second ticket.
+        if inbox_has(&inbox, "issue.fetched", "issue", &json!(number)) {
+            return Ok((
+                "issue.skipped",
+                json!({ "reason": "already-fetched", "number": number, "file": file }),
+            ));
+        }
+        // A crash left the fetch half done: the file is there but the
+        // announce never happened. Complete it — the missing pieces only.
+        let ticket = format!("GH-{number}");
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        let first_line = text.lines().next().unwrap_or_default();
+        let title = first_line
+            .strip_prefix("# ")
+            .unwrap_or(first_line)
+            .to_owned();
+        // The ticket may already be open (the crash came after it): then the
+        // missing piece is the `issue.fetched` alone.
+        if !inbox_has(&inbox, "ticket.opened", "ticket", &json!(ticket)) {
+            inbox
+                .emit(&Event::ticket_opened(&ticket, None))
+                .map_err(|e| e.to_string())?;
+        }
+        let event = Event::issue_fetched(&ticket, number, &title, &file);
+        return Ok(("issue.fetched", event.payload));
     }
 
     let ticket = format!("GH-{number}");
@@ -103,4 +129,28 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value
         .map_err(|e| e.to_string())?;
     let event = Event::issue_fetched(&ticket, number, &title, &file);
     Ok(("issue.fetched", event.payload))
+}
+
+/// Whether the inbox — pending in `events/` or archived in `processed/` —
+/// holds an event of `kind` whose payload `key` equals `value`. Unreadable
+/// event files are skipped.
+fn inbox_has(inbox: &Inbox, kind: &str, key: &str, value: &serde_json::Value) -> bool {
+    for dir in [inbox.events_dir(), inbox.processed_dir()] {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.filter_map(Result::ok) {
+            let path = entry.path();
+            if !Inbox::is_event_file(&path) {
+                continue;
+            }
+            let Ok(event) = inbox.read(&path) else {
+                continue;
+            };
+            if event.kind == kind && event.payload.get(key) == Some(value) {
+                return true;
+            }
+        }
+    }
+    false
 }

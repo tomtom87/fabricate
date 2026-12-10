@@ -291,6 +291,27 @@ fn find_event(dir: &Path, kind: &str) -> Option<serde_json::Value> {
     inbox_events(dir).into_iter().find(|e| e["kind"] == kind)
 }
 
+/// How many inbox events (pending or handled) of `kind` have
+/// `payload[key] == value`.
+fn count_events(dir: &Path, kind: &str, key: &str, value: &serde_json::Value) -> usize {
+    inbox_events(dir)
+        .iter()
+        .filter(|e| e["kind"] == kind && e["payload"][key] == *value)
+        .count()
+}
+
+/// The issue file a half-done fetch left behind: what `fetch_issue_file`
+/// writes for issue 1, by hand, with no event in the inbox.
+fn write_issue_file(r: &Rig) {
+    let issues = r.dir.path().join("root/issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    std::fs::write(
+        issues.join("1.md"),
+        "# Add two numbers\n\nIssue: 1\nTicket: GH-1\nLabels: demo\n\n`add 2 3` prints 5.\n",
+    )
+    .unwrap();
+}
+
 #[test]
 fn f20_a_signed_issue_opened_delivery_starts_the_planner() {
     let r = rig(GH, GOOD_PLANNER);
@@ -397,6 +418,137 @@ fn f20_an_already_fetched_issue_is_not_fetched_twice() {
     assert_eq!(skipped["detail"]["number"], 1);
 
     // Still one `issue view` in the gh log: the manual fetch, not a second.
+    assert_eq!(r.gh_issue_view_count(), 1);
+}
+
+#[test]
+fn f20_a_delivery_completes_a_fetch_that_crashed_before_ticket_opened() {
+    let r = rig(GH, GOOD_PLANNER);
+
+    // A crash left the fetch half done: the issue file is there, but no
+    // event ever reached the inbox.
+    write_issue_file(&r);
+
+    let (_daemon, addr) = start_webhook(&r.cfg);
+    let body = issue_body("demo/demo", "opened");
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some("11111111-2222-3333-4444-555555555555"),
+    );
+    assert_eq!(status_of(&response), 202);
+
+    run(&r.cfg, &["drain"]);
+    let source = r.work("issue-source");
+    // The run completes the half-done fetch: the missing announce only.
+    let fetched = r.result(&source, "issue.fetched");
+    assert_eq!(fetched["detail"]["ticket"], "GH-1");
+    assert_eq!(fetched["detail"]["issue"], 1);
+    assert_eq!(fetched["detail"]["title"], "Add two numbers");
+
+    // ticket.opened for GH-1 is in the inbox exactly once.
+    assert_eq!(
+        count_events(
+            r.dir.path(),
+            "ticket.opened",
+            "ticket",
+            &serde_json::json!("GH-1")
+        ),
+        1
+    );
+
+    // No forge call: the completion read the file, not the forge.
+    assert_eq!(r.gh_issue_view_count(), 0);
+
+    // The ticket.opened the run emitted gets its worktree on the next drain.
+    run(&r.cfg, &["drain"]);
+    let wt = r.dir.path().join("wt/GH-1");
+    assert!(wt.is_dir(), "{}", wt.display());
+}
+
+#[test]
+fn f20_a_delivery_after_ticket_opened_but_before_issue_fetched_still_announces_it() {
+    let r = rig(GH, GOOD_PLANNER);
+
+    // A crash left the fetch half done after the ticket was opened: the
+    // issue file and ticket.opened are there, but no issue.fetched.
+    write_issue_file(&r);
+    run(&r.cfg, &["open", "GH-1"]);
+
+    let (_daemon, addr) = start_webhook(&r.cfg);
+    let body = issue_body("demo/demo", "opened");
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some("11111111-2222-3333-4444-555555555555"),
+    );
+    assert_eq!(status_of(&response), 202);
+
+    run(&r.cfg, &["drain"]);
+    let source = r.work("issue-source");
+    let fetched = r.result(&source, "issue.fetched");
+    assert_eq!(fetched["detail"]["ticket"], "GH-1");
+    assert_eq!(fetched["detail"]["issue"], 1);
+    assert_eq!(fetched["detail"]["title"], "Add two numbers");
+
+    // The run emitted no second ticket.opened: still exactly one.
+    assert_eq!(
+        count_events(
+            r.dir.path(),
+            "ticket.opened",
+            "ticket",
+            &serde_json::json!("GH-1")
+        ),
+        1
+    );
+
+    // No forge call: the completion read the file, not the forge.
+    assert_eq!(r.gh_issue_view_count(), 0);
+}
+
+#[test]
+fn f20_a_second_delivery_after_completion_is_skipped() {
+    let r = rig(GH, GOOD_PLANNER);
+    let (_daemon, addr) = start_webhook(&r.cfg);
+
+    // A plain delivery run to completion.
+    let body = issue_body("demo/demo", "opened");
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some("11111111-2222-3333-4444-555555555555"),
+    );
+    assert_eq!(status_of(&response), 202);
+
+    run(&r.cfg, &["drain"]);
+    let source = r.work("issue-source");
+    let fetched = r.result(&source, "issue.fetched");
+    assert_eq!(fetched["detail"]["ticket"], "GH-1");
+
+    // A second delivery for the same issue: the fetch is complete, so it
+    // is a skip — no second fetch.
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some("22222222-3333-4444-5555-666666666666"),
+    );
+    assert_eq!(status_of(&response), 202);
+
+    run(&r.cfg, &["drain"]);
+    let source = r.work("issue-source");
+    let skipped = r.result(&source, "issue.skipped");
+    assert_eq!(skipped["detail"]["reason"], "already-fetched");
+    assert_eq!(skipped["detail"]["number"], 1);
+
+    // One `issue view` in the gh log: the first fetch, not a second.
     assert_eq!(r.gh_issue_view_count(), 1);
 }
 
