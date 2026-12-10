@@ -17,6 +17,30 @@
 #                      default instruction is used
 set -u
 
+# --help / -h: print usage to stdout and exit 0 without reading stdin or
+# running the CLI.
+case "${1:-}" in
+  --help|-h)
+    cat <<'EOF'
+Usage: qwen-planner [--help | -h]
+
+Reads the prompt from stdin, builds one prompt from a fixed instruction and
+the stdin text, runs the Qwen Code CLI headless in the current directory,
+and passes the CLI's stdout through unchanged (that stdout is the spec).
+Exits with the CLI's exit code.
+
+Environment:
+  QWEN_PLANNER_CMD   the CLI to run (default: qwen); word-split, so it may
+                     be e.g. /path/to/qwen.sh with its own flags
+  QWEN_PLANNER_ARGS  optional extra words appended after --approval-mode yolo
+  QWEN_PLANNER_TASK  optional replacement for the fixed instruction line:
+                     when set and non-empty, the prompt starts with it
+                     instead of the default instruction
+EOF
+    exit 0
+    ;;
+esac
+
 # Read the whole prompt from stdin, verbatim.
 IFS= read -r -d '' input || true
 
