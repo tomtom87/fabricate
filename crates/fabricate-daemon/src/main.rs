@@ -5,6 +5,7 @@
 //! fabricated --config fabricate.toml finish <lane> <event_id> [--status ok|failed]
 //! fabricated --config fabricate.toml open <ticket> [--base REF]
 //! fabricated --config fabricate.toml close <ticket>
+//! fabricated --config fabricate.toml issue <number> [--ticket T]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml probe
@@ -110,7 +111,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -153,6 +154,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "finish" => finish(&cfg, tail),
         "open" => open(&cfg, tail),
         "close" => close(&cfg, tail),
+        "issue" => issue(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
         "probe" => probe(&cfg),
@@ -309,6 +311,55 @@ fn close(cfg: &Config, args: &[String]) -> Res<()> {
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     let path = inbox.emit(&event)?;
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}
+
+/// Fetch one issue from the configured `[repo]` forge into
+/// `<state_root>/issues/<number>.md` and announce it with `issue.fetched`.
+/// The ticket name is checked the way `open` checks it, and a forge error
+/// writes and emits nothing.
+fn issue(cfg: &Config, args: &[String]) -> Res<()> {
+    let (number, flags) = args.split_first().ok_or(USAGE)?;
+    let ticket = match flags {
+        [] => None,
+        [flag, t] if flag == "--ticket" => Some(t.as_str()),
+        _ => return Err(USAGE.into()),
+    };
+    let number: u64 = number
+        .parse()
+        .map_err(|_| format!("issue number `{number}` is not a whole number"))?;
+    let default = format!("GH-{number}");
+    let ticket = ticket.unwrap_or(&default);
+    // The same ticket-name check `open` uses, before anything is written.
+    fabricate_core::worktree::ticket_branch(ticket)?;
+    let repo = cfg.repo.as_ref().ok_or("no [repo] is configured")?;
+    let forge = fabricate_core::forge::forge_for(cfg)?;
+    let ref_ = fabricate_core::forge::RepoRef {
+        owner: repo.owner.clone(),
+        name: repo.name.clone(),
+    };
+    let got = forge.issue(&ref_, number)?;
+    let dir = cfg.factory.state_root.join("issues");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{number}.md"));
+    let labels = if got.labels.is_empty() {
+        "none".to_owned()
+    } else {
+        got.labels.join(", ")
+    };
+    let text = format!(
+        "# {}\n\nIssue: {number}\nTicket: {ticket}\nLabels: {labels}\n\n{}\n",
+        got.title, got.body
+    );
+    fabricate_core::atomic::write_bytes_atomic(&file, text.as_bytes())?;
+    let event = Event::issue_fetched(ticket, number, &got.title, &file);
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    inbox.emit(&event)?;
+    print(&json!({
+        "event_id": event.id,
+        "kind": event.kind,
+        "file": file,
+        "ticket": ticket
+    }))
 }
 
 fn drain(cfg: &Config) -> Res<()> {

@@ -5,4 +5,5 @@ echo "$*" >> "$here/gh.log"
 case "$1 $2" in
   'pr list') echo '[]' ;;
   'pr create') echo 'https://github.example/demo/demo/pull/1' ;;
+  'issue view') echo '{"number":1,"title":"Add two numbers","body":"`add 2 3` prints 5.","labels":[{"name":"demo"}]}' ;;
 esac

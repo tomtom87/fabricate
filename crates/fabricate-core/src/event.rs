@@ -23,6 +23,9 @@ pub const TICKET_CLOSED: &str = "ticket.closed";
 /// The ticket's worktree is gone. Informational.
 pub const TICKET_WORKTREE_REMOVED: &str = "ticket.worktree.removed";
 
+/// An issue was fetched from the forge into `<state_root>/issues/`.
+pub const ISSUE_FETCHED: &str = "issue.fetched";
+
 /// Kinds owned by the scheduler. They are never routed to lanes.
 pub fn is_scheduler_kind(kind: &str) -> bool {
     matches!(kind, JOB_QUEUED | JOB_CLAIMED | JOB_FINISHED)
@@ -149,6 +152,20 @@ impl Event {
             "dispatcher",
             serde_json::json!({
                 "ticket": ticket, "path": path, "branch": branch, "backend": backend
+            }),
+        )
+        .expect("static kind is valid")
+    }
+
+    pub fn issue_fetched(ticket: &str, number: u64, title: &str, file: &std::path::Path) -> Self {
+        Self::new(
+            ISSUE_FETCHED,
+            "cli",
+            serde_json::json!({
+                "ticket": ticket,
+                "issue": number,
+                "title": title,
+                "file": file
             }),
         )
         .expect("static kind is valid")
