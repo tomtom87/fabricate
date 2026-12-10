@@ -12,6 +12,7 @@
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml webhook
+//! fabricated --config fabricate.toml control
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
@@ -54,6 +55,14 @@
 //! verifies each delivery with the `[webhook] secret` and lands it in the
 //! inbox; the running daemon (or the next `drain`) routes it like any
 //! other event. It takes no lock.
+//!
+//! `control` is the local control socket (Unix only): it listens on
+//! `<state_root>/control/control.sock` and answers each line with
+//! `control::handle_line` — `emit`, `open` and `close` emit events into the
+//! inbox the same way `fabricated emit` does; the running daemon (or the
+//! next `drain`) routes them like any other event. It is a long-running
+//! process: it blocks in `accept()` with a thread per connection, takes no
+//! lock, and reads or changes no state except by emitting events.
 //!
 //! `resolve` releases (`pass`) or fails a change held at the gate
 //! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
@@ -119,7 +128,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | webhook | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +178,8 @@ fn real_main(args: &[String]) -> Res<()> {
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
         "webhook" => webhook(&cfg),
+        #[cfg(unix)]
+        "control" => control(&cfg),
         "wizard" => wizard(&cfg),
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
@@ -551,6 +562,76 @@ fn webhook(cfg: &Config) -> Res<()> {
         cfg.webhook.path().to_owned(),
         inbox,
     );
+    Ok(())
+}
+
+/// The local control socket (Unix only): listen on
+/// `<state_root>/control/control.sock` and answer each line with
+/// [`fabricate_core::control::handle_line`]. Commands only emit events into
+/// the inbox, the same contract `fabricated emit` uses; the running daemon
+/// (or the next `drain`) routes them like any other event. It takes no lock
+/// and blocks in `accept()` with a thread per connection, no timers.
+#[cfg(unix)]
+fn control(cfg: &Config) -> Res<()> {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    // The directory is private even before the socket's own mode is set.
+    let dir = cfg.factory.state_root.join("control");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let sock = dir.join("control.sock");
+    if sock.exists() {
+        match UnixStream::connect(&sock) {
+            Ok(_) => {
+                return Err(
+                    format!("a control socket is already in use at {}", sock.display()).into(),
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                // A dead listener's file: replace it.
+                std::fs::remove_file(&sock)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let listener = UnixListener::bind(&sock)?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    print(&json!({ "status": "listening", "socket": sock }))?;
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fabricated: accept: {e}");
+                continue;
+            }
+        };
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let writer = match stream.try_clone() {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("fabricated: {e}");
+                    return;
+                }
+            };
+            let conn = std::io::BufReader::new(stream);
+            // Unbuffered: each reply must reach the client before the next
+            // line is read.
+            let mut out = writer;
+            for line in conn.lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                let reply = fabricate_core::control::handle_line(&cfg, &line);
+                if writeln!(out, "{reply}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
     Ok(())
 }
 
