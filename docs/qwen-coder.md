@@ -42,3 +42,32 @@ no real reviewer or real forge in this run.
 
 Lesson recorded in the example: tell the coder the test language and runner in
 the spec or in a `[hooks] briefing` command.
+
+## The planner and one issue, end to end (2026-12-10)
+
+`qwen-planner` is the same adapter for `[planner] command` (prompt on stdin, the
+spec on stdout), also written by Qwen. One real issue went through, with
+`remote-coder` sending both Qwen jobs to the Linux host:
+
+1. **Issue.** A throwaway issue was created in the private repository
+   (`tomtom87/fabricate#3`, "qwen-coder: print usage on --help") and read with
+   the real `gh` 2.103.0 through `fabricated issue 3`. A missing issue (9999)
+   came back as `fabricated: GraphQL: Could not resolve to an issue ...`, exit 1,
+   nothing written. The issue was closed afterwards.
+2. **Spec.** Qwen as planner, 12 min 4 s, wrote `specs/qwen-coder-help.md`. It
+   passed lint on the **first** attempt (no retry, no escalation), one
+   behaviour, two files, one failing-first acceptance test. A first try of this
+   run failed before reaching Qwen, because my setup chain stopped on an ssh
+   timeout and left a placeholder command in the config: the job finished
+   `error`, nothing was written, and the issue was fetched again.
+3. **Plan and grill.** I wrote the two-step plan by hand (Fabricate has no plan
+   writer yet). The grill's reviewer was the scripted pass-all one, **not** a
+   model, so "grill approved" shows only the wiring.
+4. **Code.** Qwen as coder, attempt 1: briefing, test-first, coder,
+   end-of-task and tdd all passed, `code.done`. The brief had a `[hooks]
+   briefing` line saying tests are bash run as `bash <file> <name>` (the lesson
+   from the first run). It added `--help`/`-h` to `qwen-coder` and
+   `examples/qwen-coder/test_help.sh`; the gate passed (acceptance, spec
+   conformance, 2 files +102). I copied those two files into the repository;
+   the merge stage was **not** run (the trial checkout's `origin` was a local
+   directory).

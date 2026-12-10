@@ -12,6 +12,29 @@
 #   QWEN_CODER_ARGS  optional extra words appended after --approval-mode yolo
 set -u
 
+# --help / -h: print usage and exit 0 without reading stdin or running the CLI.
+case "${1:-}" in
+  --help|-h)
+    cat <<'EOF'
+qwen-coder: a Fabricate [coder] command backed by the Qwen Code CLI.
+
+Reads the ticket brief from stdin, builds one prompt from the phase
+instruction and the brief, runs the Qwen Code CLI headless in the current
+directory, and exits with the CLI's exit code.
+
+Environment:
+  QWEN_CODER_CMD   the CLI to run (default: qwen); word-split, so it may be
+                   e.g. /path/to/qwen.sh with its own flags
+  QWEN_CODER_ARGS  optional extra words appended after --approval-mode yolo
+  FABRICATE_PHASE  test (write the failing acceptance test) or code
+                   (make it pass)
+
+Usage: qwen-coder [--help|-h]  (brief on stdin)
+EOF
+    exit 0
+    ;;
+esac
+
 # Read the whole brief from stdin, verbatim.
 IFS= read -r -d '' brief || true
 

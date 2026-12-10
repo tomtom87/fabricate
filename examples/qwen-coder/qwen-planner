@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# qwen-planner: a Fabricate [planner] command backed by the Qwen Code CLI.
+#
+# Fabricate runs it in the ticket's worktree with the prompt on stdin. It
+# builds one prompt from a fixed instruction and the stdin text, runs the
+# Qwen Code CLI headless in the current directory, and passes the CLI's
+# stdout through unchanged (that stdout is the spec). It exits with the
+# CLI's exit code.
+#
+#   QWEN_PLANNER_CMD   the CLI to run (default: qwen); word-split, so it may
+#                      be e.g. /path/to/qwen.sh with its own flags
+#   QWEN_PLANNER_ARGS  optional extra words appended after --approval-mode yolo
+set -u
+
+# Read the whole prompt from stdin, verbatim.
+IFS= read -r -d '' input || true
+
+instruction="Reply with ONLY the spec in the format below, as markdown, no commentary. Do not edit any file."
+
+if [ -z "$input" ]; then
+  echo "qwen-planner: empty prompt" >&2
+  exit 2
+fi
+
+prompt="${instruction}
+## Input
+${input}"
+
+QWEN_PLANNER_CMD="${QWEN_PLANNER_CMD:-qwen}"
+# Word-split (no globbing) so QWEN_PLANNER_CMD and QWEN_PLANNER_ARGS may carry
+# several words; the prompt stays one quoted argument.
+set -f
+$QWEN_PLANNER_CMD "$prompt" --approval-mode yolo ${QWEN_PLANNER_ARGS:-}
+rc=$?
+set +f
+exit "$rc"

@@ -11,11 +11,17 @@ a bug.
   (Debian 13, x86_64, 8 cores, ext4, git 2.47.3, Rust stable). Nothing has been
   run on macOS or Windows, on a copy-on-write filesystem (btrfs, XFS, APFS), or
   on another git version. The worker and watchdog code is Unix-only.
-- **One real-model run, coder only.** On 2026-12-10 Qwen Code coded one trivial
+- **Two real-model runs, planner and coder.** The planner run is in the
+  [same page](qwen-coder.md#the-planner-and-one-issue-end-to-end-2026-12-10): one
+  issue, one spec that passed lint first time, coded and gated; the plan was
+  written by hand and the grill reviewer was a script.
+- **First real-model run, coder only (2026-12-10 earlier).** On 2026-12-10 Qwen Code coded one trivial
   ticket inside Fabricate end to end ([qwen-coder.md](qwen-coder.md)): attempt 1
   failed at `tdd` (a bash test run by `sh`), attempt 2 passed. Everywhere else a
   coder, a plan reviewer or a System 1 engine
   would be, the tests (and the [quickstart](quickstart.md)) use a script.
+- **`gh issue view` has been run once for real** (2026-12-10, one issue in the
+  private repository, plus one missing-issue error).
 - **The real forge has been run twice, including the `[merge] token` path.**
   The tests and the quickstart use a fake `gh`. On 2026-12-03 the merge stage
   was run against the real `gh` 2.103.0 and the private repository
