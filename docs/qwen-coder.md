@@ -71,3 +71,40 @@ spec on stdout), also written by Qwen. One real issue went through, with
    conformance, 2 files +102). I copied those two files into the repository;
    the merge stage was **not** run (the trial checkout's `origin` was a local
    directory).
+
+## One issue, end to end, with Qwen writing the plan too (issue #4, 2026-12-11)
+
+A second throwaway issue (`tomtom87/fabricate#4`, "qwen-planner: print usage on
+--help") went from the forge to a pull request. The trial factory is
+`planner-e2e2`: the real `gh` reads the issue, pull requests are answered by a
+fake `gh`, and the remote is a local bare repository, so nothing was pushed to
+GitHub. Every model step ran on the Linux host through `remote-coder`.
+
+| Step | Who | Result |
+|---|---|---|
+| issue | real `gh` | `issue.fetched`, and the ticket `GH-4` was opened by `fabricated issue` |
+| spec | **real Qwen**, planner | `spec.saved` on attempt **2** (attempt 1 failed lint), then `spec.linted` |
+| plan | **real Qwen**, plan writer | `plan.saved` on attempt **2** (attempt 1 failed the plan check) |
+| grill | **real Qwen**, reviewer | approved, round 1, no objections |
+| code | **real Qwen**, coder | `code.done`, attempt 1 |
+| gate | Fabricate | `gate.passed` |
+| merge | Fabricate, fake `gh`, local bare remote | commit `07f9e95` on `fabricate/GH-4`, `pr.opened`, then `pm.review.requested` |
+
+The three `plan.saved` emissions mentioned in the logs are one saved plan plus
+my two manual re-emissions of `plan.saved` to re-run the grill. The grill had
+two reviewer failures first:
+
+1. `remote-coder` forwarded no `FABRICATE_*` variables
+   (`compgen -v 'FABRICATE_*'` is a prefix match, so it listed nothing), so the
+   reviewer saw no `FABRICATE_GRILL_ROUND` and exited silently, as its start-up
+   check is supposed to. Its test passed falsely because the fake `ssh` ran in
+   the caller's environment. Qwen fixed the script and made the test use a
+   scrubbed environment; the new test fails against the old script.
+2. An ssh/Tailscale blip (a 502 from the relay).
+
+Neither was a verdict of the reviewer. After both, the reviewer answered pass.
+
+Limits: one small issue, one model, one machine; both spec and plan needed two
+attempts; the pull request is fake; no person reviewed the plan or the code
+besides me, who read the diff briefly. Commit `07f9e95` (2 files, +103) is in
+the repository.

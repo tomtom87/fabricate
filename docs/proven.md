@@ -11,7 +11,12 @@ a bug.
   (Debian 13, x86_64, 8 cores, ext4, git 2.47.3, Rust stable). Nothing has been
   run on macOS or Windows, on a copy-on-write filesystem (btrfs, XFS, APFS), or
   on another git version. The worker and watchdog code is Unix-only.
-- **Two real-model runs, planner and coder.** The planner run is in the
+- **One issue went from the forge to a pull request with Qwen at every model step**
+  (issue #4, 2026-12-11: planner, plan writer, grill reviewer, coder; spec and plan
+  each needed two attempts; the pull request was answered by a fake `gh` and the
+  remote was a local bare repository). See
+  [qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11).
+- **Earlier real-model runs, planner and coder.** The planner run is in the
   [same page](qwen-coder.md#the-planner-and-one-issue-end-to-end-2026-12-10): one
   issue, one spec that passed lint first time, coded and gated; the plan was
   written by hand and the grill reviewer was a script.
