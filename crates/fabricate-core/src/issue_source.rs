@@ -3,9 +3,13 @@
 
 use std::path::PathBuf;
 
+use serde_json::json;
+
 use crate::atomic::write_bytes_atomic;
 use crate::config::Config;
+use crate::event::Event;
 use crate::forge::{forge_for, RepoRef};
+use crate::inbox::Inbox;
 
 /// Read issue `number` of the configured `[repo]` through the forge and
 /// write it to `<state_root>/issues/<number>.md`. Returns the file path and
@@ -40,4 +44,63 @@ pub fn fetch_issue_file(
     );
     write_bytes_atomic(&file, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok((file, got.title))
+}
+
+/// The `issue-source` stage: turn a `forge.issue.opened` delivery into what
+/// `fabricated issue <n>` does — the issue file, `ticket.opened`, and the
+/// `issue.fetched` the planner lane picks up. Other `forge.issue.*` kinds
+/// are not routed to this stage, so they never reach it. No timers, no
+/// polling: one delivery, one fetch.
+pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
+    if job.kind != "forge.issue.opened" {
+        return Err(format!(
+            "the issue source runs on `forge.issue.opened`, not `{}`",
+            job.kind
+        ));
+    }
+    let number = job
+        .payload
+        .get("number")
+        .and_then(|v| v.as_u64())
+        .ok_or("`forge.issue.opened` payload needs `number`")?;
+
+    // A delivery for another repo is not this factory's issue: skip it
+    // without a forge call. A null repo is accepted.
+    let configured = cfg.repo.as_ref().map(|r| format!("{}/{}", r.owner, r.name));
+    if let (Some(repo), Some(configured)) = (
+        job.payload.get("repo").and_then(|v| v.as_str()),
+        configured.as_deref(),
+    ) {
+        if !repo.eq_ignore_ascii_case(configured) {
+            return Ok((
+                "issue.skipped",
+                json!({ "reason": "other-repo", "repo": repo, "number": number }),
+            ));
+        }
+    }
+
+    // A manual `fabricated issue` or an earlier delivery got here first: the
+    // file is already the issue, so no second fetch and no second ticket.
+    let file = cfg
+        .factory
+        .state_root
+        .join("issues")
+        .join(format!("{number}.md"));
+    if file.exists() {
+        return Ok((
+            "issue.skipped",
+            json!({ "reason": "already-fetched", "number": number, "file": file }),
+        ));
+    }
+
+    let ticket = format!("GH-{number}");
+    let (file, title) = fetch_issue_file(cfg, number, &ticket)?;
+    // Right after the fetch, the way `fabricated issue` opens it, so the
+    // next drain gives the ticket its worktree.
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    inbox
+        .emit(&Event::ticket_opened(&ticket, None))
+        .map_err(|e| e.to_string())?;
+    let event = Event::issue_fetched(&ticket, number, &title, &file);
+    Ok(("issue.fetched", event.payload))
 }

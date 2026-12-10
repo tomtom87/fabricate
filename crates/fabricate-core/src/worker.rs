@@ -329,6 +329,11 @@ pub fn run_stage(
     stage: Stage,
     job: &Event,
 ) -> Result<(&'static str, serde_json::Value), String> {
+    // The issue source reads the issue from the forge; it reads no repo of
+    // the factory's.
+    if stage == Stage::IssueSource {
+        return crate::issue_source::run(cfg, job);
+    }
     // The wizard measures this machine; it reads no repo of the factory's.
     if stage == Stage::Wizard {
         return crate::wizard::run(cfg, job);
@@ -499,7 +504,7 @@ pub fn run_stage(
             Ok((report.verdict.kind(), payload))
         }
         Stage::Readiness => crate::readiness::run(cfg, job),
-        Stage::Wizard | Stage::Gate | Stage::Recipe | Stage::PlantManager => {
+        Stage::IssueSource | Stage::Wizard | Stage::Gate | Stage::Recipe | Stage::PlantManager => {
             unreachable!("handled before the repo is read")
         }
         Stage::Merge => {

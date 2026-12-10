@@ -199,6 +199,13 @@ pub struct LaneConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    /// `forge.issue.opened` -> fetch the issue from the forge into
+    /// `<state_root>/issues/<number>.md`, open its ticket with
+    /// `ticket.opened` and announce `issue.fetched` for the planner lane;
+    /// an issue for another repo, or one already fetched (a manual
+    /// `fabricated issue` or an earlier delivery), is `issue.skipped`
+    /// without a forge call or a second ticket.
+    IssueSource,
     /// `issue.fetched` -> plan the issue into a spec with the `[planner]
     /// command`, lint it against the `[specs] limits` and save a clean one
     /// to the checkout -> `spec.saved` or `spec.escalated` when every
