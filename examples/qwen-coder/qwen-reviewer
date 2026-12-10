@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# qwen-reviewer: a Fabricate [grill] reviewer backed by the Qwen Code CLI.
+#
+# Fabricate runs it in the ticket's worktree with the review prompt, spec and
+# plan on stdin. It runs it once with FABRICATE_GRILL_ROUND unset, only to
+# check that the reviewer starts: in that case it exits 0, printing nothing.
+# On a real round it builds one prompt from a fixed instruction and the stdin
+# text, runs the Qwen Code CLI headless in the current directory, and prints
+# the last top-level JSON object in the CLI's stdout that has a boolean
+# `pass` and an array `objections`, compactly on one line. It exits with the
+# CLI's exit code, or 1 when the output holds no such object.
+#
+#   QWEN_REVIEWER_CMD  the CLI to run (default: qwen); word-split, so it may
+#                      be e.g. /path/to/qwen.sh with its own flags
+#   QWEN_REVIEWER_ARGS optional extra words appended after --approval-mode yolo
+set -u
+
+# The run with no round set is only a start check.
+[ -n "${FABRICATE_GRILL_ROUND:-}" ] || exit 0
+
+# Read the whole prompt from stdin, verbatim.
+IFS= read -r -d '' input || true
+
+if [ -z "$input" ]; then
+  echo "qwen-reviewer: empty prompt" >&2
+  exit 2
+fi
+
+instruction="Review the plan against the spec and the real code in this directory. Do not edit any file. Reply with ONLY one JSON object {\"pass\": boolean, \"objections\": [string]}; pass only if the plan will satisfy the spec's acceptance test and every objection is fixed."
+
+prompt="${instruction}
+## Input
+${input}"
+
+# Print the last top-level JSON object in the stdin text that has a boolean
+# "pass" and an array "objections", compactly on one line. Exits 3 when there
+# is none. python3 is preferred, jq the fallback; ``` fences and prose around
+# the object are ignored.
+extract_verdict() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+text = sys.stdin.read()
+spans = []
+depth = 0
+start = -1
+in_str = False
+esc = False
+for i, ch in enumerate(text):
+    if in_str:
+        if esc:
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == "\"":
+            in_str = False
+    elif ch == "\"":
+        in_str = True
+    elif ch == "{":
+        if depth == 0:
+            start = i
+        depth += 1
+    elif ch == "}":
+        if depth > 0:
+            depth -= 1
+            if depth == 0:
+                spans.append(text[start:i + 1])
+best = None
+for span in spans:
+    try:
+        obj = json.loads(span)
+    except ValueError:
+        continue
+    if isinstance(obj, dict) and isinstance(obj.get("pass"), bool) and isinstance(obj.get("objections"), list):
+        best = obj
+if best is None:
+    sys.exit(3)
+sys.stdout.write(json.dumps(best, separators=(",", ":")) + "\n")
+'
+  elif command -v jq >/dev/null 2>&1; then
+    jq -Rrs '
+      . as $s
+      | [range(0; length)] as $idx
+      | reduce $idx[] as $i ({d: 0, s: false, esc: false, start: -1, out: []};
+          . as $st
+          | $s[$i:$i + 1] as $ch
+          | if $st.s then
+              if $st.esc then {d: $st.d, s: true, esc: false, start: $st.start, out: $st.out}
+              elif $ch == "\\" then {d: $st.d, s: true, esc: true, start: $st.start, out: $st.out}
+              elif $ch == "\"" then {d: $st.d, s: false, esc: false, start: $st.start, out: $st.out}
+              else $st
+              end
+            elif $ch == "\"" then {d: $st.d, s: true, esc: false, start: $st.start, out: $st.out}
+            elif $ch == "{" then
+              (if $st.d == 0 then $i else $st.start end) as $ns
+              | {d: ($st.d + 1), s: false, esc: false, start: $ns, out: $st.out}
+            elif $ch == "}" then
+              (if $st.d > 0 then $st.d - 1 else 0 end) as $nd
+              | if $st.d > 0 and $nd == 0 then
+                  {d: 0, s: false, esc: false, start: -1, out: ($st.out + [$s[$st.start:$i + 1]])}
+                else
+                  {d: $nd, s: false, esc: false, start: $st.start, out: $st.out}
+                end
+            else $st
+            end)
+      | .out
+      | map(fromjson? // empty)
+      | map(select(type == "object" and (.pass | type) == "boolean" and (.objections | type) == "array"))
+      | if length > 0 then (.[-1] | tojson) else empty end
+    '
+  else
+    return 3
+  fi
+}
+
+QWEN_REVIEWER_CMD="${QWEN_REVIEWER_CMD:-qwen}"
+# Word-split (no globbing) so QWEN_REVIEWER_CMD and QWEN_REVIEWER_ARGS may
+# carry several words; the prompt stays one quoted argument.
+set -f
+out="$($QWEN_REVIEWER_CMD "$prompt" --approval-mode yolo ${QWEN_REVIEWER_ARGS:-})"
+rc=$?
+set +f
+if [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
+
+verdict="$(printf '%s' "$out" | extract_verdict)"
+rc=$?
+if [ "$rc" -ne 0 ] || [ -z "$verdict" ]; then
+  echo "qwen-reviewer: no JSON object with a boolean \"pass\" and an array \"objections\" in the CLI output" >&2
+  exit 1
+fi
+printf '%s\n' "$verdict"
