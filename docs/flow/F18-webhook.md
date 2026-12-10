@@ -10,8 +10,15 @@ Qwen Code from a spec on 2026-12-11.
 2. `fabricated drain`, with a route `forge.issue.opened` -> operator lane,
    puts that event on the operator lane.
 3. A delivery with a bad signature is answered 401 and nothing is queued.
-4. No `[webhook] secret` is an error before anything listens; a listen
+4. The same signed delivery id sent twice is answered 202 both times, the
+   second reply says `"duplicate":true` with the first event's id, and the inbox
+   holds one event; distinct ids make distinct events; a missing id or an
+   unsafe one (`../x`) is not de-duplicated and writes no file; the record
+   survives a restart of the listener. (Added 2026-12-11, written by Qwen Code.)
+5. No `[webhook] secret` is an error before anything listens; a listen
    address that is not loopback is refused.
 
 Not shown: a real GitHub delivery, TLS or a reverse proxy, a running daemon
-reacting on its own (the test drains by hand), redeliveries.
+reacting on its own (the test drains by hand). The de-dup writes the event
+before it records the id, so a crash between the two can still duplicate one
+event; that window is not tested.

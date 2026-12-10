@@ -48,7 +48,31 @@ timeouts and no polling (RULES §1).
 An accepted delivery is answered 202 with `{"event_id":"..."}`. The event
 payload carries `repo`, `number`, `title`, `labels`, `url`, `sender` and
 `delivery` (the `X-GitHub-Delivery` id); the source is `forge`. Nothing
-de-duplicates deliveries: a redelivery from GitHub is a second event.
+is de-duplicated by `X-GitHub-Delivery` id, as below.
+
+## Redeliveries
+
+Each accepted delivery id is remembered as one small file,
+`<state_root>/webhook/seen/<id>`, holding the id of the event it produced.
+A signed delivery whose id is already there is answered 202 with
+`{"event_id":"<the first event's id>","duplicate":true}` and writes no second
+inbox event. The record survives a restart of the listener. One process-wide
+lock covers check, emit and record, so two simultaneous deliveries of the same
+id make one event.
+
+- **Order and the crash window.** The event is written first, then the id is
+  recorded. That order favours not losing events: a crash between the two
+  leaves an event with no record, so a redelivery of that id after the crash
+  can still make a second event (one duplicate, never a lost event). If the
+  record cannot be written the delivery is still answered 202.
+- **No id, or an unsafe one.** An empty `X-GitHub-Delivery` is not
+  de-duplicated: each such delivery is an event. Only ids of 1 to 128
+  characters of `[A-Za-z0-9_-]` are remembered; any other id (path
+  separators, dots, too long) is treated like a missing one and never used
+  in a path.
+- Ignored events (204) and every error status record nothing.
+- Records are never pruned, and the dedupe is per state root, not across
+  hosts.
 
 Route the `forge.*` kinds you care about:
 

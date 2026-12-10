@@ -302,7 +302,7 @@ is on [proven.md](proven.md).
 | | Milestone | Status | Flow | Waiting on |
 |---|---|---|---|---|
 | M0 | Plan and skeleton | Done | | |
-| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, no redelivery skip, a stalled connection holds its thread) |
+| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, a crash between the event and its dedupe record can still duplicate one, a stalled connection holds its thread) |
 | M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
@@ -340,7 +340,8 @@ run claimed jobs came with M6 ([workers.md](workers.md)).
 Added 2026-12-11: the forge webhook source ([webhook.md](webhook.md),
 [F18](flow/F18-webhook.md)) and the control channel ([control.md](control.md),
 [F19](flow/F19-control.md)). Not yet covered for them: a real GitHub delivery
-(the webhook is loopback-only plain HTTP, does not skip redeliveries, and a
+(the webhook is loopback-only plain HTTP, skips a repeated delivery id but a crash
+between writing the event and recording the id can still duplicate one, and a
 stalled connection holds its thread).
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
