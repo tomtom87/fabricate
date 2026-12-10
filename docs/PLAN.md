@@ -302,7 +302,7 @@ is on [proven.md](proven.md).
 | | Milestone | Status | Flow | Waiting on |
 |---|---|---|---|---|
 | M0 | Plan and skeleton | Done | | |
-| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md) | forge webhook source, control channel |
+| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, no redelivery skip, a stalled connection holds its thread) |
 | M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
@@ -335,9 +335,13 @@ crates are on `main`, with flow scenarios [F1](flow/F1-event-routed.md)
 (event routed) and [F2](flow/F2-job-lifecycle.md) (a job is queued, claimed
 into a lane slot, finished, and the next one claimed) and a no-timers guard
 all passing locally. CI runs locally through
-`scripts/check.sh` until the workflow in `docs/ci/` is enabled. Not yet
-covered: a forge webhook source and a control channel (M5). Workers that
+`scripts/check.sh` until the workflow in `docs/ci/` is enabled. Workers that
 run claimed jobs came with M6 ([workers.md](workers.md)).
+Added 2026-12-11: the forge webhook source ([webhook.md](webhook.md),
+[F18](flow/F18-webhook.md)) and the control channel ([control.md](control.md),
+[F19](flow/F19-control.md)). Not yet covered for them: a real GitHub delivery
+(the webhook is loopback-only plain HTTP, does not skip redeliveries, and a
+stalled connection holds its thread).
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
