@@ -334,12 +334,14 @@ fn close(cfg: &Config, args: &[String]) -> Res<()> {
 }
 
 /// Fetch one issue from the configured `[repo]` forge into
-/// `<state_root>/issues/<number>.md`, announce it with `issue.fetched`, and
-/// open the ticket with `ticket.opened` (the same event `open` emits) right
-/// after, so the fetched issue gets its worktree on the next drain.
-/// `--no-open` keeps the old behaviour: only `issue.fetched`. The ticket
-/// name is checked the way `open` checks it, and a forge error writes and
-/// emits nothing.
+/// `<state_root>/issues/<number>.md` through
+/// [`fabricate_core::issue_source::fetch_issue_file`] — the same fetch a
+/// webhook-started issue uses, so both write the identical file — announce
+/// it with `issue.fetched`, and open the ticket with `ticket.opened` (the
+/// same event `open` emits) right after, so the fetched issue gets its
+/// worktree on the next drain. `--no-open` keeps the old behaviour: only
+/// `issue.fetched`. The ticket name is checked the way `open` checks it,
+/// and a forge error writes and emits nothing.
 fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     let (number, flags) = args.split_first().ok_or(USAGE)?;
     let mut ticket: Option<&str> = None;
@@ -359,27 +361,8 @@ fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     let ticket = ticket.unwrap_or(&default);
     // The same ticket-name check `open` uses, before anything is written.
     fabricate_core::worktree::ticket_branch(ticket)?;
-    let repo = cfg.repo.as_ref().ok_or("no [repo] is configured")?;
-    let forge = fabricate_core::forge::forge_for(cfg)?;
-    let ref_ = fabricate_core::forge::RepoRef {
-        owner: repo.owner.clone(),
-        name: repo.name.clone(),
-    };
-    let got = forge.issue(&ref_, number)?;
-    let dir = cfg.factory.state_root.join("issues");
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{number}.md"));
-    let labels = if got.labels.is_empty() {
-        "none".to_owned()
-    } else {
-        got.labels.join(", ")
-    };
-    let text = format!(
-        "# {}\n\nIssue: {number}\nTicket: {ticket}\nLabels: {labels}\n\n{}\n",
-        got.title, got.body
-    );
-    fabricate_core::atomic::write_bytes_atomic(&file, text.as_bytes())?;
-    let event = Event::issue_fetched(ticket, number, &got.title, &file);
+    let (file, title) = fabricate_core::issue_source::fetch_issue_file(cfg, number, ticket)?;
+    let event = Event::issue_fetched(ticket, number, &title, &file);
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     inbox.emit(&event)?;
     // Right after `issue.fetched`, so the fetched issue gets its worktree

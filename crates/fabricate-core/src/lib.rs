@@ -14,6 +14,7 @@ pub mod grill;
 pub mod hardware;
 pub mod hmac;
 pub mod inbox;
+pub mod issue_source;
 pub mod lanes;
 pub mod lock;
 pub mod merge;
