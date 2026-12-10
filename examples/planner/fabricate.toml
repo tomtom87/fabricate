@@ -1,0 +1,59 @@
+# A single-host factory for the issue-to-spec chain (docs/planner.md).
+# Every path is relative to this file. The planner and `gh` are the scripts
+# in tools/: a scripted stand-in for each, so nothing here needs a model, a
+# network or a GitHub account.
+
+[factory]
+name = "planner"
+state_root = "factory"          # events, lane state, work orders, packets
+
+[repo]
+forge = "github"
+owner = "demo"
+name = "demo"
+checkout = "checkout"           # the project Fabricate builds in
+
+[tools]
+gh = "tools/gh"                 # a fake GitHub CLI: it logs, it opens nothing
+
+[planner]
+command = ["tools/planner"]     # reads the issue on stdin, prints a spec
+max_attempts = 2                # a spec that never lints escalates after two
+
+# Lanes: one per scarce resource. A lane with a stage is run by
+# `fabricated work <lane>`; one without waits for a person or outside tool.
+[[lanes]]
+name = "planner"
+slots = 1
+stage = "planner"
+
+[[lanes]]
+name = "specs"
+slots = 1
+stage = "spec-lint"
+
+[[lanes]]
+name = "operator"               # you
+slots = 1
+
+# Routes: which event goes to which lane.
+[[routes]]
+kind = "issue.fetched"
+lane = "planner"
+
+[[routes]]
+kind = "spec.saved"
+lane = "specs"
+
+# What lands with you.
+[[routes]]
+kind = "spec.linted"
+lane = "operator"
+
+[[routes]]
+kind = "spec.rejected"
+lane = "operator"
+
+[[routes]]
+kind = "spec.escalated"
+lane = "operator"

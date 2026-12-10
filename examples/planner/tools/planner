@@ -1,0 +1,35 @@
+#!/bin/sh
+# A scripted planner. Fabricate runs it in the repo checkout with the issue
+# on stdin and expects a spec (markdown) on stdout. A real planner is any
+# command that does the same; set [planner] command to it. With
+# FABRICATE_FAKE_PLANNER_MODE=bad it prints a spec with no `Behaviour:`
+# line, which fails the lint on every attempt, so the planner escalates.
+cat >/dev/null
+if [ "${FABRICATE_FAKE_PLANNER_MODE:-}" = bad ]; then
+  cat <<'SPEC'
+# add-two-numbers: Add two numbers
+Wiring: the `add` command, owned by this spec
+Files:
+- src/main.rs (new)
+- tests/add.rs (new)
+
+## Tests
+Acceptance: tests/add.rs::add_two
+New: tests/add.rs::add_two
+Update: none
+SPEC
+else
+  cat <<'SPEC'
+# add-two-numbers: Add two numbers
+Behaviour: `add 2 3` prints 5.
+Wiring: the `add` command, owned by this spec
+Files:
+- src/main.rs (new)
+- tests/add.rs (new)
+
+## Tests
+Acceptance: tests/add.rs::add_two
+New: tests/add.rs::add_two
+Update: none
+SPEC
+fi
