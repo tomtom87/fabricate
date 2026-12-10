@@ -1,9 +1,11 @@
 #![cfg(unix)]
 //! Flow: `fabricated issue <number> [--ticket T]` reads one issue from the
 //! configured `[repo]` forge, writes it to `<state_root>/issues/<number>.md`,
-//! and announces it with `issue.fetched`. A fake `gh` stands in for GitHub;
-//! a forge failure or a bad ticket name writes and emits nothing. No real
-//! forge is ever contacted.
+//! announces it with `issue.fetched`, and opens the ticket with
+//! `ticket.opened` right after, so the next drain gives it a worktree;
+//! `--no-open` keeps the old behaviour of only announcing. A fake `gh`
+//! stands in for GitHub; a forge failure or a bad ticket name writes and
+//! emits nothing. No real forge is ever contacted.
 
 mod common;
 
@@ -37,6 +39,8 @@ struct Rig {
 
 fn rig(gh: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
+    // A real checkout beside the config: the ticket worktrees come from it.
+    init_repo(dir.path());
     let tools = dir.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
     script(&tools, "gh", gh);
@@ -55,6 +59,10 @@ state_root = "root"
 forge = "github"
 owner = "demo"
 name = "demo"
+checkout = "checkout"
+
+[worktrees]
+root = "wt"
 
 [tools]
 gh = "{tools}/gh"
@@ -69,6 +77,10 @@ gh = "{tools}/gh"
 impl Rig {
     fn issue_file(&self, n: &str) -> PathBuf {
         self.dir.path().join(format!("root/issues/{n}.md"))
+    }
+
+    fn worktree(&self, ticket: &str) -> PathBuf {
+        self.dir.path().join(format!("wt/{ticket}"))
     }
 
     /// The pending inbox events, in emit order.
@@ -97,6 +109,7 @@ fn issue_fetch_writes_the_file_and_emits_the_event() {
     let v = json(&run(&r.cfg, &["issue", "1"]));
     assert_eq!(v["kind"], "issue.fetched");
     assert_eq!(v["ticket"], "GH-1");
+    assert_eq!(v["opened"], true);
     let file = r.issue_file("1");
     assert_eq!(v["file"], file.to_str().unwrap());
     let text = std::fs::read_to_string(&file).unwrap();
@@ -105,7 +118,7 @@ fn issue_fetch_writes_the_file_and_emits_the_event() {
         "# Add two numbers\n\nIssue: 1\nTicket: GH-1\nLabels: demo\n\n`add 2 3` prints 5.\n"
     );
     let events = r.events();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     let ev = &events[0];
     assert_eq!(ev["id"], v["event_id"]);
     assert_eq!(ev["kind"], "issue.fetched");
@@ -114,6 +127,11 @@ fn issue_fetch_writes_the_file_and_emits_the_event() {
     assert_eq!(ev["payload"]["issue"], 1);
     assert_eq!(ev["payload"]["title"], "Add two numbers");
     assert_eq!(ev["payload"]["file"], file.to_str().unwrap());
+    // Right after it, the ticket is opened, the way `open` would do it.
+    let opened = &events[1];
+    assert_eq!(opened["kind"], "ticket.opened");
+    assert_eq!(opened["source"], "cli");
+    assert_eq!(opened["payload"]["ticket"], "GH-1");
 }
 
 #[test]
@@ -129,9 +147,56 @@ fn issue_fetch_default_and_explicit_ticket_names() {
     let text = std::fs::read_to_string(r.issue_file("1")).unwrap();
     assert!(text.contains("Ticket: T-9\n"), "{text}");
     let events = r.events();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["kind"], "issue.fetched");
     assert_eq!(events[0]["payload"]["ticket"], "GH-1");
-    assert_eq!(events[1]["payload"]["ticket"], "T-9");
+    assert_eq!(events[1]["kind"], "ticket.opened");
+    assert_eq!(events[1]["payload"]["ticket"], "GH-1");
+    assert_eq!(events[2]["kind"], "issue.fetched");
+    assert_eq!(events[2]["payload"]["ticket"], "T-9");
+    assert_eq!(events[3]["kind"], "ticket.opened");
+    assert_eq!(events[3]["payload"]["ticket"], "T-9");
+}
+
+#[test]
+fn issue_fetch_also_opens_the_ticket() {
+    let r = rig(GH);
+    let v = json(&run(&r.cfg, &["issue", "1"]));
+    assert_eq!(v["kind"], "issue.fetched");
+    assert_eq!(v["opened"], true);
+
+    // The next drain gives the ticket its worktree.
+    let out = run(&r.cfg, &["drain"]);
+    let lines: Vec<serde_json::Value> = out.lines().map(json).collect();
+    let opened = lines
+        .iter()
+        .find(|l| l["outcome"] == "ticket_opened")
+        .unwrap_or_else(|| panic!("no ticket_opened in:\n{out}"));
+    assert_eq!(opened["ticket"], "GH-1");
+    assert_eq!(opened["created"], true);
+    let wt = r.worktree("GH-1");
+    assert!(wt.is_dir(), "{}", wt.display());
+    assert!(
+        wt.join("README").is_file(),
+        "{}",
+        wt.join("README").display()
+    );
+}
+
+#[test]
+fn issue_fetch_no_open_leaves_the_ticket_closed() {
+    let r = rig(GH);
+    let v = json(&run(&r.cfg, &["issue", "1", "--no-open"]));
+    assert_eq!(v["kind"], "issue.fetched");
+    assert_eq!(v["opened"], false);
+    let events = r.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "issue.fetched");
+
+    // The drain has no ticket.opened to act on.
+    let out = run(&r.cfg, &["drain"]);
+    assert!(!out.contains("ticket_opened"), "{out}");
+    assert!(!r.worktree("GH-1").exists());
 }
 
 #[test]

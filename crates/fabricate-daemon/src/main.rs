@@ -5,7 +5,7 @@
 //! fabricated --config fabricate.toml finish <lane> <event_id> [--status ok|failed]
 //! fabricated --config fabricate.toml open <ticket> [--base REF]
 //! fabricated --config fabricate.toml close <ticket>
-//! fabricated --config fabricate.toml issue <number> [--ticket T]
+//! fabricated --config fabricate.toml issue <number> [--ticket T] [--no-open]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml probe
@@ -111,7 +111,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -314,16 +314,24 @@ fn close(cfg: &Config, args: &[String]) -> Res<()> {
 }
 
 /// Fetch one issue from the configured `[repo]` forge into
-/// `<state_root>/issues/<number>.md` and announce it with `issue.fetched`.
-/// The ticket name is checked the way `open` checks it, and a forge error
-/// writes and emits nothing.
+/// `<state_root>/issues/<number>.md`, announce it with `issue.fetched`, and
+/// open the ticket with `ticket.opened` (the same event `open` emits) right
+/// after, so the fetched issue gets its worktree on the next drain.
+/// `--no-open` keeps the old behaviour: only `issue.fetched`. The ticket
+/// name is checked the way `open` checks it, and a forge error writes and
+/// emits nothing.
 fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     let (number, flags) = args.split_first().ok_or(USAGE)?;
-    let ticket = match flags {
-        [] => None,
-        [flag, t] if flag == "--ticket" => Some(t.as_str()),
-        _ => return Err(USAGE.into()),
-    };
+    let mut ticket: Option<&str> = None;
+    let mut open = true;
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "--ticket" => ticket = Some(it.next().ok_or(USAGE)?.as_str()),
+            "--no-open" => open = false,
+            _ => return Err(USAGE.into()),
+        }
+    }
     let number: u64 = number
         .parse()
         .map_err(|_| format!("issue number `{number}` is not a whole number"))?;
@@ -354,11 +362,20 @@ fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     let event = Event::issue_fetched(ticket, number, &got.title, &file);
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     inbox.emit(&event)?;
+    // Right after `issue.fetched`, so the fetched issue gets its worktree
+    // on the next drain, the way `open` gives one to a ticket.
+    let opened = if open {
+        inbox.emit(&Event::ticket_opened(ticket, None))?;
+        true
+    } else {
+        false
+    };
     print(&json!({
         "event_id": event.id,
         "kind": event.kind,
         "file": file,
-        "ticket": ticket
+        "ticket": ticket,
+        "opened": opened
     }))
 }
 

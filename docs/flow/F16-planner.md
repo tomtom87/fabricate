@@ -16,5 +16,6 @@ fake `gh` and a scripted planner (`sh`). Written 2026-12-10 by Qwen Code from
    written. An existing spec file is never overwritten.
 
 Not shown: a real model writing the spec, `gh issue view` against a real
-repository, who opens the ticket for an issue (`fabricated open` is separate),
+repository, whether the ticket that `fabricated issue` now opens (tested with the fake `gh`) is
+what a real run wants,
 and what handles `spec.escalated` (route it to the operator lane).
