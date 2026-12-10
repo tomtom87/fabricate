@@ -162,7 +162,7 @@ Every command prints one JSON object per line.
 | Machine probes (git version, filesystem, reflink test, backend choice) | `crates/fabricate-core/src/probe.rs` |
 | Worktrees and ticket records (`state/tickets/`, `state/machine.json`) | `crates/fabricate-core/src/{worktree,tickets}.rs` |
 | Spec format and lint; plan grill and its history (`state/plans/`) | `crates/fabricate-core/src/{spec,grill}.rs`, [docs/specs.md](docs/specs.md) |
-| Flow scenarios F1–F19 (routed, jobs, single writer, ticket open and close, spec → plan → grill, coder, merge, readiness, wizard, gates, recipes, Plant Manager, watchdog, quickstart, planner, plan writer, webhook, control) | [docs/flow/](docs/flow/) |
+| Flow scenarios F1–F20 (routed, jobs, single writer, ticket open and close, spec → plan → grill, coder, merge, readiness, wizard, gates, recipes, Plant Manager, watchdog, quickstart, planner, plan writer, webhook, control, issue webhook) | [docs/flow/](docs/flow/) |
 | No-timers guard (RULES §1) | `crates/fabricate-core/tests/no_timers.rs` |
 
 ## Intended shape (not built yet)

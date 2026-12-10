@@ -24,6 +24,15 @@ the format and [flow/F16-planner.md](flow/F16-planner.md) for what is shown.
 The planner never has to be a model: the example in `examples/qwen-coder/` can
 be pointed at one the same way.
 
+A webhook delivery can start this too. A lane with `stage = "issue-source"`,
+routed from `forge.issue.opened` (see [webhook.md](webhook.md)), does what
+`fabricated issue <n>` does: the issue file, `ticket.opened` for `GH-<n>`, and
+`issue.fetched` for the planner lane. It skips a delivery for another
+repository (`issue.skipped`, `other-repo`) and an issue already fetched
+(`already-fetched`). This is shown in
+[flow/F20-issue-webhook.md](flow/F20-issue-webhook.md) with signed POSTs from
+the test and a fake `gh`, not a real GitHub delivery.
+
 ## The plan writer
 
 ```toml

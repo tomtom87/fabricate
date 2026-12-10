@@ -74,13 +74,31 @@ id make one event.
 - Records are never pruned, and the dedupe is per state root, not across
   hosts.
 
-Route the `forge.*` kinds you care about:
+Route the `forge.*` kinds you care about. To have a new issue start the
+planner, route `forge.issue.opened` to a lane with `stage = "issue-source"`:
 
 ```toml
+[[lanes]]
+name = "issue-source"
+slots = 1
+stage = "issue-source"
+
 [[routes]]
 kind = "forge.issue.opened"
+lane = "issue-source"
+[[routes]]
+kind = "issue.fetched"
 lane = "planner"
 ```
+
+The `issue-source` stage does what `fabricated issue <n>` does: it fetches the
+issue into `<state_root>/issues/<n>.md`, opens the ticket with `ticket.opened`
+for `GH-<n>`, and announces the `issue.fetched` the planner lane reads. A
+delivery whose `repo` is another repository ends as `issue.skipped`
+(`other-repo`), and so does one whose issue file already exists
+(`already-fetched`, from a manual `fabricated issue` or an earlier delivery);
+neither calls the forge. Other `forge.issue.*` kinds (`reopened`, `closed`,
+`labeled`) are simply not routed to it. No timers, no polling.
 
 ## Exposure
 
@@ -96,4 +114,6 @@ The secret and the signature are never printed in a response or a log line.
 
 Code: `crates/fabricate-core/src/hmac.rs`, `webhook.rs`,
 `webhook_server.rs`; the command is in `crates/fabricate-daemon/src/main.rs`.
-Flow: [F18](flow/F18-webhook.md).
+Flow: [F18](flow/F18-webhook.md). The issue-source stage is shown in
+[F20](flow/F20-issue-webhook.md): signed POSTs from the test to the loopback
+listener, with a fake `gh` and a scripted planner, not a real GitHub delivery.
