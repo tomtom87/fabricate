@@ -53,6 +53,8 @@ pub struct Config {
     #[serde(default)]
     pub planner: PlannerConfig,
     #[serde(default)]
+    pub plan_writer: PlanWriterConfig,
+    #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
     pub merge: MergeConfig,
@@ -370,12 +372,13 @@ impl Config {
             abs(t);
         }
         self.tools.resolve(base);
-        // A reviewer, coder or planner given as a relative path (not a
-        // bare name on PATH).
+        // A reviewer, coder, planner or plan writer given as a relative
+        // path (not a bare name on PATH).
         for cmd in [
             self.grill.reviewer.first_mut(),
             self.coder.command.first_mut(),
             self.planner.command.first_mut(),
+            self.plan_writer.command.first_mut(),
         ]
         .into_iter()
         .flatten()
@@ -463,6 +466,35 @@ pub struct PlannerConfig {
 impl PlannerConfig {
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts.unwrap_or(2).max(1)
+    }
+}
+
+/// The plan writer (docs/specs.md): the command that turns a linted spec
+/// into a plan. It is any CLI: Fabricate binds to no vendor.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanWriterConfig {
+    /// The plan writer command and its arguments. It runs in the repo
+    /// checkout, reads the prompt on stdin, prints a plan as markdown on
+    /// stdout, and is told it is the plan writer in `FABRICATE_PLAN_WRITER`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Failed attempts before the plan writer escalates with its findings.
+    /// Default 2, the same budget as the planner, the grill and the coder.
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+    /// Who the plan is by. It must not be the `[grill] reviewer_name`: the
+    /// grill needs fresh eyes. Default `plan-writer`.
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+impl PlanWriterConfig {
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts.unwrap_or(2).max(1)
+    }
+    pub fn author(&self) -> &str {
+        self.author.as_deref().unwrap_or("plan-writer")
     }
 }
 

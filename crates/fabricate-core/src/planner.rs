@@ -83,27 +83,26 @@ pub enum PlannerError {
     },
 }
 
-struct Run {
-    ok: bool,
-    code: Option<i32>,
-    stdout: String,
+pub(crate) struct Run {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
 }
 
-/// Run the planner command in `dir` with `stdin` on its stdin.
-fn run(cmd: &[String], dir: &Path, stdin: &str) -> Result<Run, PlannerError> {
+/// Run a command in `dir` with `stdin` on its stdin and the env var `env`
+/// set to `1`. The error is a message; the caller wraps it in its own type.
+pub(crate) fn run(cmd: &[String], dir: &Path, stdin: &str, env: &str) -> Result<Run, String> {
     let Some((prog, args)) = cmd.split_first() else {
-        return Err(PlannerError::Failed("empty command".into()));
+        return Err("empty command".into());
     };
     let mut c = Command::new(prog);
     c.args(args)
         .current_dir(dir)
-        .env("FABRICATE_PLANNER", "1")
+        .env(env, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c
-        .spawn()
-        .map_err(|e| PlannerError::Failed(format!("cannot run `{prog}`: {e}")))?;
+    let mut child = c.spawn().map_err(|e| format!("cannot run `{prog}`: {e}"))?;
     // Feed stdin from a thread so a chatty child cannot deadlock us.
     let feeder = child.stdin.take().map(|mut w| {
         let input = stdin.to_owned();
@@ -113,7 +112,7 @@ fn run(cmd: &[String], dir: &Path, stdin: &str) -> Result<Run, PlannerError> {
     });
     let out = child
         .wait_with_output()
-        .map_err(|e| PlannerError::Failed(format!("`{prog}` failed: {e}")))?;
+        .map_err(|e| format!("`{prog}` failed: {e}"))?;
     if let Some(f) = feeder {
         let _ = f.join();
     }
@@ -125,7 +124,7 @@ fn run(cmd: &[String], dir: &Path, stdin: &str) -> Result<Run, PlannerError> {
 }
 
 /// Strip a wrapping ``` fence, if the output has one.
-fn strip_fence(text: &str) -> String {
+pub(crate) fn strip_fence(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() >= 2
         && lines.first().is_some_and(|l| l.trim().starts_with("```"))
@@ -144,8 +143,8 @@ fn first_prompt(issue: &str) -> String {
 
 /// The retry prompt: the first prompt, plus the previous output and the
 /// findings under `## Fix these`. The previous attempt is never discarded.
-fn retry_prompt(issue: &str, previous: &str, findings: &[String]) -> String {
-    let mut p = format!("{issue}\n\n{SPEC_FORMAT}\n\n## Fix these\n\n{previous}\n\n");
+pub(crate) fn retry_prompt(first: &str, previous: &str, findings: &[String]) -> String {
+    let mut p = format!("{first}\n## Fix these\n\n{previous}\n\n");
     for f in findings {
         p.push_str(&format!("- {f}\n"));
     }
@@ -172,10 +171,12 @@ pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, Plan
     let specs_dir = cfg.specs.dir();
     let max = cfg.planner.max_attempts();
 
-    let mut prompt = first_prompt(&issue);
+    let first = first_prompt(&issue);
+    let mut prompt = first.clone();
     let mut findings = Vec::new();
     for attempt in 1..=max {
-        let run = run(&cmd, checkout, &prompt)?;
+        let run =
+            run(&cmd, checkout, &prompt, "FABRICATE_PLANNER").map_err(PlannerError::Failed)?;
         let text = strip_fence(&run.stdout);
         if !run.ok || text.is_empty() {
             let f = format!(
@@ -183,7 +184,7 @@ pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, Plan
                 run.code.unwrap_or(-1)
             );
             findings.push(vec![f.clone()]);
-            prompt = retry_prompt(&issue, &run.stdout, &[f]);
+            prompt = retry_prompt(&first, &run.stdout, &[f]);
             continue;
         }
         let spec = Spec::parse(&text);
@@ -216,7 +217,7 @@ pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, Plan
             .map(|f| format!("{}: {}", f.rule, f.message))
             .collect();
         findings.push(lines.clone());
-        prompt = retry_prompt(&issue, &text, &lines);
+        prompt = retry_prompt(&first, &text, &lines);
     }
     Ok(PlannerOutcome::Escalated {
         attempts: max,

@@ -16,6 +16,7 @@ pub mod lanes;
 pub mod lock;
 pub mod merge;
 pub mod planner;
+pub mod planwriter;
 pub mod pm;
 pub mod probe;
 pub mod procinfo;
