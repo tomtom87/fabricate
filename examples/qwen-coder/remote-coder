@@ -61,9 +61,13 @@ tar -cf - --exclude=./.git . | $ssh "$host" "tar -xf - -C $(q "$dir")" || exit 1
 $ssh "$host" "cd $(q "$dir") && git init -q && printf '.fabricate/\n' >> .git/info/exclude && git add -A && git -c user.name=remote-coder -c user.email=remote-coder@localhost commit -qm baseline --allow-empty" </dev/null || exit 1
 
 # 4. Run CMD in the remote dir, the brief on stdin, with the FABRICATE_* env
-#    that is set (WORKTREE and BRIEF point at the remote copy).
+#    that is set (WORKTREE and BRIEF point at the remote copy, never the
+#    local values).
 envvars=""
-for v in FABRICATE_PHASE FABRICATE_TICKET FABRICATE_ATTEMPT FABRICATE_ACCEPTANCE; do
+for v in $(compgen -v 'FABRICATE_*'); do
+  case "$v" in
+    FABRICATE_WORKTREE|FABRICATE_BRIEF) continue ;;
+  esac
   if [ -n "${!v:-}" ]; then
     envvars="$envvars $v=$(q "${!v}")"
   fi

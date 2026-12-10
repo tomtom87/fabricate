@@ -81,6 +81,9 @@ cat > "$fake_cmd" <<'EOF'
 #!/usr/bin/env bash
 cat > "$FABRICATE_WORKTREE/stdin.txt"
 printf '%s\n' "$FABRICATE_PHASE" > "$FABRICATE_WORKTREE/phase.txt"
+printf '%s\n' "$FABRICATE_GRILL_ROUND" > "$FABRICATE_WORKTREE/grill.txt"
+printf '%s\n' "$FABRICATE_CUSTOM" > "$FABRICATE_WORKTREE/custom.txt"
+printf '%s\n' "$FABRICATE_WORKTREE" > "$FABRICATE_WORKTREE/worktree.txt"
 printf 'changed\n' >> "$FABRICATE_WORKTREE/modify.txt"
 printf 'new\n' > "$FABRICATE_WORKTREE/newfile.txt"
 rm "$FABRICATE_WORKTREE/delete.txt"
@@ -97,6 +100,7 @@ FAKE_RC=5 \
   REMOTE_CODER_SSH="$fake_ssh" \
   FABRICATE_PHASE=test FABRICATE_TICKET=T-1 FABRICATE_ATTEMPT=1 \
   FABRICATE_ACCEPTANCE=tests/add.sh \
+  FABRICATE_GRILL_ROUND=2 FABRICATE_CUSTOM='a b' \
   FABRICATE_WORKTREE="$wt" \
   "$coder" host -- "$fake_cmd" 'hello world' < "$brief" \
   >"$tmp/out.txt" 2>"$tmp/err.txt"
@@ -112,6 +116,9 @@ check "stdin brief reached CMD" eq "$(cat "$wt/stdin.txt")" "Make add(2,3) retur
 check "brief reached CMD byte-for-byte" cmp -s "$wt/stdin.txt" "$brief"
 check "no Cannot stat in stderr" no_cannot_stat
 check "FABRICATE_PHASE reached CMD" eq "$(cat "$wt/phase.txt")" "test"
+check "FABRICATE_GRILL_ROUND reached CMD" eq "$(cat "$wt/grill.txt")" "2"
+check "FABRICATE_CUSTOM reached CMD" eq "$(cat "$wt/custom.txt")" "a b"
+check "FABRICATE_WORKTREE seen by CMD is the remote dir" eq "$(cat "$wt/worktree.txt")" "$remote_dir"
 check "remote temp dir is gone afterwards" absent "$remote_dir"
 check "local .git file is untouched" eq "$(cat "$wt/.git")" "$gitfile_before"
 
