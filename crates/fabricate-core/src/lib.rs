@@ -11,6 +11,7 @@ pub mod forge;
 pub mod gate;
 pub mod grill;
 pub mod hardware;
+pub mod hmac;
 pub mod inbox;
 pub mod lanes;
 pub mod lock;

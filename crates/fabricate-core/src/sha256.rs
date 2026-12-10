@@ -93,17 +93,34 @@ impl Sha256 {
         self.buf.extend_from_slice(rest);
     }
 
-    fn finish(mut self) -> String {
+    fn finish_bytes(mut self) -> [u8; 32] {
         let bits = self.len * 8;
         let mut pad = vec![0x80u8];
         let used = (self.buf.len() + 1) % 64;
         pad.extend(std::iter::repeat_n(0u8, (64 + 56 - used) % 64));
         pad.extend_from_slice(&bits.to_be_bytes());
-        let len = self.len;
         self.update(&pad);
-        self.len = len;
-        self.h.iter().map(|x| format!("{x:08x}")).collect()
+        let mut out = [0u8; 32];
+        for (i, x) in self.h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+        }
+        out
     }
+
+    fn finish(self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.finish_bytes() {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+}
+
+/// Raw SHA-256 digest of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(bytes);
+    s.finish_bytes()
 }
 
 /// Hex SHA-256 of `bytes`.
