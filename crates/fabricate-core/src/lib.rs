@@ -30,6 +30,7 @@ pub mod sha256;
 pub mod spec;
 pub mod system1;
 pub mod tickets;
+pub mod webhook;
 pub mod wizard;
 pub mod worker;
 pub mod worktree;
