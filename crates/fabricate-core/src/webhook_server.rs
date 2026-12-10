@@ -6,9 +6,16 @@
 //! on `accept()` and hands every connection to its own std thread: no
 //! timers, no timeouts, no polling (docs/RULES.md §1). The secret and the
 //! signature never appear in a response or a log line.
+//!
+//! De-duplication: each accepted `X-GitHub-Delivery` id is remembered in
+//! one small file under `seen_dir` (one file per id, holding the event id
+//! it produced); a signed delivery whose id was already accepted is
+//! answered 202 with the stored event id and writes no second inbox event.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use crate::inbox::Inbox;
 use crate::webhook::{translate, Delivery, WebhookError};
@@ -19,6 +26,13 @@ const MAX_LINE: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 /// A body longer than this is refused (413) before a single byte is read.
 const MAX_BODY: u64 = 1024 * 1024;
+/// A delivery id longer than this is not remembered (treated like a
+/// missing id).
+const MAX_DELIVERY_ID: usize = 128;
+
+/// One process-wide lock held across the seen-check, the emit and the
+/// record, so two concurrent deliveries with the same id make one event.
+static SEEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Handle one connection: read one request, write one response, and return
 /// the status that was sent.
@@ -27,13 +41,14 @@ pub fn handle_connection(
     secret: &str,
     path: &str,
     inbox: &Inbox,
+    seen_dir: &Path,
 ) -> std::io::Result<u16> {
     let mut conn = BufReader::new(stream);
     let outcome = match read_head(&mut conn) {
         Err(RequestError::TooLarge) => simple(431, None, "request header fields too large"),
         Err(RequestError::Bad) => simple(400, None, "bad request"),
         Err(RequestError::Io(e)) => return Err(e),
-        Ok(head) => match route(&mut conn, head, secret, path, inbox) {
+        Ok(head) => match route(&mut conn, head, secret, path, inbox, seen_dir) {
             Err(RequestError::Io(e)) => return Err(e),
             Err(RequestError::Bad) => simple(400, None, "bad content length"),
             // The body length is checked before the body is read, so this
@@ -53,13 +68,21 @@ pub fn handle_connection(
 }
 
 /// Block on `accept()` and handle each connection on its own thread.
-pub fn serve(listener: TcpListener, secret: String, path: String, inbox: Inbox) {
+///
+/// `seen_dir` is the de-dup store (`<state_root>/webhook/seen`), created on
+/// start; when it cannot be created, deliveries are simply not
+/// de-duplicated (none is lost).
+pub fn serve(listener: TcpListener, secret: String, path: String, inbox: Inbox, seen_dir: &Path) {
+    if let Err(e) = std::fs::create_dir_all(seen_dir) {
+        eprintln!("fabricated: cannot create the webhook seen dir {seen_dir:?}: {e}");
+    }
     for stream in listener.incoming().flatten() {
         let secret = secret.clone();
         let path = path.clone();
         let inbox = inbox.clone();
+        let seen_dir = seen_dir.to_path_buf();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &secret, &path, &inbox);
+            let _ = handle_connection(stream, &secret, &path, &inbox, &seen_dir);
         });
     }
 }
@@ -173,15 +196,16 @@ fn read_line(conn: &mut BufReader<TcpStream>, max: usize) -> Result<String, Requ
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
-/// Method, path, length and signature checks, then the translate-and-emit
-/// step. The body is read only after every check that can refuse it has
-/// passed.
+/// Method, path, length and signature checks, then the translate,
+/// de-duplicate and emit step. The body is read only after every check
+/// that can refuse it has passed.
 fn route(
     conn: &mut BufReader<TcpStream>,
     head: Head,
     secret: &str,
     path: &str,
     inbox: &Inbox,
+    seen_dir: &Path,
 ) -> Result<Outcome, RequestError> {
     if head.method != "POST" {
         return Ok(simple(405, Some("POST"), "method not allowed"));
@@ -216,15 +240,73 @@ fn route(
             allow: None,
             body: String::new(),
         }),
-        Ok(Some(event)) => match inbox.emit(&event) {
-            Ok(_) => Ok(Outcome {
-                status: 202,
-                allow: None,
-                body: serde_json::json!({ "event_id": event.id }).to_string(),
-            }),
-            Err(_) => Ok(simple(500, None, "internal server error")),
-        },
+        Ok(Some(event)) => {
+            // One process-wide lock across the check, the emit and the
+            // record, so two concurrent deliveries with the same id make
+            // one event.
+            let _guard = SEEN_LOCK
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A missing or unsafe id is not de-duplicated: no file is read
+            // or written, and the id never ends up in a path.
+            let dedup = safe_id(&delivery.id);
+            if dedup {
+                let seen_file = seen_dir.join(&delivery.id);
+                if let Ok(stored) = std::fs::read_to_string(&seen_file) {
+                    // Already accepted: 202 with the stored event id, and
+                    // no second inbox event.
+                    return Ok(Outcome {
+                        status: 202,
+                        allow: None,
+                        body: serde_json::json!({
+                            "event_id": stored.trim(),
+                            "duplicate": true
+                        })
+                        .to_string(),
+                    });
+                }
+            }
+            match inbox.emit(&event) {
+                Ok(_) => {
+                    // Emit first, then record: a crash between the emit
+                    // and the record can still duplicate one event; this
+                    // order favours not losing events. A record that fails
+                    // still answers 202, because the event is already in
+                    // the inbox.
+                    if dedup {
+                        let _ = record_seen(seen_dir, &delivery.id, &event.id);
+                    }
+                    Ok(Outcome {
+                        status: 202,
+                        allow: None,
+                        body: serde_json::json!({ "event_id": event.id }).to_string(),
+                    })
+                }
+                Err(_) => Ok(simple(500, None, "internal server error")),
+            }
+        }
     }
+}
+
+/// Whether `id` may be remembered as a file name under `seen_dir`: 1 to
+/// 128 chars of `[A-Za-z0-9_-]`. Anything else — an empty id, path
+/// separators, dots, an id that is too long — is treated like a missing
+/// id: not de-duplicated and never used in a path.
+fn safe_id(id: &str) -> bool {
+    (1..=MAX_DELIVERY_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Remember that delivery id `delivery_id` produced `event_id`: write the
+/// event id to a temp name in `seen_dir` and rename it over
+/// `seen_dir/<delivery_id>`, so a reader never sees a half-written file.
+fn record_seen(seen_dir: &Path, delivery_id: &str, event_id: &str) -> std::io::Result<()> {
+    let tmp = seen_dir.join(format!(".{delivery_id}.tmp"));
+    std::fs::write(&tmp, event_id)?;
+    std::fs::rename(&tmp, seen_dir.join(delivery_id))
 }
 
 fn write_response(

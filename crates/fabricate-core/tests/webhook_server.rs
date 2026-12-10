@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 use fabricate_core::hmac::hmac_sha256;
@@ -19,16 +20,21 @@ const DELIVERY_ID: &str = "11111111-2222-3333-4444-555555555555";
 struct Harness {
     listener: TcpListener,
     inbox: Inbox,
+    /// Fresh de-dup store dir for the accepted delivery ids.
+    seen: PathBuf,
     _dir: tempfile::TempDir,
 }
 
 fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let inbox = Inbox::open(dir.path()).unwrap();
+    let seen = dir.path().join("webhook").join("seen");
+    std::fs::create_dir_all(&seen).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     Harness {
         listener,
         inbox,
+        seen,
         _dir: dir,
     }
 }
@@ -38,9 +44,10 @@ fn harness() -> Harness {
 fn serve_one(h: &Harness) -> u16 {
     let (stream, _) = h.listener.accept().unwrap();
     let inbox = h.inbox.clone();
+    let seen = h.seen.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let status = handle_connection(stream, SECRET, PATH, &inbox);
+        let status = handle_connection(stream, SECRET, PATH, &inbox, &seen);
         tx.send(status).unwrap();
     });
     rx.recv().unwrap().unwrap()

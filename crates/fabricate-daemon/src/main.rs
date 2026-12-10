@@ -532,6 +532,8 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
 /// `[webhook] secret` and land it in the inbox. It listens on loopback
 /// only, prints one JSON line with the actual address, then blocks until
 /// killed. It takes no lock, so it is safe next to a running daemon.
+/// Accepted delivery ids are remembered under `<state_root>/webhook/seen`,
+/// so a redelivered id makes no second event.
 fn webhook(cfg: &Config) -> Res<()> {
     let name = cfg
         .webhook
@@ -551,6 +553,7 @@ fn webhook(cfg: &Config) -> Res<()> {
     }
     let listener = std::net::TcpListener::bind(listen)?;
     let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let seen_dir = cfg.factory.state_root.join("webhook").join("seen");
     print(&json!({
         "status": "listening",
         "addr": listener.local_addr()?,
@@ -561,6 +564,7 @@ fn webhook(cfg: &Config) -> Res<()> {
         secret.expose().to_owned(),
         cfg.webhook.path().to_owned(),
         inbox,
+        &seen_dir,
     );
     Ok(())
 }

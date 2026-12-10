@@ -11,7 +11,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -123,11 +123,23 @@ fn issue_opened_body() -> Vec<u8> {
     .into_bytes()
 }
 
-/// POST one signed delivery on a raw TcpStream; returns the whole response.
-fn post(addr: SocketAddr, event: &str, body: &[u8], signature: &str) -> String {
+/// POST one signed delivery on a raw TcpStream; `delivery` is the
+/// `X-GitHub-Delivery` header, absent when `None`; returns the whole
+/// response.
+fn post(
+    addr: SocketAddr,
+    event: &str,
+    body: &[u8],
+    signature: &str,
+    delivery: Option<&str>,
+) -> String {
+    let delivery_header = match delivery {
+        Some(id) => format!("X-GitHub-Delivery: {id}\r\n"),
+        None => String::new(),
+    };
     let mut stream = TcpStream::connect(addr).unwrap();
     let request = format!(
-        "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: {event}\r\nX-GitHub-Delivery: {DELIVERY_ID}\r\nX-Hub-Signature-256: {signature}\r\nContent-Length: {}\r\n\r\n",
+        "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: {event}\r\n{delivery_header}X-Hub-Signature-256: {signature}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     ) + std::str::from_utf8(body).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
@@ -144,6 +156,26 @@ fn status_of(response: &str) -> u16 {
         .expect("a status in the response line")
         .parse()
         .unwrap()
+}
+
+fn body_of(response: &str) -> &str {
+    response.split_once("\r\n\r\n").unwrap().1
+}
+
+fn event_id_of(response: &str) -> String {
+    common::json(body_of(response))
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .expect("event_id in the 202 body")
+        .to_owned()
+}
+
+/// The pending event files in the inbox events dir.
+fn pending_events(factory: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(factory.join("state/inbox/events"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect()
 }
 
 /// Event ids of the operator lane's jobs: (running, queued).
@@ -168,18 +200,15 @@ fn f18_a_signed_webhook_is_routed_like_any_event() {
     let (_daemon, addr) = start_webhook(&cfg);
 
     let body = issue_opened_body();
-    let response = post(addr, "issues", &body, &sign(SECRET, &body));
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some(DELIVERY_ID),
+    );
     assert_eq!(status_of(&response), 202);
-    let resp_id = response
-        .split_once("\r\n\r\n")
-        .unwrap()
-        .1
-        .parse::<serde_json::Value>()
-        .unwrap()
-        .get("event_id")
-        .and_then(|v| v.as_str())
-        .expect("event_id in the 202 body")
-        .to_owned();
+    let resp_id = event_id_of(&response);
 
     // The delivery is an inbox event like any other: `drain` routes it to
     // the operator lane.
@@ -213,7 +242,13 @@ fn f18_a_bad_signature_is_401_and_nothing_is_queued() {
     let (_daemon, addr) = start_webhook(&cfg);
 
     let body = issue_opened_body();
-    let response = post(addr, "issues", &body, &sign("wrong-secret", &body));
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign("wrong-secret", &body),
+        Some(DELIVERY_ID),
+    );
     assert_eq!(status_of(&response), 401);
 
     let drained = common::run(&cfg, &["drain"]);
@@ -255,4 +290,143 @@ fn f18_a_non_loopback_address_is_refused() {
         stderr.contains("the webhook listens on loopback only; put a reverse proxy in front"),
         "stderr: {stderr}"
     );
+}
+
+#[test]
+fn f18_a_redelivered_id_is_202_and_makes_no_second_event() {
+    let (dir, cfg) = common::factory(CONFIG);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    let body = issue_opened_body();
+    let signature = sign(SECRET, &body);
+    let first = post(addr, "issues", &body, &signature, Some(DELIVERY_ID));
+    assert_eq!(status_of(&first), 202);
+    let first_id = event_id_of(&first);
+
+    // The same signed delivery, same id: 202 again, marked duplicate, and
+    // no second inbox event.
+    let second = post(addr, "issues", &body, &signature, Some(DELIVERY_ID));
+    assert_eq!(status_of(&second), 202);
+    let second_body = common::json(body_of(&second));
+    assert_eq!(second_body["duplicate"], true);
+    assert_eq!(second_body["event_id"], first_id);
+
+    assert_eq!(
+        pending_events(dir.path()).len(),
+        1,
+        "exactly one file in the inbox events dir"
+    );
+}
+
+#[test]
+fn f18_distinct_ids_make_distinct_events() {
+    let (dir, cfg) = common::factory(CONFIG);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    let body = issue_opened_body();
+    let signature = sign(SECRET, &body);
+    assert_eq!(
+        status_of(&post(
+            addr,
+            "issues",
+            &body,
+            &signature,
+            Some("11111111-2222-3333-4444-555555555555")
+        )),
+        202
+    );
+    assert_eq!(
+        status_of(&post(
+            addr,
+            "issues",
+            &body,
+            &signature,
+            Some("22222222-3333-4444-5555-666666666666")
+        )),
+        202
+    );
+
+    assert_eq!(
+        pending_events(dir.path()).len(),
+        2,
+        "two distinct ids make two events"
+    );
+}
+
+#[test]
+fn f18_a_missing_delivery_id_is_not_deduplicated() {
+    let (dir, cfg) = common::factory(CONFIG);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    let body = issue_opened_body();
+    let signature = sign(SECRET, &body);
+    assert_eq!(
+        status_of(&post(addr, "issues", &body, &signature, None)),
+        202
+    );
+    assert_eq!(
+        status_of(&post(addr, "issues", &body, &signature, None)),
+        202
+    );
+
+    assert_eq!(
+        pending_events(dir.path()).len(),
+        2,
+        "no delivery id: each one is an event"
+    );
+}
+
+#[test]
+fn f18_an_unsafe_id_is_not_deduplicated_and_writes_no_file() {
+    let (dir, cfg) = common::factory(CONFIG);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    let body = issue_opened_body();
+    let signature = sign(SECRET, &body);
+    assert_eq!(
+        status_of(&post(addr, "issues", &body, &signature, Some("../x"))),
+        202
+    );
+    assert_eq!(
+        status_of(&post(addr, "issues", &body, &signature, Some("../x"))),
+        202
+    );
+
+    // The unsafe id is never used in a path: nothing lands outside
+    // webhook/seen, and seen has no entries.
+    let state = dir.path().join("state");
+    assert!(
+        !state.join("webhook/x").exists(),
+        "the id must not escape webhook/seen"
+    );
+    let seen = state.join("webhook/seen");
+    let entries = std::fs::read_dir(&seen)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .count();
+    assert_eq!(entries, 0, "seen must have no entries");
+    assert_eq!(pending_events(dir.path()).len(), 2, "two events");
+}
+
+#[test]
+fn f18_the_seen_file_survives_a_restart() {
+    let (dir, cfg) = common::factory(CONFIG);
+    let (daemon, addr) = start_webhook(&cfg);
+
+    let body = issue_opened_body();
+    let signature = sign(SECRET, &body);
+    let first = post(addr, "issues", &body, &signature, Some(DELIVERY_ID));
+    assert_eq!(status_of(&first), 202);
+    let first_id = event_id_of(&first);
+
+    // Kill the listener and start another one on the same state root.
+    drop(daemon);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    let second = post(addr, "issues", &body, &signature, Some(DELIVERY_ID));
+    assert_eq!(status_of(&second), 202);
+    let second_body = common::json(body_of(&second));
+    assert_eq!(second_body["duplicate"], true);
+    assert_eq!(second_body["event_id"], first_id);
+    assert_eq!(pending_events(dir.path()).len(), 1, "still one event");
 }
