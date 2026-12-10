@@ -96,8 +96,13 @@ issue into `<state_root>/issues/<n>.md`, opens the ticket with `ticket.opened`
 for `GH-<n>`, and announces the `issue.fetched` the planner lane reads. A
 delivery whose `repo` is another repository ends as `issue.skipped`
 (`other-repo`), and so does one whose issue file already exists
-(`already-fetched`, from a manual `fabricated issue` or an earlier delivery);
-neither calls the forge. Other `forge.issue.*` kinds (`reopened`, `closed`,
+(`already-fetched`, from a manual `fabricated issue` or an earlier delivery
+that announced `issue.fetched`); neither calls the forge. If the file exists
+but no `issue.fetched` for it is in the inbox (a crash left the fetch half
+done), a later job completes it from the file with no forge call: the missing
+`ticket.opened` (never a second one) and the `issue.fetched`. That needs a new
+job, i.e. a delivery with a new id; a repeated id is still dropped by the
+webhook. Other `forge.issue.*` kinds (`reopened`, `closed`,
 `labeled`) are simply not routed to it. No timers, no polling.
 
 ## Exposure

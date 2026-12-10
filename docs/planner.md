@@ -29,7 +29,8 @@ routed from `forge.issue.opened` (see [webhook.md](webhook.md)), does what
 `fabricated issue <n>` does: the issue file, `ticket.opened` for `GH-<n>`, and
 `issue.fetched` for the planner lane. It skips a delivery for another
 repository (`issue.skipped`, `other-repo`) and an issue already fetched
-(`already-fetched`). This is shown in
+(`already-fetched`, meaning its `issue.fetched` is in the inbox; a file left
+by a crash without it is completed by the next job instead). This is shown in
 [flow/F20-issue-webhook.md](flow/F20-issue-webhook.md) with signed POSTs from
 the test and a fake `gh`, not a real GitHub delivery.
 

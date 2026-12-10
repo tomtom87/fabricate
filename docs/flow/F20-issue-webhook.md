@@ -31,11 +31,24 @@ file `<state_root>/issues/<n>.md`, `ticket.opened` for `GH-<n>`, and the
    the forge's message (404), and there is no `issue.fetched` and no file.
 7. Signed `issues`/`reopened` and `issues`/`labeled` deliveries are not routed
    to the issue source: it gets no work order, and nothing is fetched.
+8. Half-done fetches (spec s8, added 2026-12-11). The already-fetched skip now
+   needs an `issue.fetched` for that issue in the inbox (pending or
+   processed), not just the file. With the file there and no `issue.fetched`,
+   a later delivery completes the fetch from the file: no forge call (the gh
+   log has no `issue view`), `ticket.opened` only if none for `GH-<n>` exists
+   (exactly one in the inbox afterwards), then `issue.fetched`, and the
+   worktree follows on the next drain. This is shown for the file with no
+   events, and for the file plus `ticket.opened` from `fabricated open GH-1`.
+   A second delivery after completion is `issue.skipped`, `already-fetched`.
 
 Not shown: a real GitHub delivery (the POSTs are signed by the test, not sent
 by GitHub), a real `gh` reading the issue, a real model as the planner, a
 running daemon reacting on its own (the test drains and works by hand). The
 specs lane is routed from `spec.saved` but is not worked in this test. The
-already-fetched check looks for the issue file only, so a crash between
-writing the file and emitting `ticket.opened` would leave the ticket unopened
-on a later delivery; that window is not tested.
+crash windows are shown by writing their leftovers by hand (the issue file,
+or the file plus `ticket.opened`), not by killing a process mid-run. The
+completion happens when a *new* issue-source job for the issue runs (a new
+delivery with a different delivery id, or a re-queued job): the webhook still
+answers a repeated delivery id with 202 and writes no event, so a redelivery
+of the very same id cannot trigger it. The `fabricated issue` command has its
+own window between the file and `issue.fetched` and is unchanged.
