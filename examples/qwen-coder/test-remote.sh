@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Acceptance test for examples/qwen-coder/remote-coder.
+# Run from the repo root:  bash examples/qwen-coder/test-remote.sh
+#
+# A fake ssh (a temp script that ignores HOST and runs the command with
+# bash -c locally, so the "remote" is a local temp dir) stands in for ssh
+# via REMOTE_CODER_SSH. The worktree is a linked worktree (git worktree add)
+# of a temp git repo. The fake CMD records its stdin and FABRICATE_PHASE into
+# check files in the remote dir, modifies one tracked file, creates one new
+# file, deletes one tracked file, and exits with $FAKE_RC.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+coder="$here/remote-coder"
+if [ ! -x "$coder" ]; then
+  echo "FAIL: $coder is missing or not executable" >&2
+  exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+fail=0
+ok() { echo "ok: $1"; }
+bad() { echo "FAIL: $1" >&2; fail=1; }
+check() { # check <name> <cmd...>
+  local name="$1"
+  shift
+  if "$@"; then ok "$name"; else bad "$name"; fi
+}
+
+eq() { [ "$1" = "$2" ]; }
+absent() { [ ! -e "$1" ]; }
+starts_with() { case "$1" in "$2"*) return 0 ;; *) return 1 ;; esac; }
+no_cannot_stat() { ! grep -q "Cannot stat" "$tmp/err.txt"; }
+
+# --- fake ssh: ignore HOST, run the command locally -------------------------
+fake_ssh="$tmp/fake-ssh"
+mktemp_log="$tmp/mktemp.log"
+cat > "$fake_ssh" <<'EOF'
+#!/usr/bin/env bash
+# fake ssh: $1 is the host (ignored), $2 the remote command; run it locally.
+# Like real ssh, it reads its stdin and passes it on to bash -c for every
+# call, so a call that does not redirect stdin would swallow the brief.
+# Dirs created by `mktemp -d` are recorded in $FAKE_SSH_MKTEMP so the test
+# can check they are cleaned up.
+in="$(mktemp)"
+cat > "$in"
+if [ "$2" = "mktemp -d" ]; then
+  d="$(bash -c "$2" < "$in")"
+  printf '%s\n' "$d" >> "$FAKE_SSH_MKTEMP"
+  rm -f "$in"
+  printf '%s\n' "$d"
+  exit 0
+fi
+bash -c "$2" < "$in"
+rc=$?
+rm -f "$in"
+exit "$rc"
+EOF
+chmod +x "$fake_ssh"
+
+# --- temp git repo with a linked worktree -----------------------------------
+repo="$tmp/repo"
+git init -q "$repo"
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.com
+printf 'base\n' > "$repo/modify.txt"
+printf 'keep\n' > "$repo/keep.txt"
+printf 'del\n' > "$repo/delete.txt"
+git -C "$repo" add -A
+git -C "$repo" commit -qm base
+
+wt="$tmp/worktree"
+git -C "$repo" worktree add -q "$wt"
+gitfile_before="$(cat "$wt/.git")"
+
+# --- fake CMD ----------------------------------------------------------------
+fake_cmd="$tmp/fake-cmd"
+cat > "$fake_cmd" <<'EOF'
+#!/usr/bin/env bash
+cat > "$FABRICATE_WORKTREE/stdin.txt"
+printf '%s\n' "$FABRICATE_PHASE" > "$FABRICATE_WORKTREE/phase.txt"
+printf 'changed\n' >> "$FABRICATE_WORKTREE/modify.txt"
+printf 'new\n' > "$FABRICATE_WORKTREE/newfile.txt"
+rm "$FABRICATE_WORKTREE/delete.txt"
+exit "$FAKE_RC"
+EOF
+chmod +x "$fake_cmd"
+
+brief="$tmp/brief.txt"
+printf 'Make add(2,3) return 5.\n' > "$brief"
+
+# --- run: CMD fails with 5, changes must still come back ----------------------
+FAKE_RC=5 \
+  FAKE_SSH_MKTEMP="$mktemp_log" \
+  REMOTE_CODER_SSH="$fake_ssh" \
+  FABRICATE_PHASE=test FABRICATE_TICKET=T-1 FABRICATE_ATTEMPT=1 \
+  FABRICATE_ACCEPTANCE=tests/add.sh \
+  FABRICATE_WORKTREE="$wt" \
+  "$coder" host -- "$fake_cmd" 'hello world' < "$brief" \
+  >"$tmp/out.txt" 2>"$tmp/err.txt"
+rc=$?
+remote_dir="$(cat "$mktemp_log" 2>/dev/null)"
+
+check "remote temp dir was created" starts_with "$remote_dir" "/"
+check "exit code 5 is returned" eq "$rc" 5
+check "local modified file came back" eq "$(cat "$wt/modify.txt")" "$(printf 'base\nchanged')"
+check "local new file came back" eq "$(cat "$wt/newfile.txt")" "new"
+check "local deleted file is gone" absent "$wt/delete.txt"
+check "stdin brief reached CMD" eq "$(cat "$wt/stdin.txt")" "Make add(2,3) return 5."
+check "brief reached CMD byte-for-byte" cmp -s "$wt/stdin.txt" "$brief"
+check "no Cannot stat in stderr" no_cannot_stat
+check "FABRICATE_PHASE reached CMD" eq "$(cat "$wt/phase.txt")" "test"
+check "remote temp dir is gone afterwards" absent "$remote_dir"
+check "local .git file is untouched" eq "$(cat "$wt/.git")" "$gitfile_before"
+
+# --- usage errors: exit 2, message on stderr starting with remote-coder: -----
+err="$("$coder" 2>&1 >/dev/null)"; rc=$?
+check "no HOST exits 2" eq "$rc" 2
+check "no HOST message" starts_with "$err" "remote-coder:"
+
+err="$("$coder" host 2>&1 >/dev/null)"; rc=$?
+check "no -- exits 2" eq "$rc" 2
+check "no -- message" starts_with "$err" "remote-coder:"
+
+err="$("$coder" host -- 2>&1 >/dev/null)"; rc=$?
+check "no CMD exits 2" eq "$rc" 2
+check "no CMD message" starts_with "$err" "remote-coder:"
+
+if [ "$fail" -eq 0 ]; then
+  echo "ok"
+  exit 0
+fi
+exit 1

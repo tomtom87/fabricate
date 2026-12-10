@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# qwen-coder: a Fabricate [coder] command backed by the Qwen Code CLI.
+#
+# Fabricate runs it in the ticket's worktree with the brief on stdin and
+# FABRICATE_PHASE set to `test` (write the failing acceptance test) or
+# `code` (make it pass). It builds one prompt from a phase instruction and
+# the brief, runs the Qwen Code CLI headless in the current directory, and
+# exits with the CLI's exit code.
+#
+#   QWEN_CODER_CMD   the CLI to run (default: qwen); word-split, so it may be
+#                    e.g. /path/to/qwen.sh with its own flags
+#   QWEN_CODER_ARGS  optional extra words appended after --approval-mode yolo
+set -u
+
+# Read the whole brief from stdin, verbatim.
+IFS= read -r -d '' brief || true
+
+case "${FABRICATE_PHASE:-}" in
+  test)
+    instruction="Write ONLY the acceptance test named in FABRICATE_ACCEPTANCE (${FABRICATE_ACCEPTANCE:-}) so that it FAILS against the current code. Do not change any non-test file."
+    ;;
+  code)
+    instruction="Make the acceptance test pass by changing the code. Do not weaken or edit the acceptance test. Keep to the files the spec lists."
+    ;;
+  *)
+    echo "qwen-coder: unknown FABRICATE_PHASE" >&2
+    exit 2
+    ;;
+esac
+
+if [ -z "$brief" ]; then
+  echo "qwen-coder: empty brief" >&2
+  exit 2
+fi
+
+prompt="${instruction}
+## Brief
+${brief}"
+
+QWEN_CODER_CMD="${QWEN_CODER_CMD:-qwen}"
+# Word-split (no globbing) so QWEN_CODER_CMD and QWEN_CODER_ARGS may carry
+# several words; the prompt stays one quoted argument.
+set -f
+$QWEN_CODER_CMD "$prompt" --approval-mode yolo ${QWEN_CODER_ARGS:-}
+rc=$?
+set +f
+exit "$rc"

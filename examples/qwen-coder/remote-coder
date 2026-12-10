@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# remote-coder: run any coder command on another machine over ssh.
+#
+# Usable as a Fabricate [coder] command when the coder CLI lives on another
+# machine. Run in the ticket's worktree (cwd, or $FABRICATE_WORKTREE if set),
+# it copies the worktree to a fresh temp dir on HOST, runs CMD there with the
+# same stdin (the brief) and the FABRICATE_* env, copies the changes back,
+# removes the temp dir, and exits with CMD's exit code.
+#
+#   remote-coder HOST -- CMD [ARGS...]
+#
+#   REMOTE_CODER_SSH  the ssh program (default: ssh); word-split, so it may
+#                     carry its own flags, e.g. "ssh -i /path/key"
+set -u
+
+if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+  echo "remote-coder: missing HOST (usage: remote-coder HOST -- CMD [ARGS...])" >&2
+  exit 2
+fi
+host="$1"
+if [ "$#" -lt 2 ] || [ "$2" != "--" ]; then
+  echo "remote-coder: missing -- after HOST (usage: remote-coder HOST -- CMD [ARGS...])" >&2
+  exit 2
+fi
+if [ "$#" -lt 3 ] || [ -z "$3" ]; then
+  echo "remote-coder: missing CMD after -- (usage: remote-coder HOST -- CMD [ARGS...])" >&2
+  exit 2
+fi
+cmd="$3"
+shift 3
+args=("$@")
+
+ssh="${REMOTE_CODER_SSH:-ssh}"
+set -f # $ssh is word-split (it may carry flags) but must not be globbed
+
+q() { printf %q "$1"; }
+
+wt="${FABRICATE_WORKTREE:-$PWD}"
+cd "$wt" || { echo "remote-coder: cannot enter worktree: $wt" >&2; exit 1; }
+
+dir=""
+cleanup() {
+  # Always remove the remote temp dir; stay quiet so stdout stays clean.
+  if [ -n "$dir" ]; then
+    $ssh "$host" "rm -rf $(q "$dir")" </dev/null >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+# 1. A fresh temp dir on the remote. Only the CMD run (step 4) may read
+#    stdin: real ssh reads stdin, so every other $ssh call gets </dev/null
+#    or it would swallow the brief before CMD sees it.
+dir="$($ssh "$host" 'mktemp -d' </dev/null)" || exit 1
+
+# 2. Copy the worktree out. The worktree's .git is a file pointing at the
+#    local repo, so it is not shipped.
+tar -cf - --exclude=./.git . | $ssh "$host" "tar -xf - -C $(q "$dir")" || exit 1
+
+# 3. Make the copy a git repo with a baseline commit so the changes can be
+#    diffed. .fabricate/ (the brief) is excluded from the repo.
+$ssh "$host" "cd $(q "$dir") && git init -q && printf '.fabricate/\n' >> .git/info/exclude && git add -A && git -c user.name=remote-coder -c user.email=remote-coder@localhost commit -qm baseline --allow-empty" </dev/null || exit 1
+
+# 4. Run CMD in the remote dir, the brief on stdin, with the FABRICATE_* env
+#    that is set (WORKTREE and BRIEF point at the remote copy).
+envvars=""
+for v in FABRICATE_PHASE FABRICATE_TICKET FABRICATE_ATTEMPT FABRICATE_ACCEPTANCE; do
+  if [ -n "${!v:-}" ]; then
+    envvars="$envvars $v=$(q "${!v}")"
+  fi
+done
+args_q=""
+for a in "${args[@]}"; do
+  args_q="$args_q $(q "$a")"
+done
+$ssh "$host" "cd $(q "$dir") && env$envvars FABRICATE_WORKTREE=$(q "$dir") FABRICATE_BRIEF=$(q "$dir/.fabricate/brief.md") $(q "$cmd")$args_q"
+rc=$?
+
+# 5. Copy the changes back, even if CMD failed: modified and new files over,
+#    deleted files removed. git ls-files -m also lists deleted files, so
+#    archive only paths that still exist; tar cannot stat the missing ones.
+$ssh "$host" "cd $(q "$dir") && git ls-files -z -m -o --exclude-standard | while IFS= read -r -d '' f; do if [ -e \"\$f\" ]; then printf '%s\0' \"\$f\"; fi; done | tar --null -T - -cf -" </dev/null | tar -xf - -C "$wt"
+$ssh "$host" "cd $(q "$dir") && git ls-files -z -d" </dev/null | while IFS= read -r -d '' f; do
+  rm -f -- "$wt/$f"
+done
+
+exit "$rc"

@@ -11,7 +11,10 @@ a bug.
   (Debian 13, x86_64, 8 cores, ext4, git 2.47.3, Rust stable). Nothing has been
   run on macOS or Windows, on a copy-on-write filesystem (btrfs, XFS, APFS), or
   on another git version. The worker and watchdog code is Unix-only.
-- **No real model.** Everywhere a coder, a plan reviewer or a System 1 engine
+- **One real-model run, coder only.** On 2026-12-10 Qwen Code coded one trivial
+  ticket inside Fabricate end to end ([qwen-coder.md](qwen-coder.md)): attempt 1
+  failed at `tdd` (a bash test run by `sh`), attempt 2 passed. Everywhere else a
+  coder, a plan reviewer or a System 1 engine
   would be, the tests (and the [quickstart](quickstart.md)) use a script.
 - **The real forge has been run twice, including the `[merge] token` path.**
   The tests and the quickstart use a fake `gh`. On 2026-12-03 the merge stage
@@ -103,7 +106,8 @@ Each runs the real binary. "Stress" is the 200-run record in
 
 ## Things worth knowing that no flow shows
 
-- **A real model has never run in this factory.** The loop's shape (hooks,
+- **A real model has run in this factory once**, on one trivial ticket
+  ([qwen-coder.md](qwen-coder.md)); that is the coder only. The loop's shape (hooks,
   retries, escalation, the review) is shown. Its yield on real work is not.
 - **Only one kind of ticket has gone through**: a one-line shell function.
   Nothing says how it holds up on a large repository or a slow build.

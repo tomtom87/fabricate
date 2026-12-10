@@ -1,0 +1,154 @@
+# Example: the quickstart factory with Qwen Code (on a remote host over ssh) as the coder. Edit host and paths; the rest is examples/quickstart/fabricate.toml.
+# A single-host factory for the quickstart (docs/quickstart.md). Every path
+# is relative to this file. The coder, the reviewer and `gh` are the scripts
+# in tools/: a scripted stand-in for each, so nothing here needs a model, a
+# network or a GitHub account.
+
+[factory]
+name = "quickstart"
+state_root = "factory"          # events, lane state, work orders, packets
+
+[repo]
+forge = "github"
+owner = "demo"
+name = "demo"
+checkout = "checkout"           # the project Fabricate builds in
+
+[worktrees]
+root = "worktrees"              # one per ticket
+backend = "plain"               # plain `git worktree add`; no copy-on-write needed
+
+[tools]
+gh = "tools/gh"                 # a fake GitHub CLI: it logs, it opens nothing
+
+[readiness]
+require_ready = false           # the demo repo has no hooks or CI to check
+
+[grill]
+reviewer = ["tools/reviewer"]   # a fresh reviewer process each round (scripted)
+reviewer_name = "scripted-reviewer"
+
+[coder]
+command = ["examples/qwen-coder/remote-coder", "HOST", "--", "env", "QWEN_HOME=/home/USER/fabricate-qwen/home", "QWEN_CODER_CMD=/home/USER/outdoors-ops/qwen-code/qwen.sh", "QWEN_CODER_ARGS=--output-format json --max-wall-time 20m", "/home/USER/fabricate-qwen/qwen-coder"]
+test = ["sh", "{file}", "{test}"]
+max_attempts = 3
+
+[merge]
+remote = "origin"               # the local bare remote the setup script made
+base = "main"
+author_name = "Fabricate Bot"
+author_email = "bot@example.com"
+
+# Lanes: one per scarce resource. A lane with a stage is run by
+# `fabricated work <lane>`; one without waits for a person or outside tool.
+[[lanes]]
+name = "specs"
+slots = 1
+stage = "spec-lint"
+
+[[lanes]]
+name = "grill"
+slots = 1
+stage = "grill"
+
+[[lanes]]
+name = "coder"
+slots = 1
+stage = "code"
+
+[[lanes]]
+name = "gate"
+slots = 1
+stage = "gate"
+
+[[lanes]]
+name = "merge"
+slots = 1
+stage = "merge"
+
+[[lanes]]
+name = "plant-manager"
+slots = 1
+stage = "plant-manager"
+
+[[lanes]]
+name = "operator"               # you
+slots = 1
+
+# Routes: which event goes to which lane.
+[[routes]]
+kind = "spec.saved"
+lane = "specs"
+
+[[routes]]
+kind = "plan.saved"
+lane = "grill"
+
+[[routes]]
+kind = "plan.approved"
+lane = "coder"
+
+[[routes]]
+kind = "code.failed"
+lane = "coder"
+
+[[routes]]
+kind = "gate.failed"
+lane = "coder"
+
+[[routes]]
+kind = "pm.revise"
+lane = "coder"
+
+[[routes]]
+kind = "code.done"
+lane = "gate"
+
+[[routes]]
+kind = "gate.passed"
+lane = "merge"
+
+[[routes]]
+kind = "pr.*"
+lane = "plant-manager"
+
+[[routes]]
+kind = "gate.escalated"
+lane = "plant-manager"
+
+[[routes]]
+kind = "code.escalated"
+lane = "plant-manager"
+
+[[routes]]
+kind = "plan.escalated"
+lane = "plant-manager"
+
+# What lands with you.
+[[routes]]
+kind = "spec.linted"
+lane = "operator"
+
+[[routes]]
+kind = "spec.rejected"
+lane = "operator"
+
+[[routes]]
+kind = "plan.revise"
+lane = "operator"
+
+[[routes]]
+kind = "pm.review.requested"
+lane = "operator"
+
+[[routes]]
+kind = "pm.approved"
+lane = "operator"
+
+[[routes]]
+kind = "pm.respec"
+lane = "operator"
+
+[[routes]]
+kind = "gate.blocked"
+lane = "operator"

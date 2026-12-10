@@ -86,8 +86,10 @@ returns for re-spec, not a retry spiral".
 - **Committing, pushing and the pull request** are the merge hooks, a separate
   stage: [merge.md](merge.md). The coder leaves its work uncommitted in the
   worktree.
-- **A real coder adapter.** The flow uses a fake script; any CLI that reads
-  the brief on stdin and edits the working tree fits.
+- **A bundled coder adapter.** The flows use a fake script; any CLI that reads
+  the brief on stdin and edits the working tree fits. A Qwen Code wrapper and
+  an ssh wrapper are examples, and one real run is recorded in
+  [qwen-coder.md](qwen-coder.md).
 - **Reviewing code.** `code.done` routes to a review lane; a reviewer that
   emits `code.rejected` is configuration and a worker, not built in. (The
   merge hooks can also send `code.rejected` back, see merge.md.)
