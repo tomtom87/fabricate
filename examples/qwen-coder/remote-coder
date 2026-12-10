@@ -64,7 +64,8 @@ $ssh "$host" "cd $(q "$dir") && git init -q && printf '.fabricate/\n' >> .git/in
 #    that is set (WORKTREE and BRIEF point at the remote copy, never the
 #    local values).
 envvars=""
-for v in $(compgen -v 'FABRICATE_*'); do
+# compgen -v takes a plain prefix, not a glob.
+for v in $(compgen -v FABRICATE_); do
   case "$v" in
     FABRICATE_WORKTREE|FABRICATE_BRIEF) continue ;;
   esac

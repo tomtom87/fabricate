@@ -3,11 +3,14 @@
 # Run from the repo root:  bash examples/qwen-coder/test-remote.sh
 #
 # A fake ssh (a temp script that ignores HOST and runs the command with
-# bash -c locally, so the "remote" is a local temp dir) stands in for ssh
-# via REMOTE_CODER_SSH. The worktree is a linked worktree (git worktree add)
-# of a temp git repo. The fake CMD records its stdin and FABRICATE_PHASE into
-# check files in the remote dir, modifies one tracked file, creates one new
-# file, deletes one tracked file, and exits with $FAKE_RC.
+# bash -c locally in a scrubbed environment, so the "remote" is a local temp
+# dir like a real one: only variables put on the remote command line arrive)
+# stands in for ssh via REMOTE_CODER_SSH. The worktree is a linked worktree
+# (git worktree add) of a temp git repo. The fake CMD records its stdin and
+# FABRICATE_PHASE into check files in the remote dir, modifies one tracked
+# file, creates one new file, deletes one tracked file, and exits with
+# $FABRICATE_FAKE_RC (a FABRICATE_ variable, so it only arrives if the script
+# forwards it).
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -42,18 +45,21 @@ cat > "$fake_ssh" <<'EOF'
 # fake ssh: $1 is the host (ignored), $2 the remote command; run it locally.
 # Like real ssh, it reads its stdin and passes it on to bash -c for every
 # call, so a call that does not redirect stdin would swallow the brief.
+# Like real ssh, the remote command runs with a scrubbed environment (only
+# PATH and HOME survive), so only variables the caller puts on the remote
+# command line (env VAR=... cmd) reach it.
 # Dirs created by `mktemp -d` are recorded in $FAKE_SSH_MKTEMP so the test
 # can check they are cleaned up.
 in="$(mktemp)"
 cat > "$in"
 if [ "$2" = "mktemp -d" ]; then
-  d="$(bash -c "$2" < "$in")"
+  d="$(env -i PATH="$PATH" HOME="$HOME" bash -c "$2" < "$in")"
   printf '%s\n' "$d" >> "$FAKE_SSH_MKTEMP"
   rm -f "$in"
   printf '%s\n' "$d"
   exit 0
 fi
-bash -c "$2" < "$in"
+env -i PATH="$PATH" HOME="$HOME" bash -c "$2" < "$in"
 rc=$?
 rm -f "$in"
 exit "$rc"
@@ -87,7 +93,7 @@ printf '%s\n' "$FABRICATE_WORKTREE" > "$FABRICATE_WORKTREE/worktree.txt"
 printf 'changed\n' >> "$FABRICATE_WORKTREE/modify.txt"
 printf 'new\n' > "$FABRICATE_WORKTREE/newfile.txt"
 rm "$FABRICATE_WORKTREE/delete.txt"
-exit "$FAKE_RC"
+exit "${FABRICATE_FAKE_RC:-0}"
 EOF
 chmod +x "$fake_cmd"
 
@@ -95,7 +101,7 @@ brief="$tmp/brief.txt"
 printf 'Make add(2,3) return 5.\n' > "$brief"
 
 # --- run: CMD fails with 5, changes must still come back ----------------------
-FAKE_RC=5 \
+FABRICATE_FAKE_RC=5 \
   FAKE_SSH_MKTEMP="$mktemp_log" \
   REMOTE_CODER_SSH="$fake_ssh" \
   FABRICATE_PHASE=test FABRICATE_TICKET=T-1 FABRICATE_ATTEMPT=1 \
