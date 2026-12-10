@@ -204,6 +204,10 @@ pub enum Stage {
     Planner,
     /// `spec.saved` -> lint the spec -> `spec.linted` or `spec.rejected`.
     SpecLint,
+    /// `spec.linted` -> write a plan from the spec with the `[plan_writer]
+    /// command` and save a clean one to the checkout -> `plan.saved` or
+    /// `plan.write.escalated` when every attempt failed the checks.
+    PlanWriter,
     /// `plan.saved` -> grill the plan -> `plan.approved`, `plan.revise`,
     /// `plan.escalated`, `plan.oversized`, `plan.blocked` or
     /// `plan.reviewer.failed`.

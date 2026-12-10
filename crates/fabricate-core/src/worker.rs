@@ -414,7 +414,10 @@ pub fn run_stage(
                 std::fs::read_to_string(&p).map_err(|e| format!("cannot read spec {rel}: {e}"))?;
             let spec = crate::spec::Spec::parse(&text);
             let findings = crate::spec::lint(&spec, &cfg.specs.limits());
-            let payload = json!({ "spec": rel, "name": spec.name, "findings": findings });
+            let mut payload = json!({ "spec": rel, "name": spec.name, "findings": findings });
+            if let Some(ticket) = job.payload.get("ticket").and_then(|v| v.as_str()) {
+                payload["ticket"] = json!(ticket);
+            }
             Ok((
                 if findings.is_empty() {
                     "spec.linted"
@@ -423,6 +426,36 @@ pub fn run_stage(
                 },
                 payload,
             ))
+        }
+        Stage::PlanWriter => {
+            let spec = arg("spec")?;
+            let ticket = arg("ticket")?;
+            let outcome =
+                crate::planwriter::write_plan(cfg, &spec, &ticket).map_err(|e| e.to_string())?;
+            match outcome {
+                crate::planwriter::PlanWriterOutcome::Saved {
+                    plan,
+                    name,
+                    attempts,
+                } => Ok((
+                    "plan.saved",
+                    json!({
+                        "plan": plan,
+                        "name": name,
+                        "ticket": ticket,
+                        "attempts": attempts,
+                    }),
+                )),
+                crate::planwriter::PlanWriterOutcome::Escalated { attempts, findings } => Ok((
+                    "plan.write.escalated",
+                    json!({
+                        "ticket": ticket,
+                        "spec": spec,
+                        "attempts": attempts,
+                        "findings": findings,
+                    }),
+                )),
+            }
         }
         Stage::Grill => {
             let rel = arg("plan")?;
