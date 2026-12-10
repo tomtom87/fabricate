@@ -40,6 +40,16 @@ pub struct PullRequest {
     pub url: String,
 }
 
+/// An issue, as read from the forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    /// Label names; `gh` prints labels as `[{"name":...}]`.
+    pub labels: Vec<String>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ForgeError {
     /// The forge said no: the credential is missing, expired or lacks the
@@ -58,6 +68,13 @@ pub trait Forge {
     /// The open pull request from `head`, if there is one.
     fn find_open(&self, repo: &RepoRef, head: &str) -> Result<Option<PullRequest>, ForgeError>;
     fn open(&self, req: &PullRequestSpec) -> Result<PullRequest, ForgeError>;
+    /// Issue `number` in `repo`. Forges that cannot read issues keep the
+    /// default, which reports it.
+    fn issue(&self, _repo: &RepoRef, _number: u64) -> Result<Issue, ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot read issues".into(),
+        ))
+    }
 }
 
 /// The adapter for the configured `[repo] forge`.
@@ -204,6 +221,45 @@ impl Forge for GithubCli {
             url,
         })
     }
+
+    fn issue(&self, repo: &RepoRef, number: u64) -> Result<Issue, ForgeError> {
+        let out = self.run(&[
+            "issue",
+            "view",
+            &number.to_string(),
+            "--repo",
+            &slug(repo),
+            "--json",
+            "number,title,body,labels",
+        ])?;
+        let v = serde_json::from_str::<IssueView>(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh issue view` output: {e}")))?;
+        Ok(Issue {
+            number: v.number,
+            title: v.title,
+            body: v.body.unwrap_or_default(),
+            labels: v.labels.into_iter().map(|l| l.name).collect(),
+        })
+    }
+}
+
+/// The shape of `gh issue view --json number,title,body,labels`.
+#[derive(Deserialize)]
+struct IssueView {
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    title: String,
+    /// `null` when the issue has no body.
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Vec<Label>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
 }
 
 /// A forge that opens nothing. The hardware wizard's canary uses it to run

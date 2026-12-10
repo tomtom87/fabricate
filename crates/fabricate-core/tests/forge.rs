@@ -6,7 +6,9 @@ mod common;
 use common::script;
 
 use fabricate_core::config::Config;
-use fabricate_core::forge::{forge_for, ForgeError, PullRequest, PullRequestSpec, RepoRef};
+use fabricate_core::forge::{
+    forge_for, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
+};
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -231,6 +233,99 @@ fn another_gh_failure_is_a_plain_failure() {
     assert!(
         matches!(err, ForgeError::Failed(ref m) if m.contains("network is down")),
         "{err:?}"
+    );
+}
+
+#[test]
+fn github_reads_an_issue() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'issue view') echo '{{\"number\":12,\"title\":\"T-12: Fix the bug\",\"body\":\"the body\",\"labels\":[{{\"name\":\"bug\",\"id\":\"1\"}},{{\"name\":\"core\"}}]}}';; 'pr list') echo '[]';; esac"
+        ),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    let issue = f.issue(&spec().repo, 12).unwrap();
+    assert_eq!(
+        issue,
+        Issue {
+            number: 12,
+            title: "T-12: Fix the bug".into(),
+            body: "the body".into(),
+            labels: vec!["bug".into(), "core".into()],
+        }
+    );
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains("issue view 12 --repo o/n --json number,title,body,labels"),
+        "{log}"
+    );
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+#[test]
+fn github_issue_with_null_body_and_no_labels() {
+    let r = rig(
+        "github",
+        "case \"$1 $2\" in 'issue view') echo '{\"number\":5,\"title\":\"T-5: No body\",\"body\":null,\"labels\":[]}';; esac",
+        Some("t"),
+    );
+    let issue = forge_for(&r.cfg).unwrap().issue(&spec().repo, 5).unwrap();
+    assert_eq!(
+        issue,
+        Issue {
+            number: 5,
+            title: "T-5: No body".into(),
+            body: String::new(),
+            labels: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn github_issue_refused_is_refused() {
+    let r = rig(
+        "github",
+        "echo 'HTTP 403: Resource not accessible by personal access token' >&2; exit 1",
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .issue(&spec().repo, 9)
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+}
+
+/// A forge that does not read issues keeps the trait's default: it reports
+/// `Unsupported` without touching the forge at all.
+struct NoIssueForge;
+
+impl Forge for NoIssueForge {
+    fn name(&self) -> &str {
+        "no-issue"
+    }
+    fn find_open(&self, _: &RepoRef, _: &str) -> Result<Option<PullRequest>, ForgeError> {
+        Ok(None)
+    }
+    fn open(&self, _: &PullRequestSpec) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::Unsupported("no open".into()))
+    }
+}
+
+#[test]
+fn a_forge_that_does_not_read_issues_reports_unsupported() {
+    let err = NoIssueForge.issue(&spec().repo, 1).unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::Unsupported("this forge cannot read issues".into())
     );
 }
 
