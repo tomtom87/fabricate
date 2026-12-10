@@ -1,0 +1,75 @@
+# The forge webhook source
+
+`fabricated webhook` is a long-running process that takes signed GitHub
+webhook deliveries over HTTP and lands them in the inbox as `forge.*`
+events. From there the running daemon (or the next `fabricated drain`)
+routes them onto lanes like any other event. It takes no lock, so it runs
+next to the daemon.
+
+```toml
+[webhook]
+listen = "127.0.0.1:8787"   # default; loopback only
+secret = "webhook_secret"   # name of a [secrets.*] entry (required)
+path   = "/webhook"         # default
+
+[secrets.webhook_secret]
+env = "FABRICATE_WEBHOOK_SECRET"
+```
+
+On start it prints one JSON line
+`{"status":"listening","addr":"<actual addr>","path":"<path>"}` (so
+`127.0.0.1:0` works for tests) and then blocks in `accept()` until killed.
+Each connection is handled on its own thread. There are no timers, no
+timeouts and no polling (RULES §1).
+
+## What is accepted
+
+- Only `POST` to the configured path (a GET is 405, another path 404).
+- A `Content-Length` is required (411 without it); GitHub's
+  `application/x-www-form-urlencoded` form is not supported, use
+  `application/json`.
+- A body over 1 MiB is refused with 413 before it is read; an over-long
+  request or header line, or too many headers, is 431.
+- The `X-Hub-Signature-256` HMAC-SHA-256 of the raw body is checked in
+  constant time against the `[webhook] secret`. A missing or wrong
+  signature is 401 and nothing is written.
+- A signed body that is not JSON is 400.
+
+## What becomes an event
+
+| GitHub event / action | Inbox event |
+|---|---|
+| `issues`: `opened`, `reopened`, `closed`, `labeled` | `forge.issue.<action>` |
+| `pull_request`: `opened`, `reopened`, `synchronize` | `forge.pr.<action>` |
+| `pull_request`: `closed`, merged | `forge.pr.merged` |
+| `pull_request`: `closed`, not merged | `forge.pr.closed` |
+| `ping`, anything else | ignored: 204, nothing written |
+
+An accepted delivery is answered 202 with `{"event_id":"..."}`. The event
+payload carries `repo`, `number`, `title`, `labels`, `url`, `sender` and
+`delivery` (the `X-GitHub-Delivery` id); the source is `forge`. Nothing
+de-duplicates deliveries: a redelivery from GitHub is a second event.
+
+Route the `forge.*` kinds you care about:
+
+```toml
+[[routes]]
+kind = "forge.issue.opened"
+lane = "planner"
+```
+
+## Exposure
+
+The listener is plain HTTP and refuses any listen address that is not
+loopback (`fabricated: the webhook listens on loopback only; put a reverse
+proxy in front`). GitHub cannot reach a loopback port on its own: put a
+reverse proxy or a tunnel in front that terminates TLS, or use a hook
+relay. A connection that never finishes its request holds its thread, since
+there are no read timeouts by design; loopback and a proxy in front limit
+that.
+
+The secret and the signature are never printed in a response or a log line.
+
+Code: `crates/fabricate-core/src/hmac.rs`, `webhook.rs`,
+`webhook_server.rs`; the command is in `crates/fabricate-daemon/src/main.rs`.
+Flow: [F18](flow/F18-webhook.md).
