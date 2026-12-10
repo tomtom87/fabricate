@@ -31,6 +31,7 @@ pub mod spec;
 pub mod system1;
 pub mod tickets;
 pub mod webhook;
+pub mod webhook_server;
 pub mod wizard;
 pub mod worker;
 pub mod worktree;
