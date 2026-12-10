@@ -1,0 +1,166 @@
+//! The control channel (docs/PLAN.md M5): one JSON command per line in, one
+//! single-line JSON reply out. Commands only emit events into the inbox;
+//! dispatcher-owned kinds are refused. Temp dirs only.
+
+use fabricate_core::config::Config;
+use fabricate_core::control::handle_line;
+use fabricate_core::event::{TICKET_CLOSED, TICKET_OPENED};
+use fabricate_core::inbox::Inbox;
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn cfg(dir: &Path) -> Config {
+    Config::from_toml_str(&format!(
+        "[factory]\nname = \"control\"\nstate_root = \"{}\"\n",
+        dir.display()
+    ))
+    .unwrap()
+}
+
+fn reply(cfg: &Config, line: &str) -> Value {
+    let out = handle_line(cfg, line);
+    assert!(!out.is_empty(), "empty reply for {line:?}");
+    serde_json::from_str(&out).unwrap()
+}
+
+fn pending_tickets(dir: &Path) -> Vec<serde_json::Value> {
+    let inbox = Inbox::open(dir).unwrap();
+    inbox
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| inbox.read(&p).unwrap())
+        .map(|e| json!({ "id": e.id, "kind": e.kind, "source": e.source, "payload": e.payload }))
+        .collect()
+}
+
+#[test]
+fn emit_writes_the_event_and_replies_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    let line = json!({
+        "cmd": "emit",
+        "kind": "spec.saved",
+        "payload": { "spec": "001" },
+        "source": "control-test"
+    })
+    .to_string();
+    let r = reply(&cfg, &line);
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!("spec.saved"));
+    let event_id = r["event_id"].as_str().unwrap();
+    assert!(!event_id.is_empty());
+
+    let events = pending_tickets(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], json!(event_id));
+    assert_eq!(events[0]["kind"], json!("spec.saved"));
+    assert_eq!(events[0]["source"], json!("control-test"));
+    assert_eq!(events[0]["payload"], json!({ "spec": "001" }));
+
+    // No source, no payload: the source defaults to `control`, the payload
+    // to an empty object.
+    let line = json!({ "cmd": "emit", "kind": "ci.run.finished" }).to_string();
+    let r = reply(&cfg, &line);
+    assert_eq!(r["ok"], json!(true));
+    let events = pending_tickets(dir.path());
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["kind"], json!("ci.run.finished"));
+    assert_eq!(events[1]["source"], json!("control"));
+    assert_eq!(events[1]["payload"], json!({}));
+}
+
+#[test]
+fn open_and_close_emit_ticket_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    let r = reply(
+        &cfg,
+        &json!({ "cmd": "open", "ticket": "T-1", "base": "main" }).to_string(),
+    );
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!(TICKET_OPENED));
+
+    let r = reply(
+        &cfg,
+        &json!({ "cmd": "close", "ticket": "T-1" }).to_string(),
+    );
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!(TICKET_CLOSED));
+
+    let events = pending_tickets(dir.path());
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], json!(TICKET_OPENED));
+    assert_eq!(
+        events[0]["payload"],
+        json!({ "ticket": "T-1", "base": "main" })
+    );
+    assert_eq!(events[1]["kind"], json!(TICKET_CLOSED));
+    assert_eq!(events[1]["payload"], json!({ "ticket": "T-1" }));
+}
+
+#[test]
+fn an_invalid_ticket_name_is_an_error_and_emits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    for line in [
+        json!({ "cmd": "open", "ticket": "bad ticket!" }).to_string(),
+        json!({ "cmd": "open", "ticket": "../escape" }).to_string(),
+        json!({ "cmd": "close", "ticket": "trailing." }).to_string(),
+    ] {
+        let r = reply(&cfg, &line);
+        assert_eq!(r["ok"], json!(false), "{line}");
+        assert!(!r["error"].as_str().unwrap().is_empty(), "{line}");
+    }
+    assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn dispatcher_owned_kinds_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    for kind in [
+        "job.queued",
+        "job.claimed",
+        "job.finished",
+        "ticket.worktree.ready",
+        "ticket.worktree.removed",
+    ] {
+        let line = json!({ "cmd": "emit", "kind": kind }).to_string();
+        let r = reply(&cfg, &line);
+        assert_eq!(r["ok"], json!(false), "{kind}");
+        assert!(
+            r["error"].as_str().unwrap().contains("dispatcher-owned"),
+            "{kind}: {}",
+            r["error"]
+        );
+    }
+    assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn bad_json_unknown_cmd_and_missing_fields_are_errors_not_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    for line in [
+        "{not json",
+        "",
+        "{}",
+        r#"{"cmd":"teleport"}"#,
+        r#"{"cmd":"emit"}"#,
+        r#"{"cmd":"emit","kind":"spec.saved","payload":null,"source":5}"#,
+        r#"{"cmd":"open"}"#,
+        r#"{"cmd":"close"}"#,
+        r#"{"cmd":"emit","kind":"Bad Kind"}"#,
+    ] {
+        let r = reply(&cfg, line);
+        assert_eq!(r["ok"], json!(false), "{line:?}");
+        assert!(r["error"].is_string(), "{line:?}");
+    }
+    assert!(pending_tickets(dir.path()).is_empty());
+}

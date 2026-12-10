@@ -5,6 +5,7 @@ pub mod atomic;
 pub mod bench;
 pub mod coder;
 pub mod config;
+pub mod control;
 pub mod dispatcher;
 pub mod event;
 pub mod forge;
