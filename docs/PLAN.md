@@ -306,7 +306,7 @@ is on [proven.md](proven.md).
 | M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
-| M5 | Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md) | a real model as the planner; a real reviewer; reading issues from a real forge (run only against fakes); the webhook source |
+| M5 | Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md); one issue end to end with real Qwen ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)) | one issue only (#4, 2026-12-11): real Qwen as planner, plan writer and grill reviewer, and real `gh` read the issue, but the pull request was answered by a fake `gh` and the remote was a local bare repository; spec and plan each needed two attempts; the webhook source is built ([F18](flow/F18-webhook.md)) but has had no real GitHub delivery and is not shown starting the issue source (the planner reads `issue.fetched`) |
 | M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
 | M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
 | M8 | Floor view | **Not started** | | M2 |
@@ -398,9 +398,18 @@ data, wiring as its own tiny spec, no timers); plan grill (static checks
 against the checkout, size budget, a fresh reviewer process per round,
 revise in place with objections kept in the plan and `state/plans/`,
 escalation after two failed rounds, blocked until a re-spec); stages run on
-`job.claimed`. Not built: a planner that writes specs and plans, committing
-the history (M6 harness and steward), a forge issue source, and a real
-reviewer wired in (it is configuration; the flow uses a fake).
+`job.claimed`. Added 2026-12-10: a forge issue source (`fabricated issue`) and
+a planner stage ([F16](flow/F16-planner.md)), then a plan writer
+([F17](flow/F17-plan-writer.md)). On 2026-12-11 one issue (#4) went from the
+forge to a pull request with real Qwen as planner, plan writer, grill reviewer
+and coder, and real `gh` read the issue
+([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)).
+Limits of that run: one issue, one model; the pull request was answered by a
+fake `gh` and the remote was a local bare repository. Not built: committing the
+grill history (M6 harness and steward). Not shown: the webhook source
+([F18](flow/F18-webhook.md)) starting an issue (it has had no real GitHub
+delivery, and the planner stage reads `issue.fetched`, not
+`forge.issue.*`).
 
 **M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
 hooks, merge hooks. A failed spec check returns for re-spec, not a retry
