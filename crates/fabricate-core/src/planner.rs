@@ -1,0 +1,225 @@
+//! The spec planner (docs/specs.md): any command that turns an issue into
+//! a spec. Fabricate binds to no vendor.
+//!
+//! `plan_spec` runs the `[planner] command` in the repo checkout with the
+//! prompt on stdin: the issue, the spec format, and — on a retry — the
+//! previous output and the lint findings under `## Fix these`, so the
+//! planner revises its own spec in place and never starts over. What the
+//! command prints is linted with the `[specs] limits` (timers included);
+//! a clean spec is saved to `<checkout>/<[specs] dir>/<name>.md` and an
+//! existing file is never overwritten. When `max_attempts` (default 2) run
+//! out, nothing is written and the findings escalate.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::atomic::write_bytes_atomic;
+use crate::config::Config;
+use crate::spec::{lint, Spec};
+
+/// The spec format the prompt hands to the planner: the template from
+/// docs/specs.md "Spec format" and the key limits in one paragraph.
+pub const SPEC_FORMAT: &str = "\
+## Spec format
+
+```markdown
+# close-ticket: Remove a ticket's worktree when it closes
+Behaviour: a `ticket.closed` event removes the ticket's worktree.
+Wiring: the `ticket.closed` route, owned by this spec
+Kind: wiring            (optional: only for a wiring spec)
+Depends: none           (or: open-ticket, probe-git)
+Files:
+- src/worktree.rs
+- src/close.rs (new)
+- tests/tickets.rs
+Guard: tests/worktree.rs
+
+## Tests
+Acceptance: tests/tickets.rs::closing_removes_the_worktree
+New: tests/tickets.rs::closing_removes_the_worktree
+Update: none
+```
+
+One behaviour per spec, with exactly one `Acceptance: file::test` that
+fails first. At most 2 code files and 7 listed files (guard tests not
+counted); a `Kind: wiring` spec is at most 1 code file and 3 listed files.
+The factory is event-driven: no timers, no sleeps, no polling (RULES.md
+§1, §5).
+";
+
+/// What planning an issue came out to.
+#[derive(Debug, PartialEq)]
+pub enum PlannerOutcome {
+    /// The spec passed the lint and was saved.
+    Saved {
+        /// The spec file, relative to the checkout.
+        spec: String,
+        name: String,
+        attempts: u32,
+    },
+    /// Every attempt failed the lint; nothing was written.
+    Escalated {
+        attempts: u32,
+        /// The findings of each attempt, in order, as `<rule>: <message>`.
+        findings: Vec<Vec<String>>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlannerError {
+    #[error("no [planner] command is configured")]
+    NoCommand,
+    #[error("spec `{0}` already exists")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("cannot read issue {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+struct Run {
+    ok: bool,
+    code: Option<i32>,
+    stdout: String,
+}
+
+/// Run the planner command in `dir` with `stdin` on its stdin.
+fn run(cmd: &[String], dir: &Path, stdin: &str) -> Result<Run, PlannerError> {
+    let Some((prog, args)) = cmd.split_first() else {
+        return Err(PlannerError::Failed("empty command".into()));
+    };
+    let mut c = Command::new(prog);
+    c.args(args)
+        .current_dir(dir)
+        .env("FABRICATE_PLANNER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c
+        .spawn()
+        .map_err(|e| PlannerError::Failed(format!("cannot run `{prog}`: {e}")))?;
+    // Feed stdin from a thread so a chatty child cannot deadlock us.
+    let feeder = child.stdin.take().map(|mut w| {
+        let input = stdin.to_owned();
+        std::thread::spawn(move || {
+            let _ = w.write_all(input.as_bytes());
+        })
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| PlannerError::Failed(format!("`{prog}` failed: {e}")))?;
+    if let Some(f) = feeder {
+        let _ = f.join();
+    }
+    Ok(Run {
+        ok: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+    })
+}
+
+/// Strip a wrapping ``` fence, if the output has one.
+fn strip_fence(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() >= 2
+        && lines.first().is_some_and(|l| l.trim().starts_with("```"))
+        && lines.last().is_some_and(|l| l.trim() == "```")
+    {
+        lines[1..lines.len() - 1].join("\n")
+    } else {
+        text.trim().to_owned()
+    }
+}
+
+/// The first prompt: the issue and the spec format.
+fn first_prompt(issue: &str) -> String {
+    format!("{issue}\n\n{SPEC_FORMAT}\n")
+}
+
+/// The retry prompt: the first prompt, plus the previous output and the
+/// findings under `## Fix these`. The previous attempt is never discarded.
+fn retry_prompt(issue: &str, previous: &str, findings: &[String]) -> String {
+    let mut p = format!("{issue}\n\n{SPEC_FORMAT}\n\n## Fix these\n\n{previous}\n\n");
+    for f in findings {
+        p.push_str(&format!("- {f}\n"));
+    }
+    p
+}
+
+/// Turn `issue_file` into a spec: run the `[planner] command`, lint what it
+/// prints, retry with the findings, and save a clean spec.
+pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, PlannerError> {
+    let cmd = cfg.planner.command.clone();
+    if cmd.is_empty() {
+        return Err(PlannerError::NoCommand);
+    }
+    let checkout = cfg
+        .repo
+        .as_ref()
+        .and_then(|r| r.checkout.as_deref())
+        .ok_or_else(|| PlannerError::Failed("no [repo] checkout is configured".into()))?;
+    let issue = fs::read_to_string(issue_file).map_err(|source| PlannerError::Io {
+        path: issue_file.to_path_buf(),
+        source,
+    })?;
+    let limits = cfg.specs.limits();
+    let specs_dir = cfg.specs.dir();
+    let max = cfg.planner.max_attempts();
+
+    let mut prompt = first_prompt(&issue);
+    let mut findings = Vec::new();
+    for attempt in 1..=max {
+        let run = run(&cmd, checkout, &prompt)?;
+        let text = strip_fence(&run.stdout);
+        if !run.ok || text.is_empty() {
+            let f = format!(
+                "planner: planner printed nothing / exited {}",
+                run.code.unwrap_or(-1)
+            );
+            findings.push(vec![f.clone()]);
+            prompt = retry_prompt(&issue, &run.stdout, &[f]);
+            continue;
+        }
+        let spec = Spec::parse(&text);
+        let bad = lint(&spec, &limits);
+        if bad.is_empty() {
+            // The `title` rule guarantees a name when the lint is clean.
+            let name = spec.name.expect("a clean spec has a name");
+            let rel = specs_dir
+                .join(format!("{name}.md"))
+                .to_string_lossy()
+                .into_owned();
+            let path = checkout.join(&rel);
+            if path.exists() {
+                return Err(PlannerError::AlreadyExists(rel));
+            }
+            fs::create_dir_all(path.parent().unwrap()).map_err(|source| PlannerError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            write_bytes_atomic(&path, text.as_bytes())
+                .map_err(|source| PlannerError::Io { path, source })?;
+            return Ok(PlannerOutcome::Saved {
+                spec: rel,
+                name,
+                attempts: attempt,
+            });
+        }
+        let lines: Vec<String> = bad
+            .iter()
+            .map(|f| format!("{}: {}", f.rule, f.message))
+            .collect();
+        findings.push(lines.clone());
+        prompt = retry_prompt(&issue, &text, &lines);
+    }
+    Ok(PlannerOutcome::Escalated {
+        attempts: max,
+        findings,
+    })
+}

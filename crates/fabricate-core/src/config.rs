@@ -51,6 +51,8 @@ pub struct Config {
     #[serde(default)]
     pub coder: CoderConfig,
     #[serde(default)]
+    pub planner: PlannerConfig,
+    #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
     pub merge: MergeConfig,
@@ -363,11 +365,12 @@ impl Config {
             abs(t);
         }
         self.tools.resolve(base);
-        // A reviewer or coder given as a relative path (not a bare name on
-        // PATH).
+        // A reviewer, coder or planner given as a relative path (not a
+        // bare name on PATH).
         for cmd in [
             self.grill.reviewer.first_mut(),
             self.coder.command.first_mut(),
+            self.planner.command.first_mut(),
         ]
         .into_iter()
         .flatten()
@@ -431,6 +434,28 @@ pub struct CoderConfig {
 }
 
 impl CoderConfig {
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts.unwrap_or(2).max(1)
+    }
+}
+
+/// The spec planner (docs/specs.md): the command that turns an issue into
+/// a spec. It is any CLI: Fabricate binds to no vendor.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannerConfig {
+    /// The planner command and its arguments. It runs in the repo
+    /// checkout, reads the prompt on stdin, prints a spec as markdown on
+    /// stdout, and is told it is the planner in `FABRICATE_PLANNER`.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Failed attempts before the planner escalates with its findings.
+    /// Default 2, the same budget as the grill and the coder.
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+}
+
+impl PlannerConfig {
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts.unwrap_or(2).max(1)
     }
