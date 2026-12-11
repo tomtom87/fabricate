@@ -611,3 +611,51 @@ fn f20_reopened_and_labeled_deliveries_are_not_routed_to_the_source() {
     assert!(find_event(r.dir.path(), "issue.fetched").is_none());
     assert_eq!(r.gh_issue_view_count(), 0);
 }
+
+#[test]
+fn f20_a_running_daemon_carries_a_delivery_to_spec_saved() {
+    let r = rig(GH, GOOD_PLANNER);
+    let d = Running::start(&r.cfg);
+    d.next_where(&|l| l["status"] == "ready");
+    let mut workers = Vec::new();
+    for lane in ["issue-source", "planner"] {
+        let w = Running::start_with(&r.cfg, &["work", lane]);
+        w.next_where(&|l| l["status"] == "working");
+        workers.push(w);
+    }
+    let (_wh, addr) = start_webhook(&r.cfg);
+
+    // A signed `issues`/`opened` delivery for issue 1 in demo/demo. From
+    // here on nothing is driven by hand: the daemon and the two live
+    // workers react to filesystem events only.
+    let body = issue_body("demo/demo", "opened");
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some("11111111-2222-3333-4444-555555555555"),
+    );
+    assert_eq!(status_of(&response), 202);
+
+    // The issue source fetches the issue and opens the ticket.
+    let fetched = workers[0].next_where(&|l| l["outcome"] == "stage");
+    assert_eq!(fetched["result"], "issue.fetched");
+    assert_eq!(fetched["detail"]["ticket"], "GH-1");
+
+    // The planner plans it into a spec.
+    let saved = workers[1].next_where(&|l| l["outcome"] == "stage");
+    assert_eq!(saved["result"], "spec.saved");
+    assert_eq!(saved["detail"]["ticket"], "GH-1");
+
+    // The daemon carried spec.saved to the specs lane.
+    d.next_where(&|l| l["outcome"] == "routed" && l["lane"] == "specs");
+
+    // The ticket's worktree exists, the issue file is in the state root,
+    // and the forge was called exactly once.
+    let wt = r.dir.path().join("wt/GH-1");
+    assert!(wt.is_dir(), "{}", wt.display());
+    let file = r.dir.path().join("root/issues/1.md");
+    assert!(file.is_file(), "{}", file.display());
+    assert_eq!(r.gh_issue_view_count(), 1);
+}
