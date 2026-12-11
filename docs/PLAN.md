@@ -412,7 +412,11 @@ grill history (M6 harness and steward). Added 2026-12-11: an `issue-source` stag
 routed to it becomes the issue file, `ticket.opened` and `issue.fetched`, which
 the planner stage reads ([F20](flow/F20-issue-webhook.md)). That flow uses
 signed POSTs from the test, a fake `gh` and a scripted planner; a real GitHub
-delivery through it is not shown.
+delivery through it is not shown. One F20 test runs it with a live daemon: a
+real `fabricated run`, live `work issue-source` and `work planner` processes and
+the webhook listener carry one signed delivery to `spec.saved` on filesystem
+events alone (no drain by hand). The stages run in their own `work` processes,
+not inside the daemon.
 
 **M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
 hooks, merge hooks. A failed spec check returns for re-spec, not a retry

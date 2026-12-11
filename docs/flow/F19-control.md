@@ -19,5 +19,5 @@ client closed the connection. Qwen Code found it and made the writes
 unbuffered.
 
 Not shown: a non-Unix platform, a running daemon reacting on its own (the
-test drains by hand), many clients at once, a client that never sends a
+test drains by hand; no live-daemon test covers a control command), many clients at once, a client that never sends a
 newline.

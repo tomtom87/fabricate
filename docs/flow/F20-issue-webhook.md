@@ -41,10 +41,25 @@ file `<state_root>/issues/<n>.md`, `ticket.opened` for `GH-<n>`, and the
    events, and for the file plus `ticket.opened` from `fabricated open GH-1`.
    A second delivery after completion is `issue.skipped`, `already-fetched`.
 
+9. A running daemon (spec s9, added 2026-12-11). The test
+   `f20_a_running_daemon_carries_a_delivery_to_spec_saved` starts a real
+   `fabricated run`, a live `fabricated work issue-source` and a live
+   `fabricated work planner`, and the `fabricated webhook` listener, then POSTs
+   one signed delivery. After that nothing is driven by hand (no `drain`, no
+   `work --drain`): the daemon and the two workers react to filesystem events
+   only. The issue-source worker reports `issue.fetched` for `GH-1`, the
+   planner worker reports `spec.saved` for `GH-1`, the daemon prints `routed`
+   for the specs lane, `wt/GH-1` and `root/issues/1.md` exist and the fake
+   `gh` saw one `issue view`. The daemon does not run the stages itself: it
+   routes and makes worktrees, each lane's stage runs in its own `work`
+   process, and the webhook is its own process too.
+
 Not shown: a real GitHub delivery (the POSTs are signed by the test, not sent
 by GitHub), a real `gh` reading the issue, a real model as the planner, a
-running daemon reacting on its own (the test drains and works by hand). The
-specs lane is routed from `spec.saved` but is not worked in this test. The
+daemon, workers and listener kept up for days (the live test runs for a
+fraction of a second). The tests in items 1 to 8 still drain and work by hand.
+The specs lane is routed from `spec.saved` but its stage is not worked in this
+test. The
 crash windows are shown by writing their leftovers by hand (the issue file,
 or the file plus `ticket.opened`), not by killing a process mid-run. The
 completion happens when a *new* issue-source job for the issue runs (a new

@@ -121,4 +121,6 @@ Code: `crates/fabricate-core/src/hmac.rs`, `webhook.rs`,
 `webhook_server.rs`; the command is in `crates/fabricate-daemon/src/main.rs`.
 Flow: [F18](flow/F18-webhook.md). The issue-source stage is shown in
 [F20](flow/F20-issue-webhook.md): signed POSTs from the test to the loopback
-listener, with a fake `gh` and a scripted planner, not a real GitHub delivery.
+listener, with a fake `gh` and a scripted planner, not a real GitHub delivery. One F20 test
+keeps a live `fabricated run` daemon and live `work` processes up, so the delivery
+reaches `spec.saved` with no drain by hand.

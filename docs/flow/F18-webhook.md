@@ -19,6 +19,7 @@ Qwen Code from a spec on 2026-12-11.
    address that is not loopback is refused.
 
 Not shown: a real GitHub delivery, TLS or a reverse proxy, a running daemon
-reacting on its own (the test drains by hand). The de-dup writes the event
+reacting on its own (this test drains by hand; the live daemon carrying a
+webhook delivery on is shown in [F20](F20-issue-webhook.md), item 9). The de-dup writes the event
 before it records the id, so a crash between the two can still duplicate one
 event; that window is not tested.
