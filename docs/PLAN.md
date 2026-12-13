@@ -358,6 +358,12 @@ Added 2026-12-13: local-only metrics and an event log tail ([metrics.md](metrics
 read-only `metrics` control command summarise the inbox audit trail (kinds, lane
 claims and durations, gate and code outcomes, rejected count) on request, with no
 lock, network, telemetry or timers. Durations use the display-only `emitted_at_ms`.
+Added 2026-12-13: MCP-first control ([mcp.md](mcp.md)): `fabricated mcp` is a stdio-only
+JSON-RPC 2.0 Model Context Protocol server (no listener, timers or new dependencies) with six
+tools: `factory_status`, `get_metrics`, `tail_logs`, `emit_event`, `open_ticket` and
+`close_ticket`. Reads reuse the `state`/metrics code; changes go over the existing control socket,
+so its invariants stay the single source of truth. Claude Code, Claude Desktop, Cursor, Qwen Code
+CLI, OpenCode and Grok can therefore drive the factory with no bespoke chat client.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
