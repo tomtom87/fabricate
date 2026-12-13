@@ -336,12 +336,15 @@ fn close(cfg: &Config, args: &[String]) -> Res<()> {
 /// Fetch one issue from the configured `[repo]` forge into
 /// `<state_root>/issues/<number>.md` through
 /// [`fabricate_core::issue_source::fetch_issue_file`] — the same fetch a
-/// webhook-started issue uses, so both write the identical file — announce
-/// it with `issue.fetched`, and open the ticket with `ticket.opened` (the
-/// same event `open` emits) right after, so the fetched issue gets its
-/// worktree on the next drain. `--no-open` keeps the old behaviour: only
-/// `issue.fetched`. The ticket name is checked the way `open` checks it,
-/// and a forge error writes and emits nothing.
+/// webhook-started issue uses, so both write the identical file — and
+/// announce it with the shared
+/// [`fabricate_core::issue_source::open_and_announce`]: the ticket is
+/// opened with `ticket.opened` (the same event `open` emits) first, and
+/// `issue.fetched` is emitted last, so the fetched issue gets its worktree
+/// on the next drain and a crash in between can be re-run safely.
+/// `--no-open` keeps the old behaviour: only `issue.fetched`. The ticket
+/// name is checked the way `open` checks it, and a forge error writes and
+/// emits nothing.
 fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     let (number, flags) = args.split_first().ok_or(USAGE)?;
     let mut ticket: Option<&str> = None;
@@ -362,23 +365,20 @@ fn issue(cfg: &Config, args: &[String]) -> Res<()> {
     // The same ticket-name check `open` uses, before anything is written.
     fabricate_core::worktree::ticket_branch(ticket)?;
     let (file, title) = fabricate_core::issue_source::fetch_issue_file(cfg, number, ticket)?;
-    let event = Event::issue_fetched(ticket, number, &title, &file);
     let inbox = Inbox::open(&cfg.factory.state_root)?;
-    inbox.emit(&event)?;
-    // Right after `issue.fetched`, so the fetched issue gets its worktree
-    // on the next drain, the way `open` gives one to a ticket.
-    let opened = if open {
-        inbox.emit(&Event::ticket_opened(ticket, None))?;
-        true
-    } else {
-        false
-    };
+    // `ticket.opened` first, `issue.fetched` last, so a crash in between
+    // can be re-run: the replayed `ticket.opened` is a no-op and the
+    // re-run adds the missing `issue.fetched` only.
+    let ev = fabricate_core::issue_source::open_and_announce(
+        &inbox, ticket, number, &title, &file, open,
+    )?;
+    inbox.emit(&ev)?;
     print(&json!({
-        "event_id": event.id,
-        "kind": event.kind,
+        "event_id": ev.id,
+        "kind": ev.kind,
         "file": file,
         "ticket": ticket,
-        "opened": opened
+        "opened": open
     }))
 }
 

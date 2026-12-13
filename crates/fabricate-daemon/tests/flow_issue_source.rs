@@ -1,11 +1,12 @@
 #![cfg(unix)]
 //! Flow: `fabricated issue <number> [--ticket T]` reads one issue from the
 //! configured `[repo]` forge, writes it to `<state_root>/issues/<number>.md`,
-//! announces it with `issue.fetched`, and opens the ticket with
-//! `ticket.opened` right after, so the next drain gives it a worktree;
-//! `--no-open` keeps the old behaviour of only announcing. A fake `gh`
-//! stands in for GitHub; a forge failure or a bad ticket name writes and
-//! emits nothing. No real forge is ever contacted.
+//! opens the ticket with `ticket.opened`, and announces it with
+//! `issue.fetched` last, so the next drain gives the ticket a worktree and
+//! a crash in between can be re-run safely; `--no-open` keeps the old
+//! behaviour of only announcing. A fake `gh` stands in for GitHub; a forge
+//! failure or a bad ticket name writes and emits nothing. No real forge is
+//! ever contacted.
 
 mod common;
 
@@ -119,7 +120,14 @@ fn issue_fetch_writes_the_file_and_emits_the_event() {
     );
     let events = r.events();
     assert_eq!(events.len(), 2);
-    let ev = &events[0];
+    // The ticket is opened first, the way `open` would do it, so the next
+    // drain gives the fetched issue its worktree.
+    let opened = &events[0];
+    assert_eq!(opened["kind"], "ticket.opened");
+    assert_eq!(opened["source"], "cli");
+    assert_eq!(opened["payload"]["ticket"], "GH-1");
+    // The announce ends with the issue.fetched the planner lane picks up.
+    let ev = &events[1];
     assert_eq!(ev["id"], v["event_id"]);
     assert_eq!(ev["kind"], "issue.fetched");
     assert_eq!(ev["source"], "cli");
@@ -127,11 +135,19 @@ fn issue_fetch_writes_the_file_and_emits_the_event() {
     assert_eq!(ev["payload"]["issue"], 1);
     assert_eq!(ev["payload"]["title"], "Add two numbers");
     assert_eq!(ev["payload"]["file"], file.to_str().unwrap());
-    // Right after it, the ticket is opened, the way `open` would do it.
-    let opened = &events[1];
-    assert_eq!(opened["kind"], "ticket.opened");
-    assert_eq!(opened["source"], "cli");
-    assert_eq!(opened["payload"]["ticket"], "GH-1");
+}
+
+#[test]
+fn issue_fetch_emits_ticket_opened_before_issue_fetched() {
+    let r = rig(GH);
+    run(&r.cfg, &["issue", "1"]);
+    let events = r.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "ticket.opened");
+    assert_eq!(events[0]["payload"]["ticket"], "GH-1");
+    assert_eq!(events[1]["kind"], "issue.fetched");
+    assert_eq!(events[1]["payload"]["ticket"], "GH-1");
+    assert_eq!(events[1]["payload"]["issue"], 1);
 }
 
 #[test]
@@ -148,13 +164,13 @@ fn issue_fetch_default_and_explicit_ticket_names() {
     assert!(text.contains("Ticket: T-9\n"), "{text}");
     let events = r.events();
     assert_eq!(events.len(), 4);
-    assert_eq!(events[0]["kind"], "issue.fetched");
+    assert_eq!(events[0]["kind"], "ticket.opened");
     assert_eq!(events[0]["payload"]["ticket"], "GH-1");
-    assert_eq!(events[1]["kind"], "ticket.opened");
+    assert_eq!(events[1]["kind"], "issue.fetched");
     assert_eq!(events[1]["payload"]["ticket"], "GH-1");
-    assert_eq!(events[2]["kind"], "issue.fetched");
+    assert_eq!(events[2]["kind"], "ticket.opened");
     assert_eq!(events[2]["payload"]["ticket"], "T-9");
-    assert_eq!(events[3]["kind"], "ticket.opened");
+    assert_eq!(events[3]["kind"], "issue.fetched");
     assert_eq!(events[3]["payload"]["ticket"], "T-9");
 }
 
@@ -197,6 +213,49 @@ fn issue_fetch_no_open_leaves_the_ticket_closed() {
     let out = run(&r.cfg, &["drain"]);
     assert!(!out.contains("ticket_opened"), "{out}");
     assert!(!r.worktree("GH-1").exists());
+}
+
+#[test]
+fn issue_fetch_rerun_after_a_ticket_only_crash_completes_once() {
+    let r = rig(GH);
+    // A crash left the announce half done: the ticket was opened, but the
+    // issue file and the issue.fetched never made it.
+    run(&r.cfg, &["open", "GH-1"]);
+
+    // Re-running the fetch completes the announce.
+    let v = json(&run(&r.cfg, &["issue", "1"]));
+    assert_eq!(v["kind"], "issue.fetched");
+    assert_eq!(v["opened"], true);
+    assert!(r.issue_file("1").is_file());
+
+    // The inbox has exactly one issue.fetched: the re-run completed the
+    // announce, it did not re-announce it.
+    let events = r.events();
+    let fetched: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "issue.fetched")
+        .collect();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0]["payload"]["ticket"], "GH-1");
+    assert_eq!(fetched[0]["payload"]["issue"], 1);
+
+    // The drain gives the ticket its worktree. The second ticket.opened is
+    // a harmless replay: it is not an error.
+    let out = run(&r.cfg, &["drain"]);
+    let lines: Vec<serde_json::Value> = out.lines().map(json).collect();
+    let opened: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|l| l["outcome"] == "ticket_opened" && l["ticket"] == "GH-1")
+        .collect();
+    assert!(!opened.is_empty(), "no ticket_opened for GH-1 in:\n{out}");
+    assert!(
+        !lines.iter().any(
+            |l| l["outcome"] == "rejected" && l["reason"].to_string().contains("ticket.opened")
+        ),
+        "a ticket.opened was rejected in:\n{out}"
+    );
+    let wt = r.worktree("GH-1");
+    assert!(wt.is_dir(), "{}", wt.display());
 }
 
 #[test]

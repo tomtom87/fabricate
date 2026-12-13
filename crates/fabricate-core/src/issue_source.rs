@@ -1,7 +1,7 @@
 //! Fetching one issue into the state root, shared by `fabricated issue` and
 //! the webhook-started fetch, so both write the identical file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -37,6 +37,29 @@ pub fn fetch_issue_file(
     );
     write_bytes_atomic(&file, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok((file, got.title))
+}
+
+/// Announce a fetched issue in the crash-safe order: emit
+/// `ticket.opened` first (when `open` is true), and return the
+/// `issue.fetched` event WITHOUT emitting it — the caller emits it, so it
+/// is the last event of the announce and its commit marker. A crash in
+/// between leaves at most a `ticket.opened` (harmless: the dispatcher
+/// treats a replayed `ticket.opened` as `created=false`), and a re-run
+/// completes with exactly one `issue.fetched`.
+pub fn open_and_announce(
+    inbox: &Inbox,
+    ticket: &str,
+    number: u64,
+    title: &str,
+    file: &Path,
+    open: bool,
+) -> Result<Event, String> {
+    if open {
+        inbox
+            .emit(&Event::ticket_opened(ticket, None))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Event::issue_fetched(ticket, number, title, file))
 }
 
 /// The `issue-source` stage: turn a `forge.issue.opened` delivery into what
@@ -103,24 +126,18 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value
             .to_owned();
         // The ticket may already be open (the crash came after it): then the
         // missing piece is the `issue.fetched` alone.
-        if !inbox_has(&inbox, "ticket.opened", "ticket", &json!(ticket)) {
-            inbox
-                .emit(&Event::ticket_opened(&ticket, None))
-                .map_err(|e| e.to_string())?;
-        }
-        let event = Event::issue_fetched(&ticket, number, &title, &file);
+        let open = !inbox_has(&inbox, "ticket.opened", "ticket", &json!(ticket));
+        let event = open_and_announce(&inbox, &ticket, number, &title, &file, open)?;
         return Ok(("issue.fetched", event.payload));
     }
 
     let ticket = format!("GH-{number}");
     let (file, title) = fetch_issue_file(cfg, number, &ticket)?;
-    // Right after the fetch, the way `fabricated issue` opens it, so the
-    // next drain gives the ticket its worktree.
+    // The way `fabricated issue` announces it: `ticket.opened` first, and
+    // the `issue.fetched` this run returns last, so the next drain gives
+    // the ticket its worktree.
     let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
-    inbox
-        .emit(&Event::ticket_opened(&ticket, None))
-        .map_err(|e| e.to_string())?;
-    let event = Event::issue_fetched(&ticket, number, &title, &file);
+    let event = open_and_announce(&inbox, &ticket, number, &title, &file, true)?;
     Ok(("issue.fetched", event.payload))
 }
 

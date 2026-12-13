@@ -11,7 +11,8 @@ use common::script;
 use std::path::PathBuf;
 
 use fabricate_core::config::Config;
-use fabricate_core::issue_source::fetch_issue_file;
+use fabricate_core::inbox::Inbox;
+use fabricate_core::issue_source::{fetch_issue_file, open_and_announce};
 
 /// The fake GitHub: answers `issue view` with one issue.
 const GH: &str = r#"
@@ -123,4 +124,40 @@ fn fetch_issue_file_needs_a_repo() {
     let err = fetch_issue_file(&r.cfg, 1, "GH-1").unwrap_err();
     assert_eq!(err, "no [repo] is configured");
     assert!(!r.state_root.join("issues").exists(), "nothing is written");
+}
+
+#[test]
+fn open_and_announce_emits_ticket_opened_and_returns_issue_fetched() {
+    let r = rig(GH);
+    let file = r.state_root.join("issues/1.md");
+    let inbox = Inbox::open(&r.state_root).unwrap();
+    let ev = open_and_announce(&inbox, "GH-1", 1, "Add two numbers", &file, true).unwrap();
+    // The announce ends with the issue.fetched: it is returned, not emitted.
+    assert_eq!(ev.kind, "issue.fetched");
+    assert_eq!(ev.payload["ticket"], "GH-1");
+    assert_eq!(ev.payload["issue"], 1);
+    assert_eq!(ev.payload["title"], "Add two numbers");
+    assert_eq!(ev.payload["file"], file.to_str().unwrap());
+    // The inbox holds the ticket.opened, emitted first.
+    let pending = inbox.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    let opened = inbox.read(&pending[0]).unwrap();
+    assert_eq!(opened.kind, "ticket.opened");
+    assert_eq!(opened.payload["ticket"], "GH-1");
+    // The caller emits the issue.fetched last.
+    inbox.emit(&ev).unwrap();
+    let pending = inbox.pending().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(inbox.read(&pending[0]).unwrap().kind, "ticket.opened");
+    assert_eq!(inbox.read(&pending[1]).unwrap().kind, "issue.fetched");
+}
+
+#[test]
+fn open_and_announce_without_open_emits_nothing() {
+    let r = rig(GH);
+    let file = r.state_root.join("issues/1.md");
+    let inbox = Inbox::open(&r.state_root).unwrap();
+    let ev = open_and_announce(&inbox, "GH-1", 1, "Add two numbers", &file, false).unwrap();
+    assert_eq!(ev.kind, "issue.fetched");
+    assert!(inbox.pending().unwrap().is_empty(), "nothing is emitted");
 }
