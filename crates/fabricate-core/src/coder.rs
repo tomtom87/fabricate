@@ -400,15 +400,25 @@ pub(crate) fn test_command(template: &[String], file: &str, test: &str) -> Vec<S
         .collect()
 }
 
+/// A failure's kept output, fenced, skipped when blank.
+fn tail_fenced(s: &mut String, tail: Option<&str>) {
+    if let Some(t) = tail.filter(|t| !t.trim().is_empty()) {
+        s.push_str(&format!("```\n{}\n```\n", t.trim_end()));
+    }
+}
+
 fn previous(record: &CodeRecord) -> String {
     let mut s = String::new();
     for a in record.failures() {
         match a.result.as_str() {
-            "code.rejected" if a.stage.as_deref() == Some("gate") => s.push_str(&format!(
-                "- attempt {} failed at the gate: {}\n",
-                a.attempt,
-                a.reason.as_deref().unwrap_or("")
-            )),
+            "code.rejected" if a.stage.as_deref() == Some("gate") => {
+                s.push_str(&format!(
+                    "- attempt {} failed at the gate: {}\n",
+                    a.attempt,
+                    a.reason.as_deref().unwrap_or("")
+                ));
+                tail_fenced(&mut s, a.tail.as_deref());
+            }
             "code.rejected" if a.stage.as_deref() == Some("plant-manager") => s.push_str(&format!(
                 "- attempt {} was sent back by the plant manager: {}\n",
                 a.attempt,
@@ -426,13 +436,33 @@ fn previous(record: &CodeRecord) -> String {
                     a.stage.as_deref().unwrap_or("?"),
                     a.reason.as_deref().unwrap_or("")
                 ));
-                if let Some(t) = a.tail.as_deref().filter(|t| !t.trim().is_empty()) {
-                    s.push_str(&format!("```\n{}\n```\n", t.trim_end()));
-                }
+                tail_fenced(&mut s, a.tail.as_deref());
             }
         }
     }
     s
+}
+
+/// What a `gate.failed` rejection keeps of the failing checks' output:
+/// one `## <name>` block per failing check with a non-blank tail, in
+/// payload order, bounded by `failure_excerpt`.
+fn gate_tail(job: &Event) -> Option<String> {
+    let checks = job.payload.get("checks")?.as_array()?;
+    let mut blocks = Vec::new();
+    for c in checks {
+        if c.get("status").and_then(Value::as_str) != Some("fail") {
+            continue;
+        }
+        let Some(t) = c.get("tail").and_then(Value::as_str) else {
+            continue;
+        };
+        if t.trim().is_empty() {
+            continue;
+        }
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
+        blocks.push(format!("## {name}\n{}", t.trim_end()));
+    }
+    (!blocks.is_empty()).then(|| failure_excerpt(&blocks.join("\n\n")))
 }
 
 struct Job<'a> {
@@ -717,13 +747,16 @@ pub fn code(input: &CodeInput) -> Result<(&'static str, Value), String> {
             .filter(|r| !r.trim().is_empty())
             .unwrap_or(default)
             .to_owned();
+        let tail = (job.kind == "gate.failed")
+            .then(|| gate_tail(job))
+            .flatten();
         record.attempts.push(Attempt {
             attempt: record.runs(),
             event_id: job.id.clone(),
             result: "code.rejected".into(),
             stage: Some(stage.into()),
             reason: Some(reason),
-            tail: None,
+            tail,
         });
         if record.failures().len() as u32 >= max {
             let runs = record.runs();

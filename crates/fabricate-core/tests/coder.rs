@@ -451,6 +451,133 @@ fn a_failed_gate_goes_back_to_the_coder_with_its_reasons() {
 }
 
 #[test]
+fn a_failed_gate_retry_brief_carries_the_failing_checks_output() {
+    let r = rig("good");
+    r.approve();
+    let (reports, _) = r.emit(
+        "gate.failed",
+        json!({
+            "ticket": "T-1",
+            "plan": "plans/add.md",
+            "reason": "check: failed",
+            "checks": [
+                {
+                    "name": "fmt",
+                    "kind": "command",
+                    "status": "pass",
+                    "reason": "ok",
+                    "ms": 1,
+                    "tail": "all formatted"
+                },
+                {
+                    "name": "check",
+                    "kind": "command",
+                    "status": "fail",
+                    "reason": "exit 1",
+                    "ms": 2,
+                    "tail": "error[E0308]: mismatched types\n --> src/lib.rs:7:5"
+                },
+                {
+                    "name": "quiet",
+                    "kind": "command",
+                    "status": "fail",
+                    "reason": "exit 2",
+                    "ms": 3,
+                    "tail": "  \n"
+                },
+                {
+                    "name": "silent",
+                    "kind": "command",
+                    "status": "fail",
+                    "reason": "exit 3",
+                    "ms": 4
+                }
+            ]
+        }),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    let brief = r.brief("code", 2);
+    assert!(brief.contains("failed at the gate"), "{brief}");
+    assert!(brief.contains("## check"), "{brief}");
+    assert!(brief.contains("error[E0308]: mismatched types"), "{brief}");
+    assert!(brief.contains("src/lib.rs:7:5"), "{brief}");
+    // A passing check's output, and a failing check's blank or absent
+    // tail, are not part of the rejection.
+    assert!(!brief.contains("all formatted"), "{brief}");
+    assert!(!brief.contains("## quiet"), "{brief}");
+    assert!(!brief.contains("## silent"), "{brief}");
+    let rec = r.record();
+    let gate = &rec.attempts[1];
+    assert!(
+        gate.tail.as_deref().unwrap_or("").contains("error[E0308]"),
+        "{gate:?}"
+    );
+}
+
+#[test]
+fn a_failed_gate_retry_brief_excerpt_is_bounded() {
+    let r = rig("good");
+    r.approve();
+    let tail_a = "x".repeat(3000);
+    let tail_b = format!("MARK-B{}", "y".repeat(3000 - "MARK-B".len()));
+    let (reports, _) = r.emit(
+        "gate.failed",
+        json!({
+            "ticket": "T-1",
+            "plan": "plans/add.md",
+            "reason": "check: failed",
+            "checks": [
+                {
+                    "name": "first",
+                    "kind": "command",
+                    "status": "fail",
+                    "reason": "exit 1",
+                    "ms": 1,
+                    "tail": tail_a
+                },
+                {
+                    "name": "second",
+                    "kind": "command",
+                    "status": "fail",
+                    "reason": "exit 2",
+                    "ms": 2,
+                    "tail": tail_b
+                }
+            ]
+        }),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    let rec = r.record();
+    let gate = &rec.attempts[1];
+    let t = gate
+        .tail
+        .as_deref()
+        .expect("the gate rejection keeps the failing checks' output");
+    assert!(t.len() <= 3000, "the kept tail is {} bytes", t.len());
+    let brief = r.brief("code", 2);
+    assert!(brief.contains("failed at the gate"), "{brief}");
+    // The excerpt keeps the end of the output.
+    assert!(brief.contains(&tail_b[2950..]), "{brief}");
+}
+
+#[test]
+fn a_failed_gate_without_check_output_keeps_the_brief_as_before() {
+    let r = rig("good");
+    r.approve();
+    let (reports, _) = r.emit(
+        "gate.failed",
+        json!({"ticket": "T-1", "plan": "plans/add.md", "reason": "blast-radius: touches docs/ci/"}),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    let rec = r.record();
+    let gate = &rec.attempts[1];
+    assert_eq!(gate.tail, None);
+    let brief = r.brief("code", 2);
+    assert!(brief.contains("failed at the gate"), "{brief}");
+    assert!(!brief.contains("## check"), "{brief}");
+}
+
+#[test]
 fn a_retry_after_a_failed_gate_with_the_red_proof_kept_goes_straight_to_the_code_phase() {
     let r = rig("good");
     r.approve();
