@@ -36,6 +36,7 @@ without a bespoke chat client.
 | `get_config` | none | the factory's configuration, with no secret values (see below); the JSON `fabricated config` prints |
 | `project_status` | none | version, repo, ticket counts, gate pass rate and what waits on a human (see below); the JSON `fabricated project-status` prints |
 | `code_graph` | none | the managed repo's crate dependency graph (see below); the JSON `fabricated graph` prints |
+| `set_config` | `key` string, `value` any JSON, `dry_run?` boolean (default false) | the result of changing one setting in `fabricate.toml` (see below); the JSON `fabricated config set` prints |
 | `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
 | `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
@@ -81,6 +82,37 @@ Added 2026-12-14 (s24): `project_status` also returns four fields for the Projec
   `<state_root>/issues/<n>.md` has a `Labels:` line containing `bug` (any case). Gap: tickets not opened from a forge issue,
   or whose issue file is missing, have no stored labels, so they are never counted as bugs.
 - `open_questions`: the `attention` entries whose kind is `awaiting_pm` or `held_gate`, the same objects.
+
+## Changing the configuration
+
+Added 2026-12-14 (s25): `set_config` (fourteen tools) changes one factory setting in `fabricate.toml` by its
+`get_config` key, for example `workers.lanes.code.slots`, `ci.max_failures` or `plant_manager.post_decisions`.
+The CLI form is `fabricated --config F config set <key> <json-value> [--dry-run]`; a value that is not valid JSON is
+taken as a string, so `config set factory.name demo` works, and plain `config` still prints the read-only view.
+Missing arguments are a usage error.
+
+- Result: `{"ok": true, "key", "old", "new", "restart_required", "dry_run"}`, where `old` and `new` are the key's values
+  in the `get_config` view before and after. `restart_required` is true when the file changed (a running daemon reads
+  its config at start), and false when `old` equals `new` (then nothing is written). `audit_error` is added when the
+  change was written but its audit event could not be recorded.
+- `dry_run` true validates everything and reports the result, but writes nothing and records no event.
+- The edit uses `toml_edit`, so comments and formatting in the file survive; missing tables such as `[gates]` are
+  created. The whole resulting file is re-parsed with the normal config loader before writing; if it would no longer
+  load, the call fails with `config would no longer load: ...` and the file is untouched. The write is atomic
+  (temp file and rename).
+- Accepted values: a string, a boolean, a non-negative integer, an array of strings, or an array of arrays of strings.
+- Secret keys are refused before anything else, with an error that mentions "secret" and never echoes any value:
+  `webhook.secret`, `ci.merge.token`, anything under `secrets`, and keys ending in `secret_configured` or
+  `token_configured`. An unknown key fails with `unknown config key <key>`; a lane or check that does not exist fails
+  with `unknown lane <name>` or `unknown check <name>`.
+- After a successful write, a `config.changed` event (source `config`, payload `key`, `old`, `new`) is recorded in the
+  inbox history.
+- Adding or removing lanes or checks, worker routes and `ci.checks.<name>.kind` are not supported yet. Over MCP the
+  config file is the one the server was started with.
+
+Dependency: `toml_edit` 0.22 is now a direct dependency of `fabricate-core`. It was already in `Cargo.lock` as a
+dependency of `toml` 0.8, so no new crate is downloaded; it is used because it edits the TOML document in place and
+keeps comments and formatting, which the plain `toml` parser would drop on rewrite.
 
 ## Code graph
 

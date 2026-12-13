@@ -376,6 +376,8 @@ the semver, ticket counts, gate pass rate and the list of everything waiting on 
 Added 2026-12-14: `project_status` gains stage timings and per-open-ticket ETAs (medians per pipeline stage from recently closed tickets), the latest failing gate checks per open ticket, open bugs (forge tickets labelled bug) and open questions (the awaiting-PM and held-gate entries of `attention`), [mcp.md](mcp.md).
 Added 2026-12-14: code graph data, `code_graph` (thirteen tools, seven resources; also `fabricated graph` and the resource `fabricate://graph`, [mcp.md](mcp.md)):
 the managed repo's workspace crates and the dependencies between them, from `cargo metadata`; a non-Rust repo or a metadata failure gives a structured error with an empty graph.
+ Added 2026-12-14: `set_config` (fourteen tools, seven resources; also `fabricated config set <key> <json-value> [--dry-run]`, [mcp.md](mcp.md)):
+ change one factory setting by its `get_config` key, keeping comments and formatting (`toml_edit`, already in the lockfile via `toml`), re-validating the whole file before an atomic write, with `dry_run`, secret keys refused without echoing values, and a `config.changed` audit event. This makes the Factory Config surface editable by agents.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
