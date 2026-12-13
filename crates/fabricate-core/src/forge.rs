@@ -22,6 +22,16 @@ pub struct RepoRef {
     pub name: String,
 }
 
+impl RepoRef {
+    /// The factory's configured `[repo]`, if there is one.
+    pub fn from_config(cfg: &Config) -> Option<Self> {
+        cfg.repo.as_ref().map(|r| RepoRef {
+            owner: r.owner.clone(),
+            name: r.name.clone(),
+        })
+    }
+}
+
 /// What to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestSpec {
@@ -73,6 +83,13 @@ pub trait Forge {
     fn issue(&self, _repo: &RepoRef, _number: u64) -> Result<Issue, ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot read issues".into(),
+        ))
+    }
+    /// Comment `body` on issue or pull request `number` in `repo`. Forges
+    /// that cannot post comments keep the default, which reports it.
+    fn comment(&self, _repo: &RepoRef, _number: u64, _body: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot post comments".into(),
         ))
     }
 }
@@ -240,6 +257,20 @@ impl Forge for GithubCli {
             body: v.body.unwrap_or_default(),
             labels: v.labels.into_iter().map(|l| l.name).collect(),
         })
+    }
+
+    fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<(), ForgeError> {
+        // `gh issue comment` takes a pull request number as well.
+        self.run(&[
+            "issue",
+            "comment",
+            &number.to_string(),
+            "--repo",
+            &slug(repo),
+            "--body",
+            body,
+        ])?;
+        Ok(())
     }
 }
 

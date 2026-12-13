@@ -519,3 +519,64 @@ fn f13_a_running_plant_manager_worker_works_on_events_alone() {
     d.next_where(&|l| l["outcome"] == "routed" && l["lane"] == "operator");
     assert_eq!(f.pm_record()["status"], "approved");
 }
+
+#[test]
+fn f21_decisions_are_not_posted_by_default() {
+    let f = rig("");
+    f.approve();
+    let o = f.decide(&["approve", "--note", "looks right", "--by", "tom"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ev = json(&String::from_utf8_lossy(&o.stdout));
+    assert_eq!(ev["posted"], Value::Null, "{ev}");
+    assert!(!f.gh_log().contains("comment"), "{}", f.gh_log());
+    assert_eq!(f.pm_record()["status"], "approved");
+}
+
+#[test]
+fn f21_an_enabled_plant_manager_posts_its_decision_as_a_comment() {
+    let f = rig("[plant_manager]\npost_decisions = true");
+    f.approve();
+    let o = f.decide(&[
+        "approve",
+        "--note",
+        "does what the spec says",
+        "--by",
+        "tom",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ev = json(&String::from_utf8_lossy(&o.stdout));
+    assert_eq!(ev["posted"], 13, "{ev}");
+    let log = f.gh_log();
+    assert!(log.contains("issue comment 13 --repo o/n --body"), "{log}");
+    assert!(log.contains("Plant Manager decision: approve"), "{log}");
+    assert!(log.contains("T-13"), "{log}");
+    assert!(log.contains("tom"), "{log}");
+    assert!(log.contains("does what the spec says"), "{log}");
+    assert_eq!(f.pm_record()["status"], "approved");
+}
+
+#[test]
+fn f21_a_failing_comment_does_not_undo_the_decision() {
+    let f = rig("[plant_manager]\npost_decisions = true");
+    // A gh that fails only on `issue comment`; everything else is GH.
+    script(
+        &f.tools(),
+        "gh",
+        &format!("case \"$1 $2\" in 'issue comment') echo boom >&2; exit 1;; esac\n{GH}"),
+    );
+    f.approve();
+    let o = f.decide(&[
+        "approve",
+        "--note",
+        "does what the spec says",
+        "--by",
+        "tom",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("the decision was recorded but the GitHub comment failed"),
+        "{err}"
+    );
+    assert_eq!(f.pm_record()["status"], "approved");
+}

@@ -269,6 +269,27 @@ fn github_reads_an_issue() {
 }
 
 #[test]
+fn the_github_adapter_posts_a_comment_with_gh() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'issue comment') exit 0;; 'pr list') echo '[]';; esac"),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    f.comment(&spec().repo, 7, "looks good").unwrap();
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains("issue comment 7 --repo o/n --body looks good"),
+        "{log}"
+    );
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+#[test]
 fn github_issue_with_null_body_and_no_labels() {
     let r = rig(
         "github",

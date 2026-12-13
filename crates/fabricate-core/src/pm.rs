@@ -33,6 +33,7 @@ use crate::atomic::write_json_atomic;
 use crate::coder::CodeReader;
 use crate::config::Config;
 use crate::event::Event;
+use crate::forge::{Forge, RepoRef};
 use crate::gate::GateReader;
 use crate::grill::{header, repo_path, PlanReader};
 use crate::inbox::Inbox;
@@ -827,4 +828,44 @@ pub fn decide(
     });
     save(root, &mut rec)?;
     Ok(ev)
+}
+
+/// Post the decision `ev` announces as a comment on the ticket's pull
+/// request (or, with no pull request, its issue), when
+/// `[plant_manager] post_decisions` is on. Returns the number commented on.
+/// A comment that cannot be posted never undoes the decision: it is already
+/// recorded and announced, so the error is for the caller to report.
+pub fn post_decision(cfg: &Config, ev: &Event, forge: &dyn Forge) -> Result<Option<u64>, String> {
+    if !cfg.plant_manager.post_decisions {
+        return Ok(None);
+    }
+    let p = &ev.payload;
+    let number = p.get("number").and_then(Value::as_u64).or_else(|| {
+        p.get("ticket")
+            .and_then(Value::as_str)
+            .and_then(|t| t.strip_prefix("GH-"))
+            .and_then(|n| n.parse::<u64>().ok())
+    });
+    let Some(number) = number else {
+        return Ok(None);
+    };
+    let repo = RepoRef::from_config(cfg).ok_or_else(|| "no [repo] is configured".to_owned())?;
+    forge
+        .comment(&repo, number, &comment_body(p))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(number))
+}
+
+/// The comment the Plant Manager posts: the decision in one line, then the
+/// reason (the note, or the default sentence for the decision).
+fn comment_body(p: &Value) -> String {
+    let decision = p.get("decision").and_then(Value::as_str).unwrap_or("?");
+    let ticket = p.get("ticket").and_then(Value::as_str).unwrap_or("?");
+    let revision = p.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let by = p.get("by").and_then(Value::as_str).unwrap_or("?");
+    let reason = p.get("reason").and_then(Value::as_str).unwrap_or("");
+    format!(
+        "**Plant Manager decision: {decision}** on {ticket} \
+         (review revision {revision}, by {by})\n\n{reason}"
+    )
 }

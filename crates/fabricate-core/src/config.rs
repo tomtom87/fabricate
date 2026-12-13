@@ -818,6 +818,12 @@ pub struct PlantManagerConfig {
     /// `fabricated pm template`). Default: the built-in one.
     #[serde(default)]
     pub template: Option<PathBuf>,
+    /// Post the decision as a comment on the ticket's pull request (or,
+    /// with no pull request, its issue) when `fabricated pm decide` records
+    /// it. Default false: the decision is recorded and announced, and
+    /// nothing is posted.
+    #[serde(default)]
+    pub post_decisions: bool,
 }
 
 /// the `system1` gate check asks. Adapter only; no model is bundled.
