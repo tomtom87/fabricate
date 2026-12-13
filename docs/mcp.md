@@ -69,6 +69,19 @@ when it has a ticket record or appears in the inbox history. Each entry has `tic
 `escalated`) and `attention`: one entry per reason (`awaiting_pm`, `held_gate`, `escalated`) per open ticket, which is
 everything waiting on a human. Both are read-only and take no lock.
 
+Added 2026-12-14 (s24): `project_status` also returns four fields for the Project Status surface:
+- `timing`: `stages` (one `{stage, samples, median_ms}` per pipeline stage, in the order `ticket`, `spec`, `plan`, `code`,
+  `pr`, `gate`, `pm`; medians over the durations of the 20 most recently closed tickets, null with no samples), `tickets`
+  (one `{ticket, title, stage, in_stage_ms, remaining_stages, eta_ms}` per open ticket; `eta_ms` is the sum of the medians of
+  the current stage and every later one, null when the stage is unknown or any of those medians is null) and `now_ms` (the
+  latest event time in the history, so no clock is read). A stage's time runs from its first event for a ticket to the first
+  later event of a later stage, or to `ticket.closed`.
+- `failing_checks`: for each open ticket, the checks with status fail in its latest gate report, as `{ticket, title, check, reason}`.
+- `bugs`: `{open, items: [{ticket, title, labels}]}` for open forge tickets (`GH-<n>`) whose issue file
+  `<state_root>/issues/<n>.md` has a `Labels:` line containing `bug` (any case). Gap: tickets not opened from a forge issue,
+  or whose issue file is missing, have no stored labels, so they are never counted as bugs.
+- `open_questions`: the `attention` entries whose kind is `awaiting_pm` or `held_gate`, the same objects.
+
 ## Code graph
 
 `code_graph` (`fabricated graph`) returns the managed repo's crate dependency graph, built from
