@@ -310,7 +310,7 @@ is on [proven.md](proven.md).
 | M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
 | M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
 | M8 | Floor view | **Not started** | | M2 |
-| M9 | Plant Manager | Built (no GUI) | [F13](flow/F13-plant-manager.md) | the review screen (M2); posting decisions to the forge (Tom) |
+| M9 | Plant Manager | Built (no GUI) | [F13](flow/F13-plant-manager.md) | the review screen (M2); a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
 | M10 | Gates and System 1 | Built (no GUI), adapter only | [F11](flow/F11-gates.md) | resolving from the GUI (M2); an engine (none is bundled) |
 | M11 | Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
 | M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | the app (M2, M8) |
@@ -498,6 +498,11 @@ operator's own CLI; `fabricated pm decide <ticket> approve|revise|respec`
 records one decision per review and emits `pm.approved`, `pm.revise` (taken
 by the coder like a review rejection) or `pm.respec`, routed by config. The
 GUI review screen waits for M2.
+Added 2026-12-13 (Tom approved: opt-in): `[plant_manager] post_decisions = true`
+(default false) makes `pm decide` also post the decision as a comment on the
+ticket's pull request or `GH-<n>` issue through the `Forge` adapter. Tested
+with a fake `gh` only (spec s12); a failed post is reported, not retried, and
+does not undo the decision.
 
 **M10. Gates and System 1.** Gates as a first-class stage. Support for a
 local-hosted Jev-style System 1 engine. Blast-radius checks, fail-closed

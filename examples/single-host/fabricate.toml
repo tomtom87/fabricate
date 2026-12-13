@@ -69,6 +69,7 @@ name = "your-repo"
 # Fabricate runs no review CLI. Route pr.* and *.escalated to that lane.
 # [plant_manager]
 # template = "briefing.md"
+# post_decisions = false   # true: also comment each decision on the pull request or issue
 
 # Optional. The outside watchdog (docs/watchdog.md): run
 # `fabricated watchdog` from a systemd timer or cron, not from the factory.

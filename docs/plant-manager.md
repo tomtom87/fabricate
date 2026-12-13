@@ -95,11 +95,35 @@ takes no writer lock: it adds one inbox file and updates this ticket's record
 under a per-ticket file lock (the stage takes the same lock), so it is safe next
 to a running daemon.
 
+## Posting the decision to GitHub (opt-in)
+
+Off by default. With `[plant_manager] post_decisions = true`, `fabricated pm
+decide` also posts one comment with the decision on the forge, through the same
+`Forge` adapter and `gh` the merge stage uses (`gh issue comment <number>
+--repo owner/name --body ...`, which takes a pull request number too). The
+comment goes to the ticket's pull request, or, when it has none, to its issue
+(a ticket named `GH-<n>`); with neither, nothing is posted. It reads:
+
+```text
+**Plant Manager decision: approve** on T-13 (review revision 1, by tom)
+
+does what the spec says
+```
+
+The decision is recorded and announced first. A comment that cannot be posted
+(no `[repo]`, a refused token, `gh` failing) is reported on stderr as
+`fabricated: the decision was recorded but the GitHub comment failed: ...` and
+the command still succeeds; it is not retried. The JSON `pm decide` prints has
+`"posted": <number>` when a comment went out and `null` otherwise. With the
+option off no forge call is made at all. This is a plain comment, not a pull
+request review (no approve or request-changes state on GitHub).
+
 ## Config
 
 ```toml
 [plant_manager]
 # template = "briefing.md"     # optional, relative to fabricate.toml
+# post_decisions = false       # true: comment each decision on the pull request or issue
 
 [[lanes]]
 name = "plant-manager"
@@ -133,7 +157,9 @@ lane = "operator"
   show and send.
 - Opening the operator's CLI with the briefing in a terminal tab for them.
   That is the GUI's job, and it must stay a session the operator drives.
-- Posting the decision to the forge as a pull request review.
+- Posting the decision as a real pull request *review* (approve or request
+  changes on GitHub). The opt-in comment above is built and tested only with a
+  fake `gh`; it has never posted to real GitHub.
 
 Tests: `crates/fabricate-core/tests/plant_manager.rs`, the coder's
 `a_plant_manager_revise_goes_back_to_the_coder_with_the_note`, and the flow

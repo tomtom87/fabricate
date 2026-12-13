@@ -15,6 +15,9 @@ review CLI is run, by design. Design: [docs/plant-manager.md](../plant-manager.m
 | `f13_an_escalation_asks_for_review_and_respec_goes_to_the_operator` | a failing gate with `max_failures = 1` → `gate.escalated` → `pm.review.requested`; the packet and briefing carry the failing output; `pm decide respec` → `pm.respec` routed to the operator |
 | `f13_decide_needs_a_review_and_a_known_decision` | deciding before any review is refused ("no review"), an unknown decision is refused, `pm brief` fails before a review, `pm template` prints the built-in template |
 | `f13_a_running_plant_manager_worker_works_on_events_alone` | the live daemon and four workers: `plan.approved` → … → `pm.review.requested` routed; `pm decide approve` next to the running daemon is routed too |
+| `f21_decisions_are_not_posted_by_default` | with no `post_decisions`, `pm decide` makes no `gh` comment call and prints `"posted": null` (spec s12) |
+| `f21_an_enabled_plant_manager_posts_its_decision_as_a_comment` | `[plant_manager] post_decisions = true`: `pm decide approve` runs `gh issue comment 13 --repo o/n --body ...` (fake `gh`) with the decision, ticket, who and the note, and prints `"posted": 13` |
+| `f21_a_failing_comment_does_not_undo_the_decision` | a `gh` that fails on `issue comment`: stderr says the decision was recorded but the comment failed, the command succeeds, the record says approved |
 
 Not covered in a flow (covered in the core tests): `code.escalated` and
 `plan.escalated` packets (the ticket from the plan's `Ticket:` line), a packet
