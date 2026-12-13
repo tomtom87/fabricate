@@ -6,7 +6,7 @@ brief on stdin and edits the working directory, with `FABRICATE_PHASE=test|code`
 that contract to the Qwen Code CLI (a prompt argument, headless, `--approval-mode
 yolo`); `QWEN_CODER_CMD` names the CLI (default `qwen`) and `QWEN_CODER_ARGS`
 adds flags. [`remote-coder`](../examples/qwen-coder/remote-coder) runs any coder
-command on another machine over ssh: it ships the worktree (without `.git`),
+command on another machine over ssh: it ships the worktree (tracked and untracked files git does not ignore, plus `.fabricate/` with the brief; not `.git` and not gitignored build output such as `target/`),
 runs the command there with the brief and the `FABRICATE_*` env, and copies
 changed, new and deleted files back. Their tests are
 `examples/qwen-coder/test.sh` and `test-remote.sh` (fake CLI, fake ssh; no model,
