@@ -17,6 +17,7 @@ pub mod inbox;
 pub mod issue_source;
 pub mod lanes;
 pub mod lock;
+pub mod mcp;
 pub mod merge;
 pub mod metrics;
 pub mod planner;

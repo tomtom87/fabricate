@@ -15,6 +15,7 @@
 //! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml webhook
 //! fabricated --config fabricate.toml control
+//! fabricated --config fabricate.toml mcp
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
@@ -73,6 +74,16 @@
 //! other event. It is a long-running process: it blocks in `accept()` with
 //! a thread per connection, takes no lock, and changes no state except by
 //! emitting events.
+//!
+//! `mcp` speaks the Model Context Protocol over stdio (newline-delimited
+//! JSON-RPC 2.0): one message per line on stdin, one response per line on
+//! stdout, nothing else on stdout (diagnostics go to stderr), and it exits
+//! 0 at EOF on stdin. It exposes the factory as MCP tools —
+//! `factory_status` (the same JSON as `state`), `get_metrics` and
+//! `tail_logs` read the inbox like `metrics` and `log`, and `emit_event`,
+//! `open_ticket` and `close_ticket` go over the existing control socket, so
+//! its invariants stay the single source of truth. It takes no lock, like
+//! `state`.
 //!
 //! `resolve` releases (`pass`) or fails a change held at the gate
 //! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
@@ -138,7 +149,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | metrics [--since-ms MS] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | metrics [--since-ms MS] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -192,6 +203,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "webhook" => webhook(&cfg),
         #[cfg(unix)]
         "control" => control(&cfg),
+        "mcp" => mcp(&cfg),
         "wizard" => wizard(&cfg),
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
@@ -407,6 +419,12 @@ fn drain(cfg: &Config) -> Res<()> {
 /// Read-only: takes no lock and writes nothing, so it is safe next to the
 /// running daemon. `machine` is what the daemon last recorded (null before).
 fn state(cfg: &Config) -> Res<()> {
+    print(&state_json(cfg)?)
+}
+
+/// The state object: what `fabricated state` prints and what the MCP
+/// `factory_status` tool returns. One implementation for both.
+fn state_json(cfg: &Config) -> Res<Value> {
     let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes);
     let tickets = TicketReader::new(&cfg.factory.state_root).list()?;
     let machine = MachineProfile::read(&cfg.factory.state_root)?;
@@ -435,7 +453,7 @@ fn state(cfg: &Config) -> Res<()> {
             json!({ "pending": q.pending()?.len(), "active": q.active()?.len(), "done": q.done()?.len() }),
         );
     }
-    print(&json!({
+    Ok(json!({
         "factory": cfg.factory.name,
         "lanes": lanes.snapshot()?,
         "tickets": tickets,
@@ -451,6 +469,21 @@ fn state(cfg: &Config) -> Res<()> {
         "autonomy": autonomy,
         "work": work,
     }))
+}
+
+/// The MCP server: the Model Context Protocol over stdio —
+/// newline-delimited JSON-RPC 2.0, one message per line on stdin, one
+/// response per line on stdout, nothing else on stdout (diagnostics go to
+/// stderr). It exits 0 at EOF on stdin. It takes no lock, like `state`;
+/// changes to the factory go over the existing control socket.
+fn mcp(cfg: &Config) -> Res<()> {
+    fabricate_core::mcp::serve(
+        cfg,
+        &|c| state_json(c).map_err(|e| e.to_string()),
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    )?;
+    Ok(())
 }
 
 /// Read-only: summarize the inbox audit trail into one JSON object. Takes
@@ -634,10 +667,12 @@ fn control(cfg: &Config) -> Res<()> {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     // The directory is private even before the socket's own mode is set.
-    let dir = cfg.factory.state_root.join("control");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let sock = dir.join("control.sock");
+    let sock = fabricate_core::control::socket_path(&cfg.factory.state_root);
+    let dir = sock
+        .parent()
+        .expect("the socket path has a parent directory");
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     if sock.exists() {
         match UnixStream::connect(&sock) {
             Ok(_) => {

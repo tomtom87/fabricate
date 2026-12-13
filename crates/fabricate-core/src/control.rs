@@ -10,6 +10,9 @@
 //! summarizes the inbox audit trail and emits nothing. Nothing here changes
 //! a lane directly, and there are no timers (docs/RULES.md §1).
 
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -116,4 +119,36 @@ fn metrics_reply(cfg: &Config, since_ms: Option<u64>) -> Result<String, String> 
     let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
     let m = crate::metrics::collect(&inbox, since_ms).map_err(|e| e.to_string())?;
     Ok(json!({ "ok": true, "metrics": m }).to_string())
+}
+
+/// The control socket path: `<state_root>/control/control.sock`.
+#[cfg(unix)]
+pub fn socket_path(state_root: &Path) -> PathBuf {
+    state_root.join("control").join("control.sock")
+}
+
+/// The client half of the control protocol: connect to the local socket,
+/// send `line` + "\n", read one reply line, parse it as JSON. No timeouts:
+/// a live `fabricated control` answers each line at once.
+#[cfg(unix)]
+pub fn send(state_root: &Path, line: &str) -> Result<Value, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let path = socket_path(state_root);
+    let mut stream = UnixStream::connect(&path).map_err(|_| {
+        format!(
+            "fabricated control is not running (no control socket at {}); start it with `fabricated control`",
+            path.display()
+        )
+    })?;
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(&stream)
+        .read_line(&mut reply)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(reply.trim()).map_err(|e| e.to_string())
 }
