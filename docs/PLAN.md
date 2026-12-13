@@ -370,6 +370,9 @@ plan/code/gate/plant-manager/PR status, running jobs, spec text) and let them re
 manager decision or resolve a held gate over the control socket (new `decide` and `resolve`
 control commands, [control.md](control.md)); four MCP resources (`fabricate://state`, `metrics`,
 `logs/recent`, `tickets`) read through the same code. Still stdio only, no timers or new dependencies.
+Added 2026-12-14: two executive views, `get_config` and `project_status` (twelve tools, six resources; also `fabricated config` and
+`fabricated project-status`, [mcp.md](mcp.md)): the effective workers, coders, CI, System 1 and webhook configuration with no secret values, and
+the semver, ticket counts, gate pass rate and the list of everything waiting on a human.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
