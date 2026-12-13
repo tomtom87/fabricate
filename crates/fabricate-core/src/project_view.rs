@@ -1,13 +1,16 @@
-//! The project's status as one read-only JSON object (s22): the
-//! factory's version, its repo, the tracked tickets, the gate pass rate
-//! and everything that is waiting on a human.
+//! The project's status as one read-only JSON object (s22, s24): the
+//! factory's version, its repo, the tracked tickets, the gate pass rate,
+//! everything that is waiting on a human, the stage timings with an ETA,
+//! the failing gate checks and the open bugs.
 //!
-//! Reuses [`ticket_view::list`] and [`metrics::collect`]; it takes no
-//! lock and writes nothing.
+//! Reuses [`ticket_view::list`], [`metrics::summarize`],
+//! [`crate::timing::timing`], [`GateReader::list`] and the inbox audit
+//! trail; it takes no lock and writes nothing.
 
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::gate::{CheckStatus, GateReader};
 use crate::inbox::Inbox;
 use crate::metrics;
 
@@ -32,15 +35,22 @@ fn classify(t: &Value) -> Flags {
 }
 
 /// The project's status: the version, the repo, the ticket counts, the
-/// gate pass rate and the open-questions list (everything waiting on a
-/// human), in ticket order.
+/// gate pass rate, the open-questions list (everything waiting on a
+/// human), the stage timings with an ETA, the failing gate checks and
+/// the open bugs, in ticket order.
 pub fn project_status(cfg: &Config) -> Result<Value, String> {
     let list = crate::ticket_view::list(cfg)?;
     let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
-    let m = metrics::collect(&inbox, None).map_err(|e| e.to_string())?;
+    // The history once: the metrics and the timings both derive from it.
+    let history = inbox.history().map_err(|e| e.to_string())?;
+    let m = metrics::summarize(&history, inbox.rejected_count() as u64, None);
 
     let total = list.len() as u64;
-    let open: Vec<&Value> = list.iter().filter(|t| t["open"] == json!(true)).collect();
+    let open: Vec<Value> = list
+        .iter()
+        .filter(|t| t["open"] == json!(true))
+        .cloned()
+        .collect();
     let mut items = Vec::new();
     let mut attention = Vec::new();
     let (mut in_progress, mut held_gates, mut escalated, mut awaiting_pm) = (0u64, 0, 0, 0);
@@ -106,6 +116,82 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
         Some(rate) => json!(rate),
         None => Value::Null,
     };
+
+    // The failing checks: for each open ticket with a gate record, the
+    // failing checks of its latest report, in open-ticket then report
+    // order.
+    let gates = GateReader::new(&cfg.factory.state_root)
+        .list()
+        .map_err(|e| e.to_string())?;
+    let mut failing_checks = Vec::new();
+    for t in &open {
+        let ticket = t["ticket"].as_str().unwrap_or("");
+        let Some(rec) = gates.iter().find(|g| g.ticket == ticket) else {
+            continue;
+        };
+        let Some(report) = rec.latest() else {
+            continue;
+        };
+        for c in &report.checks {
+            if c.status == CheckStatus::Fail {
+                failing_checks.push(json!({
+                    "ticket": t["ticket"],
+                    "title": t["title"],
+                    "check": c.name,
+                    "reason": c.reason,
+                }));
+            }
+        }
+    }
+
+    // The open bugs: the open forge tickets (GH-<n>) whose issue file is
+    // labelled "bug", case-insensitively.
+    let issues = cfg.factory.state_root.join("issues");
+    let mut bugs = Vec::new();
+    for t in &open {
+        let Some(number) = t["ticket"]
+            .as_str()
+            .and_then(|n| n.strip_prefix("GH-"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(issues.join(format!("{number}.md"))) else {
+            continue;
+        };
+        let Some(labels) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Labels: "))
+            .map(|l| {
+                l.split(", ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+        else {
+            continue;
+        };
+        if labels.iter().any(|l| l.eq_ignore_ascii_case("bug")) {
+            bugs.push(json!({
+                "ticket": t["ticket"],
+                "title": t["title"],
+                "labels": labels,
+            }));
+        }
+    }
+
+    // The open questions: the attention entries awaiting a person, the
+    // list built once above, filtered.
+    let open_questions: Vec<Value> = attention
+        .iter()
+        .filter(|a| a["kind"] == json!("awaiting_pm") || a["kind"] == json!("held_gate"))
+        .cloned()
+        .collect();
+
+    // The "now" of the timings: the latest event in the history, so no
+    // clock is read.
+    let now_ms = history.iter().map(|e| e.emitted_at_ms).max().unwrap_or(0);
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "factory": cfg.factory.name,
@@ -132,5 +218,9 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
             "escalated": m.code.escalated,
         },
         "attention": attention,
+        "timing": crate::timing::timing(&history, &open, now_ms),
+        "failing_checks": failing_checks,
+        "bugs": { "open": bugs.len(), "items": bugs },
+        "open_questions": open_questions,
     }))
 }

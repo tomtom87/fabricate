@@ -1,9 +1,9 @@
 //! The project status (s22): the version, the repo, the ticket counts,
 //! the gate pass rate and everything waiting on a human. Read-only.
 
-use fabricate_core::config::Config;
+use fabricate_core::config::{Config, GateKind};
 use fabricate_core::event::Event;
-use fabricate_core::gate::{GateRecord, GateStatus};
+use fabricate_core::gate::{CheckResult, CheckStatus, GateRecord, GateReport, GateStatus};
 use fabricate_core::inbox::Inbox;
 use fabricate_core::lanes::{Job, LaneState, RunningJob};
 use fabricate_core::pm::{PmRecord, PmStatus};
@@ -276,4 +276,225 @@ fn counts_match_ticket_view_and_it_writes_nothing() {
     let second = project_view::project_status(&cfg).expect("the status");
     assert_eq!(second, first);
     assert_eq!(listing(&cfg.factory.state_root), before);
+}
+
+/// Open one ticket: an `issue.fetched` (its title) plus a ticket record,
+/// so the ticket is tracked and open.
+fn open_ticket_at(inbox: &Inbox, cfg: &Config, ticket: &str, title: &str) {
+    let fetched = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": ticket, "title": title }),
+    )
+    .unwrap();
+    inbox.emit(&fetched).unwrap();
+    write_json(
+        &cfg.factory
+            .state_root
+            .join("state/tickets")
+            .join(format!("{ticket}.json")),
+        &TicketRecord {
+            ticket: ticket.into(),
+            branch: format!("fabricate/{ticket}"),
+            path: cfg.factory.state_root.join("wt").join(ticket),
+            backend: Backend::Plain,
+            reason: "test".into(),
+            base: None,
+            event_id: fetched.id.clone(),
+        },
+    );
+}
+
+/// One gate check.
+fn check(name: &str, status: CheckStatus, reason: &str) -> CheckResult {
+    CheckResult {
+        name: name.into(),
+        kind: GateKind::Command,
+        status,
+        reason: reason.into(),
+        ms: 1,
+        tail: None,
+        detail: Value::Null,
+    }
+}
+
+/// One gate report.
+fn report(checks: Vec<CheckResult>) -> GateReport {
+    GateReport {
+        event_id: "e".into(),
+        source: "code.done".into(),
+        verdict: GateStatus::Failed,
+        checks,
+        changed: vec![],
+        reasons: vec![],
+        resolved_by: None,
+    }
+}
+
+/// Write one gate record.
+fn write_gate(cfg: &Config, ticket: &str, history: Vec<GateReport>) {
+    write_json(
+        &cfg.factory
+            .state_root
+            .join("state/gates")
+            .join(format!("{ticket}.json")),
+        &GateRecord {
+            ticket: ticket.into(),
+            spec_hash: "0".into(),
+            failures: 0,
+            status: GateStatus::Failed,
+            refs: json!({}),
+            history,
+        },
+    );
+}
+
+#[test]
+fn timing_now_ms_is_the_latest_event_and_existing_fields_hold() {
+    let (_dir, cfg) = factory();
+    three_tickets(&cfg);
+    let v = project_view::project_status(&cfg).expect("the status");
+
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let history = inbox.history().unwrap();
+    let max_ms = history.iter().map(|e| e.emitted_at_ms).max().unwrap_or(0);
+    assert_eq!(v["timing"]["now_ms"], max_ms);
+
+    // The open tickets, in open-list order.
+    let tickets = v["timing"]["tickets"].as_array().unwrap();
+    assert_eq!(tickets.len(), 2);
+    assert_eq!(tickets[0]["ticket"], "T-A");
+    assert_eq!(tickets[0]["title"], "Alpha work");
+    // T-A's last event is the held gate: no completed ticket has a gate
+    // duration, so the ETA is unknown.
+    assert_eq!(tickets[0]["stage"], "gate");
+    assert!(tickets[0]["eta_ms"].is_null());
+    assert_eq!(tickets[1]["ticket"], "T-B");
+    assert_eq!(tickets[1]["stage"], "gate");
+
+    // The existing fields are unchanged.
+    assert_eq!(v["tickets"]["total"], 3);
+    assert_eq!(v["tickets"]["open"], 2);
+    assert_eq!(
+        v["gates"],
+        json!({ "passed": 3, "failed": 1, "pass_rate_percent": 75 })
+    );
+    assert_eq!(v["attention"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn failing_checks_lists_the_latest_failures_of_open_tickets_only() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-F1", "Failing one");
+    open_ticket_at(&inbox, &cfg, "T-F2", "Failing two");
+    open_ticket_at(&inbox, &cfg, "T-F3", "Failing three");
+
+    // T-F1: the latest report has two Fail checks and one Pass check.
+    write_gate(
+        &cfg,
+        "T-F1",
+        vec![report(vec![
+            check("tests", CheckStatus::Fail, "tests failed"),
+            check("lint", CheckStatus::Fail, "lint failed"),
+            check("acceptance", CheckStatus::Pass, "acceptance passed"),
+        ])],
+    );
+    // T-F2: an earlier report failed, but the latest has no failures.
+    write_gate(
+        &cfg,
+        "T-F2",
+        vec![
+            report(vec![check("tests", CheckStatus::Fail, "an old failure")]),
+            report(vec![check("tests", CheckStatus::Pass, "now passing")]),
+        ],
+    );
+    // T-F3: closed, so its failing checks are not listed.
+    write_gate(
+        &cfg,
+        "T-F3",
+        vec![report(vec![check(
+            "tests",
+            CheckStatus::Fail,
+            "a closed failure",
+        )])],
+    );
+    std::fs::remove_file(cfg.factory.state_root.join("state/tickets/T-F3.json")).unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["failing_checks"],
+        json!([
+            { "ticket": "T-F1", "title": "Failing one", "check": "tests", "reason": "tests failed" },
+            { "ticket": "T-F1", "title": "Failing one", "check": "lint", "reason": "lint failed" }
+        ])
+    );
+}
+
+#[test]
+fn bugs_lists_the_open_forge_tickets_labelled_bug() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "GH-1", "Bug one");
+    open_ticket_at(&inbox, &cfg, "GH-2", "Bug two");
+    open_ticket_at(&inbox, &cfg, "GH-3", "An enhancement");
+    open_ticket_at(&inbox, &cfg, "GH-4", "No issue file");
+    open_ticket_at(&inbox, &cfg, "T-X", "Not a forge ticket");
+
+    let issues = cfg.factory.state_root.join("issues");
+    std::fs::create_dir_all(&issues).unwrap();
+    std::fs::write(
+        issues.join("1.md"),
+        "# Bug one\n\nIssue: 1\nTicket: GH-1\nLabels: bug, ui\n\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        issues.join("2.md"),
+        "# Bug two\n\nIssue: 2\nTicket: GH-2\nLabels: Bug\n\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        issues.join("3.md"),
+        "# An enhancement\n\nIssue: 3\nTicket: GH-3\nLabels: enhancement\n\nBody\n",
+    )
+    .unwrap();
+    // GH-4 has no issue file.
+
+    let before = listing(&cfg.factory.state_root);
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(v["bugs"]["open"], 2);
+    assert_eq!(
+        v["bugs"]["items"],
+        json!([
+            { "ticket": "GH-1", "title": "Bug one", "labels": ["bug", "ui"] },
+            { "ticket": "GH-2", "title": "Bug two", "labels": ["Bug"] }
+        ])
+    );
+    // It writes nothing: reading the issue files changes no state.
+    assert_eq!(listing(&cfg.factory.state_root), before);
+}
+
+#[test]
+fn open_questions_are_the_attention_entries_awaiting_a_person() {
+    let (_dir, cfg) = factory();
+    three_tickets(&cfg);
+    let v = project_view::project_status(&cfg).expect("the status");
+
+    // The attention is T-A awaiting_pm, T-A held_gate, T-B escalated;
+    // the open questions keep the first two, in order.
+    assert_eq!(
+        v["open_questions"],
+        json!([
+            {
+                "ticket": "T-A", "title": "Alpha work",
+                "kind": "awaiting_pm",
+                "reason": "plant manager decision pending"
+            },
+            {
+                "ticket": "T-A", "title": "Alpha work",
+                "kind": "held_gate",
+                "reason": "gate held, waiting for a pass/fail resolve"
+            }
+        ])
+    );
 }
