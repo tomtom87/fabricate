@@ -53,6 +53,8 @@ pub fn handle_line(cfg: &Config, status: StatusFn, line: &str) -> Option<String>
         "ping" => result_response(id, json!({})),
         "tools/list" => result_response(id, json!({ "tools": tools_list() })),
         "tools/call" => call_response(cfg, status, id, params),
+        "resources/list" => result_response(id, resources_list()),
+        "resources/read" => resources_read_response(cfg, status, id, params),
         other => error_response(id, -32601, format!("Method not found: {other}")),
     })
 }
@@ -97,6 +99,9 @@ struct Arg {
     required: bool,
     /// The value used when the argument is absent (optional arguments only).
     default: Option<ArgDefault>,
+    /// When set, the argument must be one of these values; rendered as
+    /// "enum" in the schema.
+    choices: Option<&'static [&'static str]>,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +119,67 @@ impl ArgDefault {
     }
 }
 
+impl Arg {
+    /// A string argument, required or optional.
+    const fn str(name: &'static str, required: bool) -> Arg {
+        Arg {
+            name,
+            ty: "string",
+            min: None,
+            required,
+            default: None,
+            choices: None,
+        }
+    }
+    /// An optional string argument with a default.
+    const fn str_default(name: &'static str, default: &'static str) -> Arg {
+        Arg {
+            name,
+            ty: "string",
+            min: None,
+            required: false,
+            default: Some(ArgDefault::Str(default)),
+            choices: None,
+        }
+    }
+    /// A required string argument that must be one of `choices`.
+    const fn str_enum(name: &'static str, choices: &'static [&'static str]) -> Arg {
+        Arg {
+            name,
+            ty: "string",
+            min: None,
+            required: true,
+            default: None,
+            choices: Some(choices),
+        }
+    }
+    /// An optional non-negative integer argument.
+    const fn int(name: &'static str, default: Option<u64>) -> Arg {
+        Arg {
+            name,
+            ty: "integer",
+            min: Some(0),
+            required: false,
+            default: match default {
+                Some(n) => Some(ArgDefault::Int(n)),
+                None => None,
+            },
+            choices: None,
+        }
+    }
+    /// An optional object argument.
+    const fn obj(name: &'static str) -> Arg {
+        Arg {
+            name,
+            ty: "object",
+            min: None,
+            required: false,
+            default: None,
+            choices: None,
+        }
+    }
+}
+
 static TOOLS: &[Tool] = &[
     Tool {
         name: "factory_status",
@@ -123,91 +189,106 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "get_metrics",
         description: "Summarize the inbox audit trail: event counts per kind, per-lane job counts and durations, gate and code outcomes.",
-        args: &[Arg {
-            name: "since_ms",
-            ty: "integer",
-            min: Some(0),
-            required: false,
-            default: None,
-        }],
+        args: &[Arg::int("since_ms", None)],
     },
     Tool {
         name: "tail_logs",
         description: "The last events of the inbox audit trail, oldest first, optionally filtered by kind (`gate.*` is a prefix match).",
-        args: &[
-            Arg {
-                name: "last",
-                ty: "integer",
-                min: Some(0),
-                required: false,
-                default: Some(ArgDefault::Int(20)),
-            },
-            Arg {
-                name: "kind",
-                ty: "string",
-                min: None,
-                required: false,
-                default: None,
-            },
-        ],
+        args: &[Arg::int("last", Some(20)), Arg::str("kind", false)],
     },
     Tool {
         name: "emit_event",
         description: "Emit an event of a caller-chosen kind into the inbox through the control socket; dispatcher-owned kinds are refused.",
         args: &[
-            Arg {
-                name: "kind",
-                ty: "string",
-                min: None,
-                required: true,
-                default: None,
-            },
-            Arg {
-                name: "payload",
-                ty: "object",
-                min: None,
-                required: false,
-                default: None,
-            },
-            Arg {
-                name: "source",
-                ty: "string",
-                min: None,
-                required: false,
-                default: Some(ArgDefault::Str("mcp")),
-            },
+            Arg::str("kind", true),
+            Arg::obj("payload"),
+            Arg::str_default("source", "mcp"),
         ],
     },
     Tool {
         name: "open_ticket",
         description: "Open a ticket: emit `ticket.opened` through the control socket; the daemon (or the next drain) creates its worktree.",
-        args: &[
-            Arg {
-                name: "ticket",
-                ty: "string",
-                min: None,
-                required: true,
-                default: None,
-            },
-            Arg {
-                name: "base",
-                ty: "string",
-                min: None,
-                required: false,
-                default: None,
-            },
-        ],
+        args: &[Arg::str("ticket", true), Arg::str("base", false)],
     },
     Tool {
         name: "close_ticket",
         description: "Close a ticket: emit `ticket.closed` through the control socket; the daemon (or the next drain) removes its worktree.",
-        args: &[Arg {
-            name: "ticket",
-            ty: "string",
-            min: None,
-            required: true,
-            default: None,
-        }],
+        args: &[Arg::str("ticket", true)],
+    },
+    Tool {
+        name: "list_tickets",
+        description: "Every tracked ticket with its context: title, stage, plan, code, gate, plant-manager and pull-request status, and the jobs running for it.",
+        args: &[],
+    },
+    Tool {
+        name: "get_ticket",
+        description: "The full view of one ticket: its ticket, plan, code, gate, plant-manager and merge records, the spec text, and its recent events.",
+        args: &[Arg::str("ticket", true)],
+    },
+    Tool {
+        name: "pm_decide",
+        description: "Record the plant manager's decision on a ticket's latest review (approve, revise or respec) through the control socket, posting it when configured.",
+        args: &[
+            Arg::str("ticket", true),
+            Arg::str_enum("decision", &["approve", "revise", "respec"]),
+            Arg::str("note", false),
+            Arg::str_default("by", "mcp"),
+        ],
+    },
+    Tool {
+        name: "resolve_gate",
+        description: "Resolve a gate held on a ticket (pass or fail) through the control socket; refused when the ticket's gate is not held.",
+        args: &[
+            Arg::str("ticket", true),
+            Arg::str_enum("decision", &["pass", "fail"]),
+            Arg::str("reason", false),
+            Arg::str_default("by", "mcp"),
+        ],
+    },
+];
+
+/// One MCP resource: a fixed read of one tool. The one table drives both
+/// `resources/list` and `resources/read`, and the read goes through the
+/// same [`run_tool`] as `tools/call`, so there is no second
+/// implementation.
+struct Resource {
+    uri: &'static str,
+    name: &'static str,
+    description: &'static str,
+    /// The tool the resource reads.
+    tool: &'static str,
+    /// The fixed arguments the tool is called with.
+    args: &'static [(&'static str, ArgDefault)],
+}
+
+static RESOURCES: &[Resource] = &[
+    Resource {
+        uri: "fabricate://state",
+        name: "factory state",
+        description: "The factory's current state (the factory_status tool).",
+        tool: "factory_status",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://metrics",
+        name: "metrics",
+        description: "The inbox audit trail summarized (the get_metrics tool).",
+        tool: "get_metrics",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://logs/recent",
+        name: "recent logs",
+        description: "The last 20 inbox events (the tail_logs tool).",
+        tool: "tail_logs",
+        args: &[("last", ArgDefault::Int(20))],
+    },
+    Resource {
+        uri: "fabricate://tickets",
+        name: "tickets",
+        description: "Every tracked ticket with its context (the list_tickets tool).",
+        tool: "list_tickets",
+        args: &[],
     },
 ];
 
@@ -219,6 +300,9 @@ impl Tool {
             let mut p = json!({ "type": a.ty });
             if let Some(min) = a.min {
                 p["minimum"] = json!(min);
+            }
+            if let Some(choices) = a.choices {
+                p["enum"] = json!(choices);
             }
             props.insert(a.name.to_owned(), p);
         }
@@ -250,6 +334,15 @@ impl Tool {
                 Some(v) => {
                     if !valid_value(v, a.ty, a.min) {
                         return Err(format!("`{}` must be a {}", a.name, a.ty));
+                    }
+                    if let Some(choices) = a.choices {
+                        if !v.as_str().is_some_and(|s| choices.contains(&s)) {
+                            return Err(format!(
+                                "`{}` must be one of {}",
+                                a.name,
+                                choices.join(", ")
+                            ));
+                        }
                     }
                     out.insert(a.name.to_owned(), v.clone());
                 }
@@ -294,6 +387,22 @@ fn tools_list() -> Vec<Value> {
         .collect()
 }
 
+/// The resources, in table order.
+fn resources_list() -> Value {
+    let resources = RESOURCES
+        .iter()
+        .map(|r| {
+            json!({
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mimeType": "application/json",
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "resources": resources })
+}
+
 fn initialize_result(params: Option<&Value>) -> Value {
     let pv = params
         .and_then(|p| p.get("protocolVersion"))
@@ -304,7 +413,7 @@ fn initialize_result(params: Option<&Value>) -> Value {
     };
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "fabricate", "version": env!("CARGO_PKG_VERSION") },
     })
 }
@@ -359,6 +468,60 @@ fn call_response(cfg: &Config, status: StatusFn, id: Value, params: Option<&Valu
     }
 }
 
+/// `resources/read`: look the uri up in the one table and run the tool it
+/// names through the same [`run_tool`] as `tools/call`. A missing or
+/// non-string uri, and an unknown uri, are -32602; a tool that fails at
+/// run time is -32603.
+fn resources_read_response(
+    cfg: &Config,
+    status: StatusFn,
+    id: Value,
+    params: Option<&Value>,
+) -> String {
+    let uri = match params.and_then(|p| p.get("uri")) {
+        Some(u) if u.is_string() => u.as_str().unwrap(),
+        _ => {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params: params.uri must be a string".to_owned(),
+            )
+        }
+    };
+    let resource = match RESOURCES.iter().find(|r| r.uri == uri) {
+        Some(r) => r,
+        None => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Resource not found: {uri}"),
+                Some(json!({ "uri": uri })),
+            )
+        }
+    };
+    let tool = TOOLS
+        .iter()
+        .find(|t| t.name == resource.tool)
+        .expect("the resource table names real tools");
+    let mut args = Map::new();
+    for (name, value) in resource.args {
+        args.insert((*name).to_owned(), value.value());
+    }
+    match run_tool(cfg, status, tool, &Value::Object(args)) {
+        Ok(v) => result_response(
+            id,
+            json!({
+                "contents": [{
+                    "uri": resource.uri,
+                    "mimeType": "application/json",
+                    "text": v.to_string(),
+                }],
+            }),
+        ),
+        Err(e) => error_response(id, -32603, format!("Internal error: {e}")),
+    }
+}
+
 /// Run one validated tool. A runtime failure is a tool error (`isError`
 /// true), not a JSON-RPC error.
 fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, String> {
@@ -399,8 +562,27 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
             cfg,
             &json!({ "cmd": "close", "ticket": args["ticket"] }).to_string(),
         ),
+        "list_tickets" => Ok(json!(crate::ticket_view::list(cfg)?)),
+        "get_ticket" => crate::ticket_view::detail(cfg, args["ticket"].as_str().unwrap()),
+        "pm_decide" => control_call(cfg, &decide_command("decide", args, "note")),
+        "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
         _ => unreachable!("the tool table is the only definition"),
     }
+}
+
+/// The control line for the decision tools: the fixed fields plus the
+/// optional note/reason, omitted when absent.
+fn decide_command(cmd: &str, args: &Value, optional: &str) -> String {
+    let mut c = json!({
+        "cmd": cmd,
+        "ticket": args["ticket"],
+        "decision": args["decision"],
+        "by": args["by"],
+    });
+    if args.get(optional).is_some() {
+        c[optional] = args[optional].clone();
+    }
+    c.to_string()
 }
 
 /// One control line over the local socket; a reply with "ok": false is a
@@ -428,10 +610,14 @@ fn result_response(id: Value, result: Value) -> String {
 }
 
 fn error_response(id: Value, code: i64, message: String) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message },
-    })
-    .to_string()
+    error_response_data(id, code, message, None)
+}
+
+/// An error response with an optional `data` member.
+fn error_response_data(id: Value, code: i64, message: String, data: Option<Value>) -> String {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(d) = data {
+        error["data"] = d;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error }).to_string()
 }

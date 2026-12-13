@@ -5,6 +5,7 @@
 use fabricate_core::config::Config;
 use fabricate_core::control::handle_line;
 use fabricate_core::event::{Event, TICKET_CLOSED, TICKET_OPENED};
+use fabricate_core::gate::{GateRecord, GateStatus};
 use fabricate_core::inbox::Inbox;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -32,6 +33,21 @@ fn pending_tickets(dir: &Path) -> Vec<serde_json::Value> {
         .map(|p| inbox.read(&p).unwrap())
         .map(|e| json!({ "id": e.id, "kind": e.kind, "source": e.source, "payload": e.payload }))
         .collect()
+}
+
+/// Write one gate record for GH-1, the way the gate stage saves it.
+fn gate_record(dir: &Path, status: GateStatus) {
+    let rec = GateRecord {
+        ticket: "GH-1".into(),
+        spec_hash: "0".into(),
+        failures: 0,
+        status,
+        refs: json!({}),
+        history: vec![],
+    };
+    let p = dir.join("state").join("gates").join("GH-1.json");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
 }
 
 #[test]
@@ -201,4 +217,94 @@ fn bad_json_unknown_cmd_and_missing_fields_are_errors_not_panics() {
         assert!(r["error"].is_string(), "{line:?}");
     }
     assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn resolve_without_a_gate_record_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+
+    let r = reply(
+        &cfg,
+        r#"{"cmd":"resolve","ticket":"GH-1","decision":"pass"}"#,
+    );
+    assert_eq!(r["ok"], json!(false));
+    assert!(
+        r["error"].as_str().unwrap().contains("never been gated"),
+        "{}",
+        r["error"]
+    );
+    assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn resolve_refuses_a_gate_that_is_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    gate_record(dir.path(), GateStatus::Passed);
+
+    let r = reply(
+        &cfg,
+        r#"{"cmd":"resolve","ticket":"GH-1","decision":"pass"}"#,
+    );
+    assert_eq!(r["ok"], json!(false));
+    assert!(
+        r["error"].as_str().unwrap().contains("not held"),
+        "{}",
+        r["error"]
+    );
+    assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn resolve_and_decide_refuse_unknown_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    gate_record(dir.path(), GateStatus::Held);
+
+    let r = reply(
+        &cfg,
+        r#"{"cmd":"resolve","ticket":"GH-1","decision":"maybe"}"#,
+    );
+    assert_eq!(r["ok"], json!(false));
+    assert!(
+        r["error"].as_str().unwrap().contains("unknown decision"),
+        "{}",
+        r["error"]
+    );
+
+    let r = reply(
+        &cfg,
+        r#"{"cmd":"decide","ticket":"GH-1","decision":"maybe"}"#,
+    );
+    assert_eq!(r["ok"], json!(false));
+    assert!(
+        r["error"].as_str().unwrap().contains("unknown decision"),
+        "{}",
+        r["error"]
+    );
+    assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn resolve_releases_a_held_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    gate_record(dir.path(), GateStatus::Held);
+
+    let r = reply(
+        &cfg,
+        r#"{"cmd":"resolve","ticket":"GH-1","decision":"pass"}"#,
+    );
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!("gate.resolve"));
+
+    // The event landed in the inbox with the control channel's by.
+    let events = pending_tickets(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], json!("gate.resolve"));
+    assert_eq!(
+        events[0]["payload"],
+        json!({ "ticket": "GH-1", "decision": "pass", "reason": "", "by": "control" })
+    );
 }

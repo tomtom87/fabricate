@@ -5,8 +5,14 @@
 use fabricate_core::config::Config;
 use fabricate_core::control;
 use fabricate_core::event::Event;
+use fabricate_core::gate::{GateRecord, GateStatus};
 use fabricate_core::inbox::Inbox;
+use fabricate_core::lanes::{Job, LaneState, RunningJob};
 use fabricate_core::mcp;
+use fabricate_core::pm::{PmReader, PmRecord, PmStatus};
+use fabricate_core::probe::Backend;
+use fabricate_core::tickets::TicketRecord;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 /// A tempdir factory: a minimal fabricate.toml whose state_root lives in
@@ -22,6 +28,31 @@ fn factory() -> (tempfile::TempDir, Config) {
     let mut cfg = Config::load(&cfg_path).unwrap();
     cfg.resolve_paths(dir.path());
     (dir, cfg)
+}
+
+/// A factory with a repo checkout and one lane, so the ticket view can
+/// resolve spec paths against the checkout and read lane state.
+fn factory_with_repo() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("fabricate.toml");
+    std::fs::write(
+        &cfg_path,
+        "[factory]\nname = \"mcp\"\nstate_root = \"state\"\n\n\
+         [repo]\nforge = \"github\"\nowner = \"o\"\nname = \"r\"\ncheckout = \"repo\"\n\n\
+         [[lanes]]\nname = \"coder\"\nslots = 1\n",
+    )
+    .unwrap();
+    let mut cfg = Config::load(&cfg_path).unwrap();
+    cfg.resolve_paths(dir.path());
+    (dir, cfg)
+}
+
+/// Write one state file as JSON, creating its parent directories.
+fn write_json(path: &std::path::Path, value: &impl Serialize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
 
 fn ok_status() -> impl Fn(&Config) -> Result<Value, String> {
@@ -61,6 +92,7 @@ fn initialize_returns_server_info_and_tools_capability() {
     assert_eq!(r["id"], 1);
     assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(r["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(r["result"]["capabilities"]["resources"], json!({}));
     assert_eq!(r["result"]["serverInfo"]["name"], "fabricate");
     assert_eq!(
         r["result"]["serverInfo"]["version"],
@@ -127,7 +159,11 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "tail_logs",
             "emit_event",
             "open_ticket",
-            "close_ticket"
+            "close_ticket",
+            "list_tickets",
+            "get_ticket",
+            "pm_decide",
+            "resolve_gate"
         ]
     );
     for t in tools {
@@ -145,6 +181,26 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     assert_eq!(
         by_name("close_ticket")["inputSchema"]["required"],
         json!(["ticket"])
+    );
+    assert_eq!(
+        by_name("get_ticket")["inputSchema"]["required"],
+        json!(["ticket"])
+    );
+    assert_eq!(
+        by_name("pm_decide")["inputSchema"]["required"],
+        json!(["ticket", "decision"])
+    );
+    assert_eq!(
+        by_name("pm_decide")["inputSchema"]["properties"]["decision"]["enum"],
+        json!(["approve", "revise", "respec"])
+    );
+    assert_eq!(
+        by_name("resolve_gate")["inputSchema"]["required"],
+        json!(["ticket", "decision"])
+    );
+    assert_eq!(
+        by_name("resolve_gate")["inputSchema"]["properties"]["decision"]["enum"],
+        json!(["pass", "fail"])
     );
 }
 
@@ -263,24 +319,20 @@ fn control_tools_report_daemon_not_running_as_tool_error() {
     assert!(inbox.history().unwrap().is_empty());
 }
 
+/// A stand-in for `fabricated control`: it binds the real socket path and
+/// answers each of the next `connections` connections with the real
+/// control handler, one line per connection.
 #[cfg(unix)]
-#[test]
-fn control_tools_go_over_the_socket() {
+fn control_server(cfg: &Config, connections: usize) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
 
-    let (_dir, cfg) = factory();
-    let status = ok_status();
-
-    // A stand-in for `fabricated control`: it binds the real socket path
-    // and answers each connection with the real control handler, one
-    // connection per call.
     let sock = control::socket_path(&cfg.factory.state_root);
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&sock).unwrap();
     let server_cfg = cfg.clone();
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+    std::thread::spawn(move || {
+        for _ in 0..connections {
             let (mut stream, _) = listener.accept().unwrap();
             let mut line = String::new();
             std::io::BufReader::new(&stream)
@@ -289,7 +341,15 @@ fn control_tools_go_over_the_socket() {
             let reply = control::handle_line(&server_cfg, line.trim());
             stream.write_all(format!("{reply}\n").as_bytes()).unwrap();
         }
-    });
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn control_tools_go_over_the_socket() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+    let server = control_server(&cfg, 2);
 
     let r = call(
         &cfg,
@@ -328,6 +388,442 @@ fn control_tools_go_over_the_socket() {
     assert!(text.contains("dispatcher-owned"), "{text}");
 
     server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pm_decide_and_resolve_gate_go_over_the_socket() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    write_json(
+        &cfg.factory
+            .state_root
+            .join("state/plant-manager/GH-7/record.json"),
+        &PmRecord {
+            ticket: "GH-7".into(),
+            status: PmStatus::Awaiting,
+            revision: 1,
+            refs: json!({ "ticket": "GH-7" }),
+            reviews: vec![],
+            decisions: vec![],
+        },
+    );
+    write_json(
+        &cfg.factory.state_root.join("state/gates/GH-7.json"),
+        &GateRecord {
+            ticket: "GH-7".into(),
+            spec_hash: "0".into(),
+            failures: 0,
+            status: GateStatus::Held,
+            refs: json!({}),
+            history: vec![],
+        },
+    );
+
+    // Four socket calls: two pm_decide, two resolve_gate.
+    let server = control_server(&cfg, 4);
+
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "pm_decide",
+        r#"{"ticket":"GH-7","decision":"approve","note":"lgtm"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["kind"], "pm.approved");
+
+    // The decision stands: the record is approved, the event is in the
+    // history with the MCP source's by.
+    let rec = PmReader::new(&cfg.factory.state_root)
+        .get("GH-7")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.status, PmStatus::Approved);
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let ev = inbox
+        .history()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "pm.approved")
+        .expect("pm.approved is in the history");
+    assert_eq!(ev.payload["decision"], "approve");
+    assert_eq!(ev.payload["by"], "mcp");
+
+    // A second decision is refused: one decision per review.
+    let r = call(
+        &cfg,
+        &status,
+        "2",
+        "pm_decide",
+        r#"{"ticket":"GH-7","decision":"approve"}"#,
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("already decided"), "{text}");
+
+    // A held gate resolves over the socket.
+    let r = call(
+        &cfg,
+        &status,
+        "3",
+        "resolve_gate",
+        r#"{"ticket":"GH-7","decision":"pass","reason":"ok"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let reply: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["kind"], "gate.resolve");
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let ev = inbox
+        .history()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "gate.resolve")
+        .expect("gate.resolve is in the history");
+    assert_eq!(
+        ev.payload,
+        json!({ "ticket": "GH-7", "decision": "pass", "reason": "ok", "by": "mcp" })
+    );
+
+    // A ticket that was never gated cannot be resolved.
+    let r = call(
+        &cfg,
+        &status,
+        "4",
+        "resolve_gate",
+        r#"{"ticket":"GH-8","decision":"pass"}"#,
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("never been gated"), "{text}");
+
+    // An unknown decision word is refused before the socket is touched.
+    let r = call(
+        &cfg,
+        &status,
+        "5",
+        "pm_decide",
+        r#"{"ticket":"GH-7","decision":"ship"}"#,
+    );
+    assert_eq!(r["error"]["code"], -32602);
+
+    server.join().unwrap();
+}
+
+#[test]
+fn list_tickets_gives_human_context() {
+    let (dir, cfg) = factory_with_repo();
+    let status = ok_status();
+
+    // The spec the events name, in the configured checkout.
+    let specs = dir.path().join("repo/specs");
+    std::fs::create_dir_all(&specs).unwrap();
+    std::fs::write(specs.join("s.md"), "# Add widget export\n").unwrap();
+
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let fetched7 = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "GH-7", "title": "Widget export" }),
+    )
+    .unwrap();
+    let saved = Event::new(
+        "plan.saved",
+        "cli",
+        json!({ "ticket": "GH-7", "plan": "plans/p.md", "spec": "specs/s.md" }),
+    )
+    .unwrap();
+    let done = Event::new("code.done", "cli", json!({ "ticket": "GH-7" })).unwrap();
+    let fetched8 = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "GH-8", "title": "Second thing" }),
+    )
+    .unwrap();
+    for e in [&fetched7, &saved, &done, &fetched8] {
+        inbox.emit(e).unwrap();
+    }
+
+    write_json(
+        &cfg.factory.state_root.join("state/tickets/GH-7.json"),
+        &TicketRecord {
+            ticket: "GH-7".into(),
+            branch: "fabricate/GH-7".into(),
+            path: dir.path().join("worktrees/GH-7"),
+            backend: Backend::Plain,
+            reason: "test".into(),
+            base: None,
+            event_id: fetched7.id.clone(),
+        },
+    );
+    write_json(
+        &cfg.factory.state_root.join("state/lanes/coder.json"),
+        &LaneState {
+            lane: "coder".into(),
+            slots: 1,
+            queued: vec![],
+            running: vec![RunningJob {
+                job: Job {
+                    event_id: done.id.clone(),
+                    kind: done.kind.clone(),
+                    source: done.source.clone(),
+                },
+                slot: 0,
+            }],
+        },
+    );
+
+    let r = call(&cfg, &status, "1", "list_tickets", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let list: Vec<Value> =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["ticket"], "GH-7");
+    assert_eq!(list[1]["ticket"], "GH-8");
+
+    // GH-7: the spec's heading, its record, and the job running for it.
+    let gh7 = &list[0];
+    assert_eq!(gh7["title"], "Add widget export");
+    assert_eq!(gh7["open"], true);
+    assert_eq!(gh7["branch"], "fabricate/GH-7");
+    assert_eq!(gh7["stage"], "code");
+    assert_eq!(gh7["status"], "code.done");
+    assert_eq!(
+        gh7["active"],
+        json!([{ "lane": "coder", "slot": 0, "kind": "code.done", "event_id": done.id }])
+    );
+
+    // GH-8: the issue's title, no record, nothing running.
+    let gh8 = &list[1];
+    assert_eq!(gh8["title"], "Second thing");
+    assert_eq!(gh8["open"], false);
+    assert_eq!(gh8["active"], json!([]));
+    assert!(gh8["code"].is_null());
+    assert!(gh8["gate"].is_null());
+    assert!(gh8["pm"].is_null());
+    assert!(gh8["pr"].is_null());
+}
+
+#[test]
+fn get_ticket_details() {
+    let (dir, cfg) = factory_with_repo();
+    let status = ok_status();
+
+    let specs = dir.path().join("repo/specs");
+    std::fs::create_dir_all(&specs).unwrap();
+    std::fs::write(specs.join("s.md"), "# Add widget export\n").unwrap();
+
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let fetched = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "GH-7", "title": "Widget export" }),
+    )
+    .unwrap();
+    let saved = Event::new(
+        "plan.saved",
+        "cli",
+        json!({ "ticket": "GH-7", "plan": "plans/p.md", "spec": "specs/s.md" }),
+    )
+    .unwrap();
+    let done = Event::new("code.done", "cli", json!({ "ticket": "GH-7" })).unwrap();
+    for e in [&fetched, &saved, &done] {
+        inbox.emit(e).unwrap();
+    }
+
+    write_json(
+        &cfg.factory.state_root.join("state/tickets/GH-7.json"),
+        &TicketRecord {
+            ticket: "GH-7".into(),
+            branch: "fabricate/GH-7".into(),
+            path: dir.path().join("worktrees/GH-7"),
+            backend: Backend::Plain,
+            reason: "test".into(),
+            base: None,
+            event_id: fetched.id.clone(),
+        },
+    );
+    write_json(
+        &cfg.factory.state_root.join("state/gates/GH-7.json"),
+        &GateRecord {
+            ticket: "GH-7".into(),
+            spec_hash: "0".into(),
+            failures: 0,
+            status: GateStatus::Held,
+            refs: json!({}),
+            history: vec![],
+        },
+    );
+    write_json(
+        &cfg.factory
+            .state_root
+            .join("state/plant-manager/GH-7/record.json"),
+        &PmRecord {
+            ticket: "GH-7".into(),
+            status: PmStatus::Awaiting,
+            revision: 1,
+            refs: json!({ "ticket": "GH-7" }),
+            reviews: vec![],
+            decisions: vec![],
+        },
+    );
+
+    let r = call(&cfg, &status, "1", "get_ticket", r#"{"ticket":"GH-7"}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let d: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(d["gate"], "held");
+    assert_eq!(d["pm"], "awaiting");
+    assert!(d["spec"]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("# Add widget export"));
+    let kinds: Vec<&str> = d["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["issue.fetched", "plan.saved", "code.done"]);
+
+    // A ticket that is not tracked is a tool error naming it.
+    let r = call(&cfg, &status, "2", "get_ticket", r#"{"ticket":"GH-99"}"#);
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown ticket"), "{text}");
+
+    // A missing required argument is a JSON-RPC error.
+    let r = call(&cfg, &status, "3", "get_ticket", r#"{}"#);
+    assert_eq!(r["error"]["code"], -32602);
+}
+
+#[test]
+fn resources_list_and_read() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // The four resources, in table order.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#,
+    )
+    .expect("answered");
+    let resources = r["result"]["resources"]
+        .as_array()
+        .expect("a resources array");
+    let uris: Vec<&str> = resources
+        .iter()
+        .map(|x| x["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "fabricate://state",
+            "fabricate://metrics",
+            "fabricate://logs/recent",
+            "fabricate://tickets"
+        ]
+    );
+    for x in resources {
+        assert_eq!(x["mimeType"], "application/json");
+    }
+
+    // A read goes through the same run_tool as tools/call.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"fabricate://state"}}"#,
+    )
+    .expect("answered");
+    let text = r["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("the text is JSON"),
+        json!({ "factory": "t" })
+    );
+    let tool = call(&cfg, &status, "3", "factory_status", r#"{}"#);
+    assert_eq!(text, tool["result"]["content"][0]["text"].as_str().unwrap());
+
+    // The recent-logs resource is the last 20 of the 25 emitted events.
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    for i in 0..25 {
+        inbox
+            .emit(&Event::new("demo.seq", "t", json!({ "n": i })).unwrap())
+            .unwrap();
+    }
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://logs/recent"}}"#,
+    )
+    .expect("answered");
+    let ev: Vec<Value> =
+        serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ev.len(), 20);
+    assert_eq!(ev[0]["payload"]["n"], 5);
+    assert_eq!(ev[19]["payload"]["n"], 24);
+
+    // The tickets resource is the list_tickets tool; the metrics resource,
+    // the get_metrics tool.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"fabricate://tickets"}}"#,
+    )
+    .expect("answered");
+    let tool = call(&cfg, &status, "6", "list_tickets", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"fabricate://metrics"}}"#,
+    )
+    .expect("answered");
+    let tool = call(&cfg, &status, "8", "get_metrics", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+
+    // An unknown uri is -32602 with the uri in data.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"fabricate://nope"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["error"]["code"], -32602);
+    assert_eq!(r["error"]["data"]["uri"], "fabricate://nope");
+
+    // A missing uri is -32602.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["error"]["code"], -32602);
+
+    // A tool that fails at run time is -32603.
+    let boom = |_: &Config| Err("boom".to_owned());
+    let r = rpc(
+        &cfg,
+        &boom,
+        r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"fabricate://state"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["error"]["code"], -32603);
+    assert!(r["error"]["message"].as_str().unwrap().contains("boom"));
 }
 
 #[test]

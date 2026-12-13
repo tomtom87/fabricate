@@ -199,7 +199,7 @@ pub(crate) fn hash(s: &str) -> String {
     format!("{h:016x}")
 }
 
-fn plan_name(rel: &str) -> Result<String, String> {
+pub(crate) fn plan_name(rel: &str) -> Result<String, String> {
     let stem = Path::new(rel)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())

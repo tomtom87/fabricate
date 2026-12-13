@@ -745,11 +745,7 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     if !rest.is_empty() {
         return Err(USAGE.into());
     }
-    let event = Event::new(
-        "gate.resolve",
-        "cli",
-        json!({ "ticket": ticket, "decision": decision, "reason": reason, "by": by }),
-    )?;
+    let event = Event::gate_resolve(ticket, decision, &reason, &by, "cli");
     let path = Inbox::open(&cfg.factory.state_root)?.emit(&event)?;
     print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
 }
@@ -848,25 +844,17 @@ fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
             if !rest.is_empty() {
                 return Err(usage.into());
             }
-            let ev = pm::decide(cfg, ticket, decision, note.as_deref(), &by)?;
+            let (ev, posted) = pm::decide_and_post(cfg, ticket, decision, note.as_deref(), &by)?;
             // The decision is already recorded and announced; a comment that
             // cannot be posted is reported and the command still succeeds.
-            let posted = if cfg.plant_manager.post_decisions {
-                let posted = match fabricate_core::forge::forge_for(cfg) {
-                    Ok(f) => pm::post_decision(cfg, &ev, f.as_ref()),
-                    Err(e) => Err(e.to_string()),
-                };
-                match posted {
-                    Ok(n) => n,
-                    Err(e) => {
-                        eprintln!(
-                            "fabricated: the decision was recorded but the GitHub comment failed: {e}"
-                        );
-                        None
-                    }
+            let posted = match posted {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!(
+                        "fabricated: the decision was recorded but the GitHub comment failed: {e}"
+                    );
+                    None
                 }
-            } else {
-                None
             };
             print(&json!({
                 "event_id": ev.id, "kind": ev.kind, "ticket": ticket,

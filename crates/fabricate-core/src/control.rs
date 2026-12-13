@@ -4,11 +4,13 @@
 //! `{"ok":true,"event_id":"...","kind":"..."}` or `{"ok":false,"error":"..."}`.
 //!
 //! The `emit`, `open` and `close` commands emit events into the inbox, the
-//! same contract `fabricated emit` uses. Kinds the dispatcher owns
-//! (`job.*`, `ticket.worktree.*`) are refused: the control channel must not
-//! make scheduler or worktree decisions. `metrics` is read-only: it
-//! summarizes the inbox audit trail and emits nothing. Nothing here changes
-//! a lane directly, and there are no timers (docs/RULES.md §1).
+//! same contract `fabricated emit` uses. `decide` records a plant-manager
+//! decision (and posts it when configured); `resolve` resolves a held gate.
+//! Kinds the dispatcher owns (`job.*`, `ticket.worktree.*`) are refused:
+//! the control channel must not make scheduler or worktree decisions.
+//! `metrics` is read-only: it summarizes the inbox audit trail and emits
+//! nothing. Nothing here changes a lane directly, and there are no timers
+//! (docs/RULES.md §1).
 
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -44,6 +46,26 @@ enum Command {
     /// Close a ticket: emit `ticket.closed`.
     #[serde(rename = "close")]
     Close { ticket: String },
+    /// Record a plant-manager decision and post it when configured.
+    #[serde(rename = "decide")]
+    Decide {
+        ticket: String,
+        decision: String,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        by: Option<String>,
+    },
+    /// Resolve a held gate: emit `gate.resolve`.
+    #[serde(rename = "resolve")]
+    Resolve {
+        ticket: String,
+        decision: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        by: Option<String>,
+    },
     /// Summarize the inbox audit trail. Read-only: emits nothing.
     #[serde(rename = "metrics")]
     Metrics {
@@ -98,6 +120,18 @@ fn handle(cfg: &Config, line: &str) -> Result<String, String> {
             worktree::ticket_branch(&ticket).map_err(|e| e.to_string())?;
             emit(cfg, &Event::ticket_closed(&ticket))
         }
+        Command::Decide {
+            ticket,
+            decision,
+            note,
+            by,
+        } => decide_reply(cfg, &ticket, &decision, note.as_deref(), by.as_deref()),
+        Command::Resolve {
+            ticket,
+            decision,
+            reason,
+            by,
+        } => resolve_reply(cfg, &ticket, &decision, reason.as_deref(), by.as_deref()),
     }
 }
 
@@ -112,6 +146,78 @@ fn emit(cfg: &Config, event: &Event) -> Result<String, String> {
         "kind": event.kind,
     })
     .to_string())
+}
+
+/// Record a plant-manager decision (and post it when configured) and reply
+/// with the event, its revision, the decision word and the posted number. A
+/// comment failure never undoes the decision: `ok` stays `true` and the
+/// failure comes back in `post_error`.
+fn decide_reply(
+    cfg: &Config,
+    ticket: &str,
+    decision: &str,
+    note: Option<&str>,
+    by: Option<&str>,
+) -> Result<String, String> {
+    worktree::ticket_branch(ticket).map_err(|e| e.to_string())?;
+    let decision = crate::pm::Decision::parse(decision)
+        .ok_or_else(|| format!("unknown decision `{decision}`; use approve, revise or respec"))?;
+    let by = by.unwrap_or("control");
+    let (ev, posted) = crate::pm::decide_and_post(cfg, ticket, decision, note, by)?;
+    let mut reply = json!({
+        "ok": true,
+        "event_id": ev.id,
+        "kind": ev.kind,
+        "revision": ev.payload["revision"],
+        "decision": ev.payload["decision"],
+        "posted": posted.as_ref().ok().copied().flatten(),
+    });
+    if let Err(e) = posted {
+        reply["post_error"] = json!(e);
+    }
+    Ok(reply.to_string())
+}
+
+/// Resolve a held gate: emit `gate.resolve`. Refused when the ticket has
+/// never been gated or its gate is not held.
+fn resolve_reply(
+    cfg: &Config,
+    ticket: &str,
+    decision: &str,
+    reason: Option<&str>,
+    by: Option<&str>,
+) -> Result<String, String> {
+    worktree::ticket_branch(ticket).map_err(|e| e.to_string())?;
+    if decision != "pass" && decision != "fail" {
+        return Err(format!("unknown decision `{decision}`; use pass or fail"));
+    }
+    let root = &cfg.factory.state_root;
+    let gate = crate::gate::GateReader::new(root)
+        .get(ticket)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!("no gate has ever been recorded for {ticket}; it has never been gated")
+        })?;
+    if gate.status != crate::gate::GateStatus::Held {
+        // The status in its serde form: one source of truth.
+        let status = serde_json::to_value(gate.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        return Err(format!(
+            "{ticket}'s gate is {status}, not held; only a held gate can be resolved"
+        ));
+    }
+    emit(
+        cfg,
+        &Event::gate_resolve(
+            ticket,
+            decision,
+            reason.unwrap_or(""),
+            by.unwrap_or("control"),
+            "control",
+        ),
+    )
 }
 
 /// Read-only: summarize the inbox audit trail. Emits nothing.

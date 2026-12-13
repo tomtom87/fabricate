@@ -33,6 +33,7 @@ pub mod secrets;
 pub mod sha256;
 pub mod spec;
 pub mod system1;
+pub mod ticket_view;
 pub mod tickets;
 pub mod webhook;
 pub mod webhook_server;

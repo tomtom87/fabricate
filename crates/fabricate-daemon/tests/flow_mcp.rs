@@ -102,7 +102,11 @@ fn f_mcp_initialize_list_and_status() {
             "tail_logs",
             "emit_event",
             "open_ticket",
-            "close_ticket"
+            "close_ticket",
+            "list_tickets",
+            "get_ticket",
+            "pm_decide",
+            "resolve_gate"
         ]
     );
 
@@ -140,6 +144,71 @@ fn f_mcp_without_control_socket_is_a_tool_error() {
         &cfg,
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_ticket","arguments":{"ticket":"T-1"}}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"]["isError"], true);
+    assert!(lines[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not running"));
+}
+
+#[test]
+fn f_mcp_lists_tickets_and_reads_resources() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    // The one ticket the list must show, opened the way the CLI opens it.
+    run(&cfg, &["open", "T-1"]);
+
+    let lines = mcp(
+        &cfg,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tickets"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"fabricate://state"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://bogus"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 4);
+
+    // Exactly the opened ticket, by name.
+    let list = json(lines[0]["result"]["content"][0]["text"].as_str().unwrap());
+    let tickets = list.as_array().expect("a tickets array");
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(tickets[0]["ticket"], "T-1");
+
+    // The four resources, in table order.
+    let uris: Vec<&str> = lines[1]["result"]["resources"]
+        .as_array()
+        .expect("a resources array")
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "fabricate://state",
+            "fabricate://metrics",
+            "fabricate://logs/recent",
+            "fabricate://tickets"
+        ]
+    );
+
+    // The state resource is exactly what `fabricated state` prints.
+    let text = lines[2]["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(json(text), json(&run(&cfg, &["state"])));
+
+    // An unknown uri is an invalid-params error.
+    assert_eq!(lines[3]["error"]["code"], -32602);
+}
+
+#[test]
+fn f_mcp_resolve_gate_without_control_is_a_tool_error() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    let lines = mcp(
+        &cfg,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_gate","arguments":{"ticket":"T-1","decision":"pass"}}}"#,
         ],
     );
     assert_eq!(lines.len(), 1);

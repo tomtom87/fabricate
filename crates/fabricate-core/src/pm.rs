@@ -830,6 +830,31 @@ pub fn decide(
     Ok(ev)
 }
 
+/// [`decide`], then post it as a comment when `[plant_manager]
+/// post_decisions` is on (exactly what the CLI does). Returns the event and
+/// the post result; a comment failure never undoes the decision, so it comes
+/// back as the `Err` half for the caller to report while the decision stands.
+pub fn decide_and_post(
+    cfg: &Config,
+    ticket: &str,
+    decision: Decision,
+    note: Option<&str>,
+    by: &str,
+) -> Result<(Event, Result<Option<u64>, String>), String> {
+    let ev = decide(cfg, ticket, decision, note, by)?;
+    let posted = if cfg.plant_manager.post_decisions {
+        match crate::forge::forge_for(cfg) {
+            Ok(forge) => post_decision(cfg, &ev, forge.as_ref()),
+            // The decision is already recorded and announced; a forge that
+            // cannot be built is a post failure, not a decision failure.
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        Ok(None)
+    };
+    Ok((ev, posted))
+}
+
 /// Post the decision `ev` announces as a comment on the ticket's pull
 /// request (or, with no pull request, its issue), when
 /// `[plant_manager] post_decisions` is on. Returns the number commented on.

@@ -26,6 +26,9 @@ pub const TICKET_WORKTREE_REMOVED: &str = "ticket.worktree.removed";
 /// An issue was fetched from the forge into `<state_root>/issues/`.
 pub const ISSUE_FETCHED: &str = "issue.fetched";
 
+/// A held gate was resolved by a person or the control channel.
+pub const GATE_RESOLVE: &str = "gate.resolve";
+
 /// Kinds owned by the scheduler. They are never routed to lanes.
 pub fn is_scheduler_kind(kind: &str) -> bool {
     matches!(kind, JOB_QUEUED | JOB_CLAIMED | JOB_FINISHED)
@@ -167,6 +170,22 @@ impl Event {
                 "title": title,
                 "file": file
             }),
+        )
+        .expect("static kind is valid")
+    }
+
+    /// A held gate was resolved: `decision` is `pass` or `fail`.
+    pub fn gate_resolve(
+        ticket: &str,
+        decision: &str,
+        reason: &str,
+        by: &str,
+        source: &str,
+    ) -> Self {
+        Self::new(
+            GATE_RESOLVE,
+            source,
+            serde_json::json!({ "ticket": ticket, "decision": decision, "reason": reason, "by": by }),
         )
         .expect("static kind is valid")
     }
