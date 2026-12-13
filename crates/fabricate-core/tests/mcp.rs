@@ -30,6 +30,25 @@ fn factory() -> (tempfile::TempDir, Config) {
     (dir, cfg)
 }
 
+/// A factory whose config names two secrets by reference, so the config
+/// view's no-leak guarantee can be checked end to end.
+fn leaky_factory() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("fabricate.toml");
+    std::fs::write(
+        &cfg_path,
+        "[factory]\nname = \"mcp\"\nstate_root = \"state\"\n\n\
+         [webhook]\nsecret = \"hook\"\n\n\
+         [merge]\ntoken = \"tok\"\n\n\
+         [secrets.hook]\nenv = \"SUPERSECRET_ENV_MARKER\"\n\n\
+         [secrets.tok]\nfile = \"/tmp/SUPERSECRET_FILE_MARKER\"\n",
+    )
+    .unwrap();
+    let mut cfg = Config::load(&cfg_path).unwrap();
+    cfg.resolve_paths(dir.path());
+    (dir, cfg)
+}
+
 /// A factory with a repo checkout and one lane, so the ticket view can
 /// resolve spec paths against the checkout and read lane state.
 fn factory_with_repo() -> (tempfile::TempDir, Config) {
@@ -163,13 +182,20 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "list_tickets",
             "get_ticket",
             "pm_decide",
-            "resolve_gate"
+            "resolve_gate",
+            "get_config",
+            "project_status"
         ]
     );
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
     let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
+    // The two executive views take no arguments.
+    for n in ["get_config", "project_status"] {
+        assert!(by_name(n)["inputSchema"].get("required").is_none(), "{n}");
+        assert_eq!(by_name(n)["inputSchema"]["properties"], json!({}), "{n}");
+    }
     assert_eq!(
         by_name("emit_event")["inputSchema"]["required"],
         json!(["kind"])
@@ -708,7 +734,7 @@ fn resources_list_and_read() {
     let (_dir, cfg) = factory();
     let status = ok_status();
 
-    // The four resources, in table order.
+    // The six resources, in table order.
     let r = rpc(
         &cfg,
         &status,
@@ -728,7 +754,9 @@ fn resources_list_and_read() {
             "fabricate://state",
             "fabricate://metrics",
             "fabricate://logs/recent",
-            "fabricate://tickets"
+            "fabricate://tickets",
+            "fabricate://config",
+            "fabricate://project"
         ]
     );
     for x in resources {
@@ -824,6 +852,78 @@ fn resources_list_and_read() {
     .expect("answered");
     assert_eq!(r["error"]["code"], -32603);
     assert!(r["error"]["message"].as_str().unwrap().contains("boom"));
+}
+
+#[test]
+fn get_config_and_project_status_tools_and_resources() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // tools/call get_config: exactly the config view, serialized.
+    let r = call(&cfg, &status, "1", "get_config", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        fabricate_core::config_view::config_view(&cfg).to_string()
+    );
+
+    // tools/call project_status: parses and has the top-level keys.
+    let r = call(&cfg, &status, "2", "project_status", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("the text is JSON");
+    for k in [
+        "version",
+        "factory",
+        "repo",
+        "tickets",
+        "gates",
+        "code",
+        "attention",
+    ] {
+        assert!(v.get(k).is_some(), "missing top-level key `{k}`");
+    }
+
+    // The resources read through the same tools.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"fabricate://config"}}"#,
+    )
+    .expect("answered");
+    let tool = call(&cfg, &status, "4", "get_config", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"fabricate://project"}}"#,
+    )
+    .expect("answered");
+    let tool = call(&cfg, &status, "6", "project_status", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+}
+
+#[test]
+fn get_config_over_mcp_never_contains_secret_markers() {
+    let (_dir, cfg) = leaky_factory();
+    let status = ok_status();
+    let r = call(&cfg, &status, "1", "get_config", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("SUPERSECRET_ENV_MARKER"), "{text}");
+    assert!(!text.contains("SUPERSECRET_FILE_MARKER"), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(text).expect("the text is JSON")["secrets"]["count"],
+        2
+    );
 }
 
 #[test]

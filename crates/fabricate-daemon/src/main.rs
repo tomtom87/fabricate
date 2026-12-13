@@ -8,7 +8,9 @@
 //! fabricated --config fabricate.toml issue <number> [--ticket T] [--no-open]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
+//! fabricated --config fabricate.toml config
 //! fabricated --config fabricate.toml metrics [--since-ms MS]
+//! fabricated --config fabricate.toml project-status
 //! fabricated --config fabricate.toml log [--last N] [--kind K]
 //! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml lint <spec.md>
@@ -149,7 +151,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | metrics [--since-ms MS] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config | metrics [--since-ms MS] | project-status | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -195,7 +197,9 @@ fn real_main(args: &[String]) -> Res<()> {
         "issue" => issue(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
+        "config" => config_cmd(&cfg, tail),
         "metrics" => metrics(&cfg, tail),
+        "project-status" => project_status_cmd(&cfg, tail),
         "log" => log(&cfg, tail),
         "probe" => probe(&cfg),
         "lint" => lint_spec(&cfg, tail),
@@ -471,6 +475,16 @@ fn state_json(cfg: &Config) -> Res<Value> {
     }))
 }
 
+/// Read-only: the factory's configuration as one JSON object, with no
+/// secret values. Takes no lock and writes nothing, so it is safe next to
+/// the running daemon, like `state`.
+fn config_cmd(cfg: &Config, args: &[String]) -> Res<()> {
+    if !args.is_empty() {
+        return Err(USAGE.into());
+    }
+    print(&fabricate_core::config_view::config_view(cfg))
+}
+
 /// The MCP server: the Model Context Protocol over stdio —
 /// newline-delimited JSON-RPC 2.0, one message per line on stdin, one
 /// response per line on stdout, nothing else on stdout (diagnostics go to
@@ -506,6 +520,15 @@ fn metrics(cfg: &Config, args: &[String]) -> Res<()> {
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     let m = fabricate_core::metrics::collect(&inbox, since)?;
     print(&serde_json::to_value(m)?)
+}
+
+/// Read-only: the project's status as one JSON object. Takes no lock and
+/// writes nothing, so it is safe next to the running daemon, like `state`.
+fn project_status_cmd(cfg: &Config, args: &[String]) -> Res<()> {
+    if !args.is_empty() {
+        return Err(USAGE.into());
+    }
+    print(&fabricate_core::project_view::project_status(cfg)?)
 }
 
 /// Read-only: print the last N events of the inbox audit trail, one JSON

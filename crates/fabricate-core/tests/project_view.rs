@@ -1,0 +1,279 @@
+//! The project status (s22): the version, the repo, the ticket counts,
+//! the gate pass rate and everything waiting on a human. Read-only.
+
+use fabricate_core::config::Config;
+use fabricate_core::event::Event;
+use fabricate_core::gate::{GateRecord, GateStatus};
+use fabricate_core::inbox::Inbox;
+use fabricate_core::lanes::{Job, LaneState, RunningJob};
+use fabricate_core::pm::{PmRecord, PmStatus};
+use fabricate_core::probe::Backend;
+use fabricate_core::project_view;
+use fabricate_core::ticket_view;
+use fabricate_core::tickets::TicketRecord;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+/// A tempdir factory with one lane, loaded the way the daemon loads it.
+fn factory() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("fabricate.toml");
+    std::fs::write(
+        &cfg_path,
+        "[factory]\nname = \"pv\"\nstate_root = \"state\"\n\n\
+         [[lanes]]\nname = \"coder\"\nslots = 1\n",
+    )
+    .unwrap();
+    let mut cfg = Config::load(&cfg_path).unwrap();
+    cfg.resolve_paths(dir.path());
+    (dir, cfg)
+}
+
+/// Write one state file as JSON, creating its parent directories.
+fn write_json(path: &std::path::Path, value: &impl Serialize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+/// Every file under `root`, relative to it, sorted.
+fn listing(root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The three-ticket state: A open with a held gate and an awaiting plant
+/// manager, B open with a running job whose event is B's last event
+/// (`gate.escalated`), C tracked but closed. Plus the gate history:
+/// three passes and one fail, naming no ticket.
+fn three_tickets(cfg: &Config) {
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    let fetched_a = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "T-A", "title": "Alpha work" }),
+    )
+    .unwrap();
+    let held_a = Event::new("gate.held", "cli", json!({ "ticket": "T-A" })).unwrap();
+    let fetched_b = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "T-B", "title": "Beta work" }),
+    )
+    .unwrap();
+    let escalated_b = Event::new("gate.escalated", "cli", json!({ "ticket": "T-B" })).unwrap();
+    let fetched_c = Event::new(
+        "issue.fetched",
+        "cli",
+        json!({ "ticket": "T-C", "title": "Gamma work" }),
+    )
+    .unwrap();
+    for e in [&fetched_a, &held_a, &fetched_b, &escalated_b, &fetched_c] {
+        inbox.emit(e).unwrap();
+    }
+    for _ in 0..3 {
+        inbox
+            .emit(&Event::new("gate.passed", "cli", json!({})).unwrap())
+            .unwrap();
+    }
+    inbox
+        .emit(&Event::new("gate.failed", "cli", json!({})).unwrap())
+        .unwrap();
+
+    write_json(
+        &cfg.factory.state_root.join("state/tickets/T-A.json"),
+        &TicketRecord {
+            ticket: "T-A".into(),
+            branch: "fabricate/T-A".into(),
+            path: cfg.factory.state_root.join("wt/T-A"),
+            backend: Backend::Plain,
+            reason: "test".into(),
+            base: None,
+            event_id: fetched_a.id.clone(),
+        },
+    );
+    write_json(
+        &cfg.factory.state_root.join("state/tickets/T-B.json"),
+        &TicketRecord {
+            ticket: "T-B".into(),
+            branch: "fabricate/T-B".into(),
+            path: cfg.factory.state_root.join("wt/T-B"),
+            backend: Backend::Plain,
+            reason: "test".into(),
+            base: None,
+            event_id: fetched_b.id.clone(),
+        },
+    );
+    write_json(
+        &cfg.factory.state_root.join("state/gates/T-A.json"),
+        &GateRecord {
+            ticket: "T-A".into(),
+            spec_hash: "0".into(),
+            failures: 0,
+            status: GateStatus::Held,
+            refs: json!({}),
+            history: vec![],
+        },
+    );
+    write_json(
+        &cfg.factory
+            .state_root
+            .join("state/plant-manager/T-A/record.json"),
+        &PmRecord {
+            ticket: "T-A".into(),
+            status: PmStatus::Awaiting,
+            revision: 1,
+            refs: json!({ "ticket": "T-A" }),
+            reviews: vec![],
+            decisions: vec![],
+        },
+    );
+    // B's running job: the lane's running entry names B's last event.
+    write_json(
+        &cfg.factory.state_root.join("state/lanes/coder.json"),
+        &LaneState {
+            lane: "coder".into(),
+            slots: 1,
+            queued: vec![],
+            running: vec![RunningJob {
+                job: Job {
+                    event_id: escalated_b.id.clone(),
+                    kind: escalated_b.kind.clone(),
+                    source: escalated_b.source.clone(),
+                },
+                slot: 0,
+            }],
+        },
+    );
+}
+
+#[test]
+fn empty_factory_is_all_zero() {
+    let (_dir, cfg) = factory();
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["factory"], "pv");
+    assert!(v["repo"].is_null());
+    assert_eq!(
+        v["tickets"],
+        json!({
+            "total": 0, "open": 0, "closed": 0, "in_progress": 0,
+            "held_gates": 0, "escalated": 0, "awaiting_pm": 0, "items": []
+        })
+    );
+    assert_eq!(
+        v["gates"],
+        json!({ "passed": 0, "failed": 0, "pass_rate_percent": null })
+    );
+    assert_eq!(
+        v["code"],
+        json!({ "done": 0, "failed": 0, "rejected": 0, "escalated": 0 })
+    );
+    assert_eq!(v["attention"], json!([]));
+}
+
+#[test]
+fn three_tickets_count_and_attention() {
+    let (_dir, cfg) = factory();
+    three_tickets(&cfg);
+    let v = project_view::project_status(&cfg).expect("the status");
+
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["factory"], "pv");
+    assert!(v["repo"].is_null());
+    assert_eq!(
+        v["tickets"],
+        json!({
+            "total": 3,
+            "open": 2,
+            "closed": 1,
+            "in_progress": 1,
+            "held_gates": 1,
+            "escalated": 1,
+            "awaiting_pm": 1,
+            "items": [
+                {
+                    "ticket": "T-A",
+                    "title": "Alpha work",
+                    "stage": "gate",
+                    "status": "gate.held",
+                    "gate": "held",
+                    "pm": "awaiting",
+                    "pr": null,
+                    "in_progress": false
+                },
+                {
+                    "ticket": "T-B",
+                    "title": "Beta work",
+                    "stage": "gate",
+                    "status": "gate.escalated",
+                    "gate": null,
+                    "pm": null,
+                    "pr": null,
+                    "in_progress": true
+                }
+            ]
+        })
+    );
+    assert_eq!(
+        v["attention"],
+        json!([
+            {
+                "ticket": "T-A", "title": "Alpha work",
+                "kind": "awaiting_pm",
+                "reason": "plant manager decision pending"
+            },
+            {
+                "ticket": "T-A", "title": "Alpha work",
+                "kind": "held_gate",
+                "reason": "gate held, waiting for a pass/fail resolve"
+            },
+            {
+                "ticket": "T-B", "title": "Beta work",
+                "kind": "escalated",
+                "reason": "escalated: gate.escalated"
+            }
+        ])
+    );
+    assert_eq!(
+        v["gates"],
+        json!({ "passed": 3, "failed": 1, "pass_rate_percent": 75 })
+    );
+    assert_eq!(
+        v["code"],
+        json!({ "done": 0, "failed": 0, "rejected": 0, "escalated": 0 })
+    );
+}
+
+#[test]
+fn counts_match_ticket_view_and_it_writes_nothing() {
+    let (_dir, cfg) = factory();
+    three_tickets(&cfg);
+    let first = project_view::project_status(&cfg).expect("the status");
+
+    // Spot check against the ticket list the status reuses.
+    let list: Vec<Value> = ticket_view::list(&cfg).expect("the ticket list");
+    let open = list.iter().filter(|t| t["open"] == json!(true)).count();
+    assert_eq!(first["tickets"]["total"], list.len() as u64);
+    assert_eq!(first["tickets"]["open"], open as u64);
+    assert_eq!(first["tickets"]["closed"], (list.len() - open) as u64);
+
+    // It writes nothing: the state tree is unchanged by a second call.
+    let before = listing(&cfg.factory.state_root);
+    let second = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(second, first);
+    assert_eq!(listing(&cfg.factory.state_root), before);
+}

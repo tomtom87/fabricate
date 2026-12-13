@@ -106,7 +106,9 @@ fn f_mcp_initialize_list_and_status() {
             "list_tickets",
             "get_ticket",
             "pm_decide",
-            "resolve_gate"
+            "resolve_gate",
+            "get_config",
+            "project_status"
         ]
     );
 
@@ -177,7 +179,7 @@ fn f_mcp_lists_tickets_and_reads_resources() {
     assert_eq!(tickets.len(), 1);
     assert_eq!(tickets[0]["ticket"], "T-1");
 
-    // The four resources, in table order.
+    // The six resources, in table order.
     let uris: Vec<&str> = lines[1]["result"]["resources"]
         .as_array()
         .expect("a resources array")
@@ -190,7 +192,9 @@ fn f_mcp_lists_tickets_and_reads_resources() {
             "fabricate://state",
             "fabricate://metrics",
             "fabricate://logs/recent",
-            "fabricate://tickets"
+            "fabricate://tickets",
+            "fabricate://config",
+            "fabricate://project"
         ]
     );
 

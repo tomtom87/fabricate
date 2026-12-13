@@ -245,6 +245,16 @@ static TOOLS: &[Tool] = &[
             Arg::str_default("by", "mcp"),
         ],
     },
+    Tool {
+        name: "get_config",
+        description: "The factory's configuration: workers, coders, gates/CI, System 1, webhook, plant manager and repo/paths, with no secret values (the same JSON as `fabricated config`).",
+        args: &[],
+    },
+    Tool {
+        name: "project_status",
+        description: "The project's status: version, repo, ticket counts, gate pass rate and everything waiting on a human (the same JSON as `fabricated project-status`).",
+        args: &[],
+    },
 ];
 
 /// One MCP resource: a fixed read of one tool. The one table drives both
@@ -288,6 +298,20 @@ static RESOURCES: &[Resource] = &[
         name: "tickets",
         description: "Every tracked ticket with its context (the list_tickets tool).",
         tool: "list_tickets",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://config",
+        name: "config",
+        description: "The factory's configuration (the get_config tool).",
+        tool: "get_config",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://project",
+        name: "project status",
+        description: "The project's status (the project_status tool).",
+        tool: "project_status",
         args: &[],
     },
 ];
@@ -566,6 +590,8 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "get_ticket" => crate::ticket_view::detail(cfg, args["ticket"].as_str().unwrap()),
         "pm_decide" => control_call(cfg, &decide_command("decide", args, "note")),
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
+        "get_config" => Ok(crate::config_view::config_view(cfg)),
+        "project_status" => crate::project_view::project_status(cfg),
         _ => unreachable!("the tool table is the only definition"),
     }
 }
