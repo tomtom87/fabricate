@@ -373,6 +373,8 @@ control commands, [control.md](control.md)); four MCP resources (`fabricate://st
 Added 2026-12-14: two executive views, `get_config` and `project_status` (twelve tools, six resources; also `fabricated config` and
 `fabricated project-status`, [mcp.md](mcp.md)): the effective workers, coders, CI, System 1 and webhook configuration with no secret values, and
 the semver, ticket counts, gate pass rate and the list of everything waiting on a human.
+Added 2026-12-14: code graph data, `code_graph` (thirteen tools, seven resources; also `fabricated graph` and the resource `fabricate://graph`, [mcp.md](mcp.md)):
+the managed repo's workspace crates and the dependencies between them, from `cargo metadata`; a non-Rust repo or a metadata failure gives a structured error with an empty graph.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder

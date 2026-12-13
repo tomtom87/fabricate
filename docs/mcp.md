@@ -14,7 +14,7 @@ without a bespoke chat client.
   notifications are never answered.
 - No network listener, no timers, no threads, no new dependencies, and no lock
   (like `state`), so it is safe next to a running daemon.
-- Reads (`factory_status`, `get_metrics`, `tail_logs`, `list_tickets`, `get_ticket`, `get_config`, `project_status`) use the same
+- Reads (`factory_status`, `get_metrics`, `tail_logs`, `list_tickets`, `get_ticket`, `get_config`, `project_status`, `code_graph`) use the same
   code as `fabricated state`, `metrics` and `log`, plus one read-only ticket view. Changes
   (`emit_event`, `open_ticket`, `close_ticket`, `pm_decide`, `resolve_gate`) go over the existing [control socket](control.md), so its
   invariants (dispatcher-owned kinds refused, ticket name checks) stay the single
@@ -35,6 +35,7 @@ without a bespoke chat client.
 | `get_ticket` | `ticket` string | one ticket in full (see below); an unknown ticket is a tool error |
 | `get_config` | none | the factory's configuration, with no secret values (see below); the JSON `fabricated config` prints |
 | `project_status` | none | version, repo, ticket counts, gate pass rate and what waits on a human (see below); the JSON `fabricated project-status` prints |
+| `code_graph` | none | the managed repo's crate dependency graph (see below); the JSON `fabricated graph` prints |
 | `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
 | `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
@@ -68,12 +69,24 @@ when it has a ticket record or appears in the inbox history. Each entry has `tic
 `escalated`) and `attention`: one entry per reason (`awaiting_pm`, `held_gate`, `escalated`) per open ticket, which is
 everything waiting on a human. Both are read-only and take no lock.
 
+## Code graph
+
+`code_graph` (`fabricated graph`) returns the managed repo's crate dependency graph, built from
+`cargo metadata --format-version 1 --no-deps` run in `repo.checkout`: `repo`, `checkout`, `ok`, `error`,
+`nodes`, `edges` and `counts` (`nodes`, `edges`). Each node is a workspace crate: `id` and `name` (the crate name),
+`kind` (`crate`), `version` and `path` (its directory relative to the workspace root, `.` for a root package).
+Each edge is `from`, `to` (crate names; `from` depends on `to`) and `kind` (`normal`, `dev` or `build`);
+dependencies on crates outside the workspace are left out. Nodes are sorted by name, edges by (from, to, kind).
+When no checkout is configured, the checkout has no `Cargo.toml`, or `cargo metadata` fails, the result is the same
+object with `ok` false, an `error` text and empty `nodes`/`edges` (the CLI still exits 0). Top-level modules are not
+included yet. Read-only, takes no lock.
+
 ## Resources
 
-Six fixed JSON resources read through the same code as the tools (`resources/list`,
+Seven fixed JSON resources read through the same code as the tools (`resources/list`,
 `resources/read`; `mimeType` `application/json`): `fabricate://state` (`factory_status`),
 `fabricate://metrics` (`get_metrics`), `fabricate://logs/recent` (`tail_logs`, last 20) and
-`fabricate://tickets` (`list_tickets`), `fabricate://config` (`get_config`) and `fabricate://project` (`project_status`). An unknown or missing uri is `-32602`; a read that fails at
+`fabricate://tickets` (`list_tickets`), `fabricate://config` (`get_config`), `fabricate://project` (`project_status`) and `fabricate://graph` (`code_graph`). An unknown or missing uri is `-32602`; a read that fails at
 run time is `-32603`.
 
 ## Quick setup
