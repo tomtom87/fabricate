@@ -882,6 +882,11 @@ pub struct WebhookConfig {
     /// milliseconds. Default 30000; 0 is refused at startup.
     #[serde(default)]
     pub read_timeout_ms: Option<u64>,
+    /// How many delivery records the seen store keeps: the most recent are
+    /// retained, the oldest are pruned. Default 1000; 0 is refused at
+    /// startup.
+    #[serde(default)]
+    pub seen_limit: Option<usize>,
 }
 
 impl WebhookConfig {
@@ -898,5 +903,11 @@ impl WebhookConfig {
             Some(ms) => std::time::Duration::new(ms / 1000, (ms % 1000) as u32 * 1_000_000),
             None => crate::webhook_server::DEFAULT_READ_TIMEOUT,
         }
+    }
+    /// The seen store limit: the most delivery records kept. Default
+    /// [`crate::webhook_server::DEFAULT_SEEN_LIMIT`].
+    pub fn seen_limit(&self) -> usize {
+        self.seen_limit
+            .unwrap_or(crate::webhook_server::DEFAULT_SEEN_LIMIT)
     }
 }

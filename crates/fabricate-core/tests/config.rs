@@ -102,3 +102,29 @@ fn loads_from_file() {
     let cfg = Config::load(&path).expect("load");
     assert_eq!(cfg.factory.name, "homelab");
 }
+
+#[test]
+fn webhook_seen_limit_parses() {
+    let s = format!("{SAMPLE}\n[webhook]\nseen_limit = 5\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(cfg.webhook.seen_limit(), 5);
+}
+
+#[test]
+fn webhook_seen_limit_defaults_to_1000() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert_eq!(
+        cfg.webhook.seen_limit(),
+        fabricate_core::webhook_server::DEFAULT_SEEN_LIMIT
+    );
+    assert_eq!(cfg.webhook.seen_limit(), 1000);
+}
+
+#[test]
+fn webhook_rejects_unknown_keys() {
+    let s = format!("{SAMPLE}\n[webhook]\nseen_limit_typo = 5\n");
+    assert!(matches!(
+        Config::from_toml_str(&s),
+        Err(ConfigError::Parse(_))
+    ));
+}

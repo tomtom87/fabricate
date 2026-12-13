@@ -67,6 +67,29 @@ secret = "webhook_secret"
 env = "F18_WEBHOOK_SECRET"
 "#;
 
+/// `[webhook]` with a zero seen limit: the command must refuse to start.
+const ZERO_SEEN_LIMIT_CONFIG: &str = r#"
+[factory]
+name = "flow-f18"
+state_root = "state"
+
+[webhook]
+listen = "127.0.0.1:0"
+secret = "webhook_secret"
+seen_limit = 0
+
+[secrets.webhook_secret]
+env = "F18_WEBHOOK_SECRET"
+
+[[lanes]]
+name = "operator"
+slots = 1
+
+[[routes]]
+kind = "forge.issue.opened"
+lane = "operator"
+"#;
+
 /// `[webhook]` with a short read timeout: a client that stalls in the
 /// middle of its request head is closed after the timeout.
 const STALLED_CONFIG: &str = r#"
@@ -291,6 +314,28 @@ fn f18_no_secret_is_an_error() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("no [webhook] secret is configured"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn f18_a_zero_seen_limit_is_refused() {
+    let (_dir, cfg) = common::factory(ZERO_SEEN_LIMIT_CONFIG);
+    // The secret resolves fine (the env var is set); the zero seen limit is
+    // what must be refused.
+    let out = Command::new(common::BIN)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("webhook")
+        .env(SECRET_ENV, SECRET)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn fabricated webhook");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[webhook] seen_limit must be at least 1"),
         "stderr: {stderr}"
     );
 }

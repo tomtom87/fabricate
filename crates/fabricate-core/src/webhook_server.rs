@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::inbox::Inbox;
 use crate::webhook::{translate, Delivery, WebhookError};
@@ -38,6 +38,10 @@ const MAX_DELIVERY_ID: usize = 128;
 /// default for `[webhook] read_timeout_ms`.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::new(30, 0);
 
+/// The most delivery records the seen store keeps: the default for
+/// `[webhook] seen_limit`.
+pub const DEFAULT_SEEN_LIMIT: usize = 1000;
+
 /// One process-wide lock held across the seen-check, the emit and the
 /// record, so two concurrent deliveries with the same id make one event.
 static SEEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -50,13 +54,14 @@ pub fn handle_connection(
     path: &str,
     inbox: &Inbox,
     seen_dir: &Path,
+    seen_limit: usize,
 ) -> std::io::Result<u16> {
     let mut conn = BufReader::new(stream);
     let outcome = match read_head(&mut conn) {
         Err(RequestError::TooLarge) => simple(431, None, "request header fields too large"),
         Err(RequestError::Bad) => simple(400, None, "bad request"),
         Err(RequestError::Io(e)) => return Err(e),
-        Ok(head) => match route(&mut conn, head, secret, path, inbox, seen_dir) {
+        Ok(head) => match route(&mut conn, head, secret, path, inbox, seen_dir, seen_limit) {
             Err(RequestError::Io(e)) => return Err(e),
             Err(RequestError::Bad) => simple(400, None, "bad content length"),
             // The body length is checked before the body is read, so this
@@ -91,6 +96,7 @@ pub fn serve(
     path: String,
     inbox: Inbox,
     seen_dir: &Path,
+    seen_limit: usize,
     read_timeout: Duration,
 ) {
     if let Err(e) = std::fs::create_dir_all(seen_dir) {
@@ -108,7 +114,7 @@ pub fn serve(
         let inbox = inbox.clone();
         let seen_dir = seen_dir.to_path_buf();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &secret, &path, &inbox, &seen_dir);
+            let _ = handle_connection(stream, &secret, &path, &inbox, &seen_dir, seen_limit);
         });
     }
 }
@@ -232,6 +238,7 @@ fn route(
     path: &str,
     inbox: &Inbox,
     seen_dir: &Path,
+    seen_limit: usize,
 ) -> Result<Outcome, RequestError> {
     if head.method != "POST" {
         return Ok(simple(405, Some("POST"), "method not allowed"));
@@ -301,7 +308,7 @@ fn route(
                     // still answers 202, because the event is already in
                     // the inbox.
                     if dedup {
-                        let _ = record_seen(seen_dir, &delivery.id, &event.id);
+                        let _ = record_seen(seen_dir, seen_limit, &delivery.id, &event.id);
                     }
                     Ok(Outcome {
                         status: 202,
@@ -329,10 +336,61 @@ fn safe_id(id: &str) -> bool {
 /// Remember that delivery id `delivery_id` produced `event_id`: write the
 /// event id to a temp name in `seen_dir` and rename it over
 /// `seen_dir/<delivery_id>`, so a reader never sees a half-written file.
-fn record_seen(seen_dir: &Path, delivery_id: &str, event_id: &str) -> std::io::Result<()> {
+/// Then prune the store back down to `seen_limit` records. The caller holds
+/// the seen lock, so no other record is written or pruned in between.
+fn record_seen(
+    seen_dir: &Path,
+    seen_limit: usize,
+    delivery_id: &str,
+    event_id: &str,
+) -> std::io::Result<()> {
     let tmp = seen_dir.join(format!(".{delivery_id}.tmp"));
     std::fs::write(&tmp, event_id)?;
-    std::fs::rename(&tmp, seen_dir.join(delivery_id))
+    std::fs::rename(&tmp, seen_dir.join(delivery_id))?;
+    prune_seen(seen_dir, delivery_id, seen_limit);
+    Ok(())
+}
+
+/// Prune the seen store down to `limit` records, keeping the most recent by
+/// modified time. `keep` (the delivery id just recorded) is never removed,
+/// even when its mtime ties or `limit` is 1. The candidates are the other
+/// regular files whose name does not start with `.` — temp files are never
+/// touched. When the store holds more than `limit` records, the oldest
+/// candidates are removed, ordered by modified time ascending, ties broken
+/// by name ascending. Best-effort: every I/O error (read_dir, metadata,
+/// remove_file) is ignored, so a failed prune never changes the 202 answer.
+fn prune_seen(seen_dir: &Path, keep: &str, limit: usize) {
+    let mut candidates: Vec<(SystemTime, String)> = Vec::new();
+    let entries = match std::fs::read_dir(seen_dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == keep {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((mtime, name));
+    }
+    // The just-recorded id occupies one of the `limit` slots: prune only
+    // when the other records already fill them.
+    if candidates.len() < limit {
+        return;
+    }
+    let to_remove = candidates.len() + 1 - limit;
+    // Oldest first; ties broken by name ascending.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, name) in candidates.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(seen_dir.join(&name));
+    }
 }
 
 fn write_response(
