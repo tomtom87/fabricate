@@ -9,6 +9,7 @@
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml config
+//! fabricated --config fabricate.toml config set <key> <json-value> [--dry-run]
 //! fabricated --config fabricate.toml metrics [--since-ms MS]
 //! fabricated --config fabricate.toml project-status
 //! fabricated --config fabricate.toml graph
@@ -152,7 +153,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config | metrics [--since-ms MS] | project-status | graph | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | metrics [--since-ms MS] | project-status | graph | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -477,14 +478,40 @@ fn state_json(cfg: &Config) -> Res<Value> {
     }))
 }
 
-/// Read-only: the factory's configuration as one JSON object, with no
-/// secret values. Takes no lock and writes nothing, so it is safe next to
-/// the running daemon, like `state`.
+/// The factory's configuration as one JSON object, with no secret
+/// values. Takes no lock and writes nothing, so it is safe next to the
+/// running daemon, like `state`.
+///
+/// `config set <key> <json-value> [--dry-run]` changes one setting in the
+/// config file by its view key (comments and formatting survive); the
+/// result is re-validated before it is written and audited as a
+/// `config.changed` event. A json-value that is not valid JSON is a JSON
+/// string.
 fn config_cmd(cfg: &Config, args: &[String]) -> Res<()> {
-    if !args.is_empty() {
+    let (sub, rest) = match args.split_first() {
+        None => return print(&fabricate_core::config_view::config_view(cfg)),
+        Some((sub, rest)) => (sub, rest),
+    };
+    if sub != "set" {
         return Err(USAGE.into());
     }
-    print(&fabricate_core::config_view::config_view(cfg))
+    let [key, value, flags @ ..] = rest else {
+        return Err(USAGE.into());
+    };
+    let mut dry_run = false;
+    for f in flags {
+        if f != "--dry-run" {
+            return Err(USAGE.into());
+        }
+        dry_run = true;
+    }
+    let value: Value = serde_json::from_str(value).unwrap_or_else(|_| json!(value.as_str()));
+    let path = cfg
+        .source_path
+        .clone()
+        .ok_or_else(|| "config file path unknown".to_owned())?;
+    let v = fabricate_core::config_edit::set_config(&path, key, &value, dry_run)?;
+    print(&v)
 }
 
 /// The MCP server: the Model Context Protocol over stdio —

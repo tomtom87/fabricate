@@ -92,7 +92,8 @@ struct Tool {
 /// rules both come from it.
 struct Arg {
     name: &'static str,
-    /// The JSON type: "string", "integer" or "object".
+    /// The JSON type: "string", "integer", "boolean", "object" or "any"
+    /// (no type in the schema; any JSON value).
     ty: &'static str,
     /// "minimum" for integers.
     min: Option<u64>,
@@ -108,6 +109,7 @@ struct Arg {
 enum ArgDefault {
     Int(u64),
     Str(&'static str),
+    Bool(bool),
 }
 
 impl ArgDefault {
@@ -115,6 +117,7 @@ impl ArgDefault {
         match self {
             ArgDefault::Int(n) => json!(n),
             ArgDefault::Str(s) => json!(s),
+            ArgDefault::Bool(b) => json!(b),
         }
     }
 }
@@ -175,6 +178,28 @@ impl Arg {
             min: None,
             required: false,
             default: None,
+            choices: None,
+        }
+    }
+    /// A required argument of any JSON type.
+    const fn any(name: &'static str) -> Arg {
+        Arg {
+            name,
+            ty: "any",
+            min: None,
+            required: true,
+            default: None,
+            choices: None,
+        }
+    }
+    /// An optional boolean argument with a default.
+    const fn bool_default(name: &'static str, default: bool) -> Arg {
+        Arg {
+            name,
+            ty: "boolean",
+            min: None,
+            required: false,
+            default: Some(ArgDefault::Bool(default)),
             choices: None,
         }
     }
@@ -260,6 +285,15 @@ static TOOLS: &[Tool] = &[
         description: "The managed repo's crate dependency graph: workspace crates as nodes, dependencies between them as edges (the same JSON as `fabricated graph`).",
         args: &[],
     },
+    Tool {
+        name: "set_config",
+        description: "Change one factory setting in fabricate.toml by its get_config key. Comments and formatting are preserved, the result is re-validated before writing, and a successful write is audited as a config.changed event. Secret keys are refused; dry_run validates without writing.",
+        args: &[
+            Arg::str("key", true),
+            Arg::any("value"),
+            Arg::bool_default("dry_run", false),
+        ],
+    },
 ];
 
 /// One MCP resource: a fixed read of one tool. The one table drives both
@@ -329,11 +363,16 @@ static RESOURCES: &[Resource] = &[
 ];
 
 impl Tool {
-    /// The JSON Schema for the arguments.
+    /// The JSON Schema for the arguments. An "any" argument has no type:
+    /// any JSON value is accepted.
     fn schema(&self) -> Value {
         let mut props = Map::new();
         for a in self.args {
-            let mut p = json!({ "type": a.ty });
+            let mut p = if a.ty == "any" {
+                json!({})
+            } else {
+                json!({ "type": a.ty })
+            };
             if let Some(min) = a.min {
                 p["minimum"] = json!(min);
             }
@@ -403,7 +442,9 @@ impl Tool {
 
 fn valid_value(v: &Value, ty: &str, min: Option<u64>) -> bool {
     match ty {
+        "any" => true,
         "string" => v.is_string(),
+        "boolean" => v.is_boolean(),
         "object" => v.is_object(),
         "integer" => v.as_u64().is_some_and(|n| min.is_none_or(|m| n >= m)),
         _ => false,
@@ -605,6 +646,20 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "get_config" => Ok(crate::config_view::config_view(cfg)),
         "project_status" => crate::project_view::project_status(cfg),
         "code_graph" => Ok(crate::code_graph::code_graph(cfg)),
+        "set_config" => {
+            let path = cfg
+                .source_path
+                .as_ref()
+                .ok_or_else(|| "config file path unknown".to_owned())?;
+            crate::config_edit::set_config(
+                path,
+                args["key"].as_str().unwrap(),
+                &args["value"],
+                args.get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
         _ => unreachable!("the tool table is the only definition"),
     }
 }

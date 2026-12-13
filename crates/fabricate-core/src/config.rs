@@ -31,6 +31,10 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The path `load` was given, as given; `None` from `from_toml_str`.
+    /// Provenance, not configuration: never (de)serialized.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     pub factory: FactoryConfig,
     #[serde(default)]
     pub repo: Option<RepoConfig>,
@@ -355,7 +359,9 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_toml_str(&text)
+        let mut cfg = Self::from_toml_str(&text)?;
+        cfg.source_path = Some(path.to_path_buf());
+        Ok(cfg)
     }
 
     /// Where ticket worktrees go: `worktrees.root`, or `<state_root>/worktrees`.

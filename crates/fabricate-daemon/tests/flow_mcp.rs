@@ -109,7 +109,8 @@ fn f_mcp_initialize_list_and_status() {
             "resolve_gate",
             "get_config",
             "project_status",
-            "code_graph"
+            "code_graph",
+            "set_config"
         ]
     );
 

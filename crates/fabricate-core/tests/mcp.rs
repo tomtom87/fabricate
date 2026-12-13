@@ -185,7 +185,8 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "resolve_gate",
             "get_config",
             "project_status",
-            "code_graph"
+            "code_graph",
+            "set_config"
         ]
     );
     for t in tools {
@@ -228,6 +229,18 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     assert_eq!(
         by_name("resolve_gate")["inputSchema"]["properties"]["decision"]["enum"],
         json!(["pass", "fail"])
+    );
+    assert_eq!(
+        by_name("set_config")["inputSchema"]["required"],
+        json!(["key", "value"])
+    );
+    assert_eq!(
+        by_name("set_config")["inputSchema"]["properties"]["key"]["type"],
+        "string"
+    );
+    assert_eq!(
+        by_name("set_config")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
     );
 }
 
@@ -960,6 +973,75 @@ fn get_config_over_mcp_never_contains_secret_markers() {
         serde_json::from_str::<Value>(text).expect("the text is JSON")["secrets"]["count"],
         2
     );
+}
+
+#[test]
+fn set_config_tool_changes_the_file_and_refuses_secrets() {
+    let (dir, cfg) = factory();
+    let status = ok_status();
+    let cfg_path = dir.path().join("fabricate.toml");
+
+    // A real change: the file is rewritten and the result carries old/new.
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "set_config",
+        r#"{"key":"factory.name","value":"renamed"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["key"], "factory.name");
+    assert_eq!(v["old"], "mcp");
+    assert_eq!(v["new"], "renamed");
+    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["dry_run"], false);
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("name = \"renamed\""), "{text}");
+
+    // dry_run: the same validation, no write.
+    let r = call(
+        &cfg,
+        &status,
+        "2",
+        "set_config",
+        r#"{"key":"factory.name","value":"again","dry_run":true}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["old"], "renamed");
+    assert_eq!(v["new"], "again");
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("name = \"renamed\""), "{text}");
+
+    // A refused secret key is a tool error, without echoing the value.
+    let r = call(
+        &cfg,
+        &status,
+        "3",
+        "set_config",
+        r#"{"key":"webhook.secret","value":"x"}"#,
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("secret"), "{text}");
+
+    // An unknown key is a tool error naming it.
+    let r = call(
+        &cfg,
+        &status,
+        "4",
+        "set_config",
+        r#"{"key":"nope.nope","value":"x"}"#,
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown config key nope.nope"), "{text}");
 }
 
 #[test]
