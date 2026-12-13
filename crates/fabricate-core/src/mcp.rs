@@ -255,6 +255,11 @@ static TOOLS: &[Tool] = &[
         description: "The project's status: version, repo, ticket counts, gate pass rate and everything waiting on a human (the same JSON as `fabricated project-status`).",
         args: &[],
     },
+    Tool {
+        name: "code_graph",
+        description: "The managed repo's crate dependency graph: workspace crates as nodes, dependencies between them as edges (the same JSON as `fabricated graph`).",
+        args: &[],
+    },
 ];
 
 /// One MCP resource: a fixed read of one tool. The one table drives both
@@ -312,6 +317,13 @@ static RESOURCES: &[Resource] = &[
         name: "project status",
         description: "The project's status (the project_status tool).",
         tool: "project_status",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://graph",
+        name: "code graph",
+        description: "The managed repo's crate dependency graph (the code_graph tool).",
+        tool: "code_graph",
         args: &[],
     },
 ];
@@ -592,6 +604,7 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
         "get_config" => Ok(crate::config_view::config_view(cfg)),
         "project_status" => crate::project_view::project_status(cfg),
+        "code_graph" => Ok(crate::code_graph::code_graph(cfg)),
         _ => unreachable!("the tool table is the only definition"),
     }
 }

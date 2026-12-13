@@ -108,7 +108,8 @@ fn f_mcp_initialize_list_and_status() {
             "pm_decide",
             "resolve_gate",
             "get_config",
-            "project_status"
+            "project_status",
+            "code_graph"
         ]
     );
 
@@ -179,7 +180,7 @@ fn f_mcp_lists_tickets_and_reads_resources() {
     assert_eq!(tickets.len(), 1);
     assert_eq!(tickets[0]["ticket"], "T-1");
 
-    // The six resources, in table order.
+    // The seven resources, in table order.
     let uris: Vec<&str> = lines[1]["result"]["resources"]
         .as_array()
         .expect("a resources array")
@@ -194,7 +195,8 @@ fn f_mcp_lists_tickets_and_reads_resources() {
             "fabricate://logs/recent",
             "fabricate://tickets",
             "fabricate://config",
-            "fabricate://project"
+            "fabricate://project",
+            "fabricate://graph"
         ]
     );
 
@@ -221,4 +223,34 @@ fn f_mcp_resolve_gate_without_control_is_a_tool_error() {
         .as_str()
         .unwrap()
         .contains("not running"));
+}
+
+#[test]
+fn f_graph_cli_matches_the_mcp_code_graph() {
+    let (_dir, cfg) = common::factory(CONFIG);
+
+    // `fabricated graph` exits 0 and prints one JSON object. This config
+    // has no [repo], so the graph is a structured error, not a CLI error.
+    let cli = json(&run(&cfg, &["graph"]));
+    assert_eq!(cli["ok"], false);
+    assert_eq!(cli["error"], "no repo checkout is configured");
+
+    // It is exactly the text the MCP `code_graph` tool returns.
+    let lines = mcp(
+        &cfg,
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_graph"}}"#],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let text = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(json(text), cli);
+}
+
+#[test]
+fn f_graph_rejects_extra_args_with_usage() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    let out = run_raw(&cfg, &["graph", "extra"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usage:"), "{stderr}");
 }

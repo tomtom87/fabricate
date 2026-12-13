@@ -184,15 +184,16 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "pm_decide",
             "resolve_gate",
             "get_config",
-            "project_status"
+            "project_status",
+            "code_graph"
         ]
     );
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
     let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
-    // The two executive views take no arguments.
-    for n in ["get_config", "project_status"] {
+    // The three executive views take no arguments.
+    for n in ["get_config", "project_status", "code_graph"] {
         assert!(by_name(n)["inputSchema"].get("required").is_none(), "{n}");
         assert_eq!(by_name(n)["inputSchema"]["properties"], json!({}), "{n}");
     }
@@ -734,7 +735,7 @@ fn resources_list_and_read() {
     let (_dir, cfg) = factory();
     let status = ok_status();
 
-    // The six resources, in table order.
+    // The seven resources, in table order.
     let r = rpc(
         &cfg,
         &status,
@@ -756,7 +757,8 @@ fn resources_list_and_read() {
             "fabricate://logs/recent",
             "fabricate://tickets",
             "fabricate://config",
-            "fabricate://project"
+            "fabricate://project",
+            "fabricate://graph"
         ]
     );
     for x in resources {
@@ -905,6 +907,40 @@ fn get_config_and_project_status_tools_and_resources() {
     )
     .expect("answered");
     let tool = call(&cfg, &status, "6", "project_status", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+}
+
+#[test]
+fn code_graph_tool_and_resource() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // tools/call code_graph: exactly the code graph, serialized. The
+    // factory has no [repo], so the graph is a structured error — the
+    // text must still equal the core function's output.
+    let r = call(&cfg, &status, "1", "code_graph", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        fabricate_core::code_graph::code_graph(&cfg).to_string()
+    );
+    let v: Value = serde_json::from_str(text).expect("the text is JSON");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "no repo checkout is configured");
+
+    // The graph resource reads through the same tool.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"fabricate://graph"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["result"]["contents"][0]["uri"], "fabricate://graph");
+    let tool = call(&cfg, &status, "3", "code_graph", r#"{}"#);
     assert_eq!(
         r["result"]["contents"][0]["text"],
         tool["result"]["content"][0]["text"]
