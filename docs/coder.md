@@ -74,7 +74,10 @@ The coder only runs once the repo's last readiness audit is ready
 a failure and routes back to the coder like `code.failed`. So does
 `gate.failed` from the gate stage ([gates.md](gates.md)): it is kept as a
 rejection at stage `gate`, and the next brief says it "failed at the gate"
-with the gate's reasons.
+with the gate's reasons, followed by the captured output of each failing
+check that printed any (one `## <check>` block each, cut to the same 3 KB
+excerpt as a failed attempt's tail), so the retry sees the compiler or test
+error itself.
 
 ## Revise in place, never discard
 
