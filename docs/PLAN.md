@@ -378,6 +378,7 @@ Added 2026-12-14: code graph data, `code_graph` (thirteen tools, seven resources
 the managed repo's workspace crates and the dependencies between them, from `cargo metadata`; a non-Rust repo or a metadata failure gives a structured error with an empty graph.
  Added 2026-12-14: `set_config` (fourteen tools, seven resources; also `fabricated config set <key> <json-value> [--dry-run]`, [mcp.md](mcp.md)):
  change one factory setting by its `get_config` key, keeping comments and formatting (`toml_edit`, already in the lockfile via `toml`), re-validating the whole file before an atomic write, with `dry_run`, secret keys refused without echoing values, and a `config.changed` audit event. This makes the Factory Config surface editable by agents.
+Added 2026-12-14: a `coverage` field on `project_status` for Logs & Coverage ([mcp.md](mcp.md)): the latest coverage percent per open ticket and for the project, from the coverage checks in the gate records, with `min_percent`, pass/fail and the last 10 values per ticket for a sparkline. Gap: coverage covers only the changed code files of each gate run, not the whole repo.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder

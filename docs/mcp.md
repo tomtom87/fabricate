@@ -83,6 +83,20 @@ Added 2026-12-14 (s24): `project_status` also returns four fields for the Projec
   or whose issue file is missing, have no stored labels, so they are never counted as bugs.
 - `open_questions`: the `attention` entries whose kind is `awaiting_pm` or `held_gate`, the same objects.
 
+Added 2026-12-14 (s26): `project_status` also returns `coverage` for the Logs & Coverage surface (fourteen tools, seven resources
+unchanged; no new tool or command):
+- `configured` (a gate check of kind `coverage` is configured), `min_percent` (that check's minimum, default 50) and `history_len` (10).
+- `project`: the latest coverage result across all gate records, open or closed tickets, as
+  `{ticket, check, percent, min_percent, status, passed, event_id, at_ms}`, or null when no gate run recorded coverage.
+- `tickets`: one entry per open ticket, in open-ticket order, with the same fields plus `title` and `history`, the `percent` of its
+  last 10 coverage results, oldest first (nulls kept), for a sparkline. All null with `history` [] when the ticket has no coverage result.
+- A coverage result is a gate check of kind `coverage` in a gate report. `percent` is the total covered lines over the total lines of
+  the changed code files in its detail (integer), null when there are no files or lines. `min_percent` comes from the result's detail,
+  else the configured coverage check. `status` is `pass`, `fail` or `hold`; `passed` is true only for pass. `at_ms` is the time of the
+  gated event named by the report's `event_id`, null when that event is not in the history; the latest project sample is the one with
+  the greatest `at_ms` (null counts as 0), ties by the later report, then ticket name ascending.
+- `gap`: coverage is measured per gate run over the changed code files only; there is no whole-repo coverage.
+
 ## Changing the configuration
 
 Added 2026-12-14 (s25): `set_config` (fourteen tools) changes one factory setting in `fabricate.toml` by its
