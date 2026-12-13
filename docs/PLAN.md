@@ -596,6 +596,21 @@ Still open:
    as of 28 November 2026. Closer collaboration would be a separate
    decision.
 
+### Distribution target (confirmed by Tom, 2026-12-13)
+
+How Fabricate is to be installed once the repository is public and a release
+is cut. This is a target, not something built: nothing here is published, and
+making the repository public is still open decision 1.
+
+| Platform | Channel |
+|---|---|
+| macOS | Homebrew tap |
+| Linux desktop | `.deb`, `.rpm` and `.AppImage` assets on GitHub Releases |
+| Headless Linux servers | a one-line `curl` install script, and the `cargo-binstall` path |
+
+Deferred until there is regular upgrade demand: custom APT and RPM
+repositories, and winget.
+
 The working name is **Fabricate**, matching this repository. "Fabric" was
 an earlier alternative and is not used here unless Tom reopens it.
 
