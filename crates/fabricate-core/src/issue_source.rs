@@ -20,15 +20,8 @@ pub fn fetch_issue_file(
     number: u64,
     ticket: &str,
 ) -> Result<(PathBuf, String), String> {
-    let repo = cfg
-        .repo
-        .as_ref()
-        .ok_or("no [repo] is configured".to_owned())?;
+    let ref_ = RepoRef::from_config(cfg).ok_or("no [repo] is configured".to_owned())?;
     let forge = forge_for(cfg).map_err(|e| e.to_string())?;
-    let ref_ = RepoRef {
-        owner: repo.owner.clone(),
-        name: repo.name.clone(),
-    };
     let got = forge.issue(&ref_, number).map_err(|e| e.to_string())?;
     let dir = cfg.factory.state_root.join("issues");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
