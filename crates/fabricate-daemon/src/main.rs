@@ -8,6 +8,8 @@
 //! fabricated --config fabricate.toml issue <number> [--ticket T] [--no-open]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
+//! fabricated --config fabricate.toml metrics [--since-ms MS]
+//! fabricated --config fabricate.toml log [--last N] [--kind K]
 //! fabricated --config fabricate.toml probe
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
@@ -28,6 +30,13 @@
 //! Only one process writes lane state: `run` and `drain` take the
 //! single-writer lock and a second one is refused at once. `emit`, `finish`
 //! and `state` never take it, so they are safe next to a running daemon.
+//!
+//! `metrics` summarizes the inbox audit trail (events, rejected, per-kind
+//! counts, per-lane claims and durations, gate and code outcomes) as one
+//! JSON object; `log` prints the last N events (default 20) as one JSON
+//! line each, optionally filtered by kind (`gate.*` is a prefix match).
+//! Both are read-only: they take no lock and write nothing, so they are
+//! safe next to a running daemon, like `state`.
 //!
 //! `finish` is how a worker reports a job ended: it emits `job.finished`,
 //! and the running daemon (or the next `drain`) frees the slot and claims
@@ -59,10 +68,11 @@
 //! `control` is the local control socket (Unix only): it listens on
 //! `<state_root>/control/control.sock` and answers each line with
 //! `control::handle_line` — `emit`, `open` and `close` emit events into the
-//! inbox the same way `fabricated emit` does; the running daemon (or the
-//! next `drain`) routes them like any other event. It is a long-running
-//! process: it blocks in `accept()` with a thread per connection, takes no
-//! lock, and reads or changes no state except by emitting events.
+//! inbox the same way `fabricated emit` does, and `metrics` summarizes it
+//! read-only; the running daemon (or the next `drain`) routes them like any
+//! other event. It is a long-running process: it blocks in `accept()` with
+//! a thread per connection, takes no lock, and changes no state except by
+//! emitting events.
 //!
 //! `resolve` releases (`pass`) or fails a change held at the gate
 //! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
@@ -128,7 +138,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | metrics [--since-ms MS] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -174,6 +184,8 @@ fn real_main(args: &[String]) -> Res<()> {
         "issue" => issue(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
+        "metrics" => metrics(&cfg, tail),
+        "log" => log(&cfg, tail),
         "probe" => probe(&cfg),
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
@@ -439,6 +451,55 @@ fn state(cfg: &Config) -> Res<()> {
         "autonomy": autonomy,
         "work": work,
     }))
+}
+
+/// Read-only: summarize the inbox audit trail into one JSON object. Takes
+/// no lock and writes nothing, so it is safe next to the running daemon,
+/// like `state`.
+fn metrics(cfg: &Config, args: &[String]) -> Res<()> {
+    let mut since: Option<u64> = None;
+    let mut it = args.iter();
+    while let Some(f) = it.next() {
+        if f != "--since-ms" {
+            return Err(USAGE.into());
+        }
+        since = Some(
+            it.next()
+                .ok_or(USAGE)?
+                .parse()
+                .map_err(|_| USAGE.to_owned())?,
+        );
+    }
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    let m = fabricate_core::metrics::collect(&inbox, since)?;
+    print(&serde_json::to_value(m)?)
+}
+
+/// Read-only: print the last N events of the inbox audit trail, one JSON
+/// line per event, oldest first. Takes no lock and writes nothing, so it
+/// is safe next to the running daemon, like `state`.
+fn log(cfg: &Config, args: &[String]) -> Res<()> {
+    let mut last = 20usize;
+    let mut kind: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "--last" => {
+                last = it
+                    .next()
+                    .ok_or(USAGE)?
+                    .parse()
+                    .map_err(|_| USAGE.to_owned())?
+            }
+            "--kind" => kind = Some(it.next().ok_or(USAGE)?.clone()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let inbox = Inbox::open(&cfg.factory.state_root)?;
+    for e in fabricate_core::metrics::tail(&inbox, last, kind.as_deref())? {
+        print(&serde_json::to_value(&e)?)?;
+    }
+    Ok(())
 }
 
 /// Read-only: lint one spec file with the configured limits. Prints each

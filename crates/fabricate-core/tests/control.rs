@@ -4,7 +4,7 @@
 
 use fabricate_core::config::Config;
 use fabricate_core::control::handle_line;
-use fabricate_core::event::{TICKET_CLOSED, TICKET_OPENED};
+use fabricate_core::event::{Event, TICKET_CLOSED, TICKET_OPENED};
 use fabricate_core::inbox::Inbox;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -140,6 +140,44 @@ fn dispatcher_owned_kinds_are_refused() {
         );
     }
     assert!(pending_tickets(dir.path()).is_empty());
+}
+
+#[test]
+fn metrics_command_replies_with_metrics_and_emits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let inbox = Inbox::open(dir.path()).unwrap();
+    inbox
+        .emit(&Event::new("gate.passed", "t", json!({})).unwrap())
+        .unwrap();
+
+    let r = reply(&cfg, r#"{"cmd":"metrics"}"#);
+    assert_eq!(r["ok"], true);
+    let m = &r["metrics"];
+    assert_eq!(m["events"], 1);
+    assert_eq!(m["rejected"], 0);
+    assert_eq!(m["kinds"]["gate.passed"], 1);
+    assert_eq!(m["gate"]["passed"], 1);
+    assert!(m["first_ms"].is_u64());
+    assert!(m["last_ms"].is_u64());
+
+    // since_ms past the last event counts nothing.
+    let r = reply(
+        &cfg,
+        &format!(
+            r#"{{"cmd":"metrics","since_ms":{}}}"#,
+            m["last_ms"].as_u64().unwrap() + 1
+        ),
+    );
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["metrics"]["events"], 0);
+    assert!(r["metrics"]["first_ms"].is_null());
+    assert!(r["metrics"]["last_ms"].is_null());
+
+    // Read-only: the pending set is exactly the one event emitted above.
+    let events = pending_tickets(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "gate.passed");
 }
 
 #[test]

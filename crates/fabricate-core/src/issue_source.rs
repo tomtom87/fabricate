@@ -145,22 +145,12 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value
 /// holds an event of `kind` whose payload `key` equals `value`. Unreadable
 /// event files are skipped.
 fn inbox_has(inbox: &Inbox, kind: &str, key: &str, value: &serde_json::Value) -> bool {
-    for dir in [inbox.events_dir(), inbox.processed_dir()] {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.filter_map(Result::ok) {
-            let path = entry.path();
-            if !Inbox::is_event_file(&path) {
-                continue;
-            }
-            let Ok(event) = inbox.read(&path) else {
-                continue;
-            };
-            if event.kind == kind && event.payload.get(key) == Some(value) {
-                return true;
-            }
-        }
-    }
-    false
+    inbox
+        .history()
+        .map(|events| {
+            events
+                .iter()
+                .any(|e| e.kind == kind && e.payload.get(key) == Some(value))
+        })
+        .unwrap_or(false)
 }

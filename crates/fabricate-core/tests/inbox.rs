@@ -89,6 +89,32 @@ fn pending_is_in_emit_order_and_ignores_other_files() {
 }
 
 #[test]
+fn history_is_sorted_across_events_and_processed() {
+    let (_d, inbox) = inbox();
+    let ids: Vec<_> = (0..3)
+        .map(|i| {
+            let ev = Event::new("spec.saved", "t", json!({ "i": i })).unwrap();
+            inbox.emit(&ev).unwrap();
+            ev.id
+        })
+        .collect();
+    // Archive the first and the last: history must still come back in
+    // emit order, regardless of which directory holds each file.
+    let p0 = inbox.events_dir().join(format!("event-{}.json", ids[0]));
+    let p2 = inbox.events_dir().join(format!("event-{}.json", ids[2]));
+    inbox.mark_processed(&p0).unwrap();
+    inbox.mark_processed(&p2).unwrap();
+
+    let got: Vec<_> = inbox
+        .history()
+        .unwrap()
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(got, ids);
+}
+
+#[test]
 fn mark_processed_moves_the_file() {
     let (_d, inbox) = inbox();
     let ev = Event::new("spec.saved", "t", json!({})).unwrap();

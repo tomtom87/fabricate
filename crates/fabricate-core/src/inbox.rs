@@ -108,6 +108,40 @@ impl Inbox {
         Ok(files)
     }
 
+    /// Every readable event file in `events/` and `processed/`, sorted by
+    /// event id ascending (emit order). Unreadable or malformed files are
+    /// skipped silently; a missing directory counts as empty.
+    pub fn history(&self) -> Result<Vec<Event>, InboxError> {
+        let mut events = Vec::new();
+        for dir in [self.events_dir(), self.processed_dir()] {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.filter_map(Result::ok) {
+                let path = entry.path();
+                if !path.is_file() || !Self::is_event_file(&path) {
+                    continue;
+                }
+                if let Ok(event) = self.read(&path) {
+                    events.push(event);
+                }
+            }
+        }
+        events.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(events)
+    }
+
+    /// The number of event files in `rejected/`; 0 if unreadable.
+    pub fn rejected_count(&self) -> usize {
+        match fs::read_dir(self.rejected_dir()) {
+            Ok(rd) => rd
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_file() && Self::is_event_file(&e.path()))
+                .count(),
+            Err(_) => 0,
+        }
+    }
+
     pub fn read(&self, path: &Path) -> Result<Event, InboxError> {
         let text = fs::read_to_string(path).map_err(io(path))?;
         let event: Event = serde_json::from_str(&text).map_err(|e| InboxError::Malformed {

@@ -3,11 +3,12 @@
 //! empty string: every line gets either
 //! `{"ok":true,"event_id":"...","kind":"..."}` or `{"ok":false,"error":"..."}`.
 //!
-//! Commands only emit events into the inbox, the same contract `fabricated
-//! emit` uses. Kinds the dispatcher owns (`job.*`, `ticket.worktree.*`) are
-//! refused: the control channel must not make scheduler or worktree
-//! decisions. Nothing here reads state or changes a lane directly, and there
-//! are no timers (docs/RULES.md §1).
+//! The `emit`, `open` and `close` commands emit events into the inbox, the
+//! same contract `fabricated emit` uses. Kinds the dispatcher owns
+//! (`job.*`, `ticket.worktree.*`) are refused: the control channel must not
+//! make scheduler or worktree decisions. `metrics` is read-only: it
+//! summarizes the inbox audit trail and emits nothing. Nothing here changes
+//! a lane directly, and there are no timers (docs/RULES.md §1).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,6 +41,12 @@ enum Command {
     /// Close a ticket: emit `ticket.closed`.
     #[serde(rename = "close")]
     Close { ticket: String },
+    /// Summarize the inbox audit trail. Read-only: emits nothing.
+    #[serde(rename = "metrics")]
+    Metrics {
+        #[serde(default)]
+        since_ms: Option<u64>,
+    },
 }
 
 fn empty_object() -> Value {
@@ -62,7 +69,8 @@ pub fn handle_line(cfg: &Config, line: &str) -> String {
 
 fn handle(cfg: &Config, line: &str) -> Result<String, String> {
     let cmd: Command = serde_json::from_str(line).map_err(|e| format!("bad command: {e}"))?;
-    let event = match cmd {
+    match cmd {
+        Command::Metrics { since_ms } => metrics_reply(cfg, since_ms),
         Command::Emit {
             kind,
             payload,
@@ -73,24 +81,39 @@ fn handle(cfg: &Config, line: &str) -> Result<String, String> {
                     "kind `{kind}` is dispatcher-owned; the control channel may not emit it"
                 ));
             }
-            Event::new(&kind, source.as_deref().unwrap_or("control"), payload)
-                .map_err(|e| e.to_string())?
+            emit(
+                cfg,
+                &Event::new(&kind, source.as_deref().unwrap_or("control"), payload)
+                    .map_err(|e| e.to_string())?,
+            )
         }
         Command::Open { ticket, base } => {
             worktree::ticket_branch(&ticket).map_err(|e| e.to_string())?;
-            Event::ticket_opened(&ticket, base.as_deref())
+            emit(cfg, &Event::ticket_opened(&ticket, base.as_deref()))
         }
         Command::Close { ticket } => {
             worktree::ticket_branch(&ticket).map_err(|e| e.to_string())?;
-            Event::ticket_closed(&ticket)
+            emit(cfg, &Event::ticket_closed(&ticket))
         }
-    };
+    }
+}
+
+/// The one emit path the emitting commands share: drop the event into the
+/// inbox and reply with its id and kind.
+fn emit(cfg: &Config, event: &Event) -> Result<String, String> {
     let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
-    inbox.emit(&event).map_err(|e| e.to_string())?;
+    inbox.emit(event).map_err(|e| e.to_string())?;
     Ok(json!({
         "ok": true,
         "event_id": event.id,
         "kind": event.kind,
     })
     .to_string())
+}
+
+/// Read-only: summarize the inbox audit trail. Emits nothing.
+fn metrics_reply(cfg: &Config, since_ms: Option<u64>) -> Result<String, String> {
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let m = crate::metrics::collect(&inbox, since_ms).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "metrics": m }).to_string())
 }
