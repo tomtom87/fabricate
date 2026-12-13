@@ -11,6 +11,7 @@ next to the daemon.
 listen = "127.0.0.1:8787"   # default; loopback only
 secret = "webhook_secret"   # name of a [secrets.*] entry (required)
 path   = "/webhook"         # default
+read_timeout_ms = 30000     # default; how long a connection may stall before it is closed
 
 [secrets.webhook_secret]
 env = "FABRICATE_WEBHOOK_SECRET"
@@ -19,8 +20,23 @@ env = "FABRICATE_WEBHOOK_SECRET"
 On start it prints one JSON line
 `{"status":"listening","addr":"<actual addr>","path":"<path>"}` (so
 `127.0.0.1:0` works for tests) and then blocks in `accept()` until killed.
-Each connection is handled on its own thread. There are no timers, no
-timeouts and no polling (RULES §1).
+Each connection is handled on its own thread. There are no timers and no
+polling (RULES §1).
+
+## Read timeout
+
+Every accepted connection gets a read timeout (`[webhook] read_timeout_ms`,
+default 30000; 0 is refused at startup with
+`fabricated: [webhook] read_timeout_ms must be at least 1`). A client that
+stalls without finishing its request is closed when a read waits longer than
+that, so it cannot hold its handler thread forever. Tom approved this on
+2026-12-13 as the one exception to the no-timers rule, at the HTTP listener
+boundary only; the daemon core stays timer-free, and the no-timers guard is
+unchanged.
+
+The timeout applies to each read, not to the whole request: a client that
+sends a byte just before every timeout can still hold its thread. Loopback
+and a proxy in front limit that.
 
 ## What is accepted
 
@@ -111,9 +127,8 @@ The listener is plain HTTP and refuses any listen address that is not
 loopback (`fabricated: the webhook listens on loopback only; put a reverse
 proxy in front`). GitHub cannot reach a loopback port on its own: put a
 reverse proxy or a tunnel in front that terminates TLS, or use a hook
-relay. A connection that never finishes its request holds its thread, since
-there are no read timeouts by design; loopback and a proxy in front limit
-that.
+relay. A connection that never finishes its request is closed after the read
+timeout (see above).
 
 The secret and the signature are never printed in a response or a log line.
 
