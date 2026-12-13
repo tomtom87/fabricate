@@ -2,10 +2,11 @@
 
 The control channel lets a local tool (a script, a future GUI) send
 commands to the factory. Each command is one line of JSON, and each gets one
-line of JSON back. Commands only emit events into the inbox, the same
+line of JSON back. Commands emit events into the inbox, the same
 contract `fabricated emit` uses; the running daemon (or the next
-`fabricated drain`) routes them like any other event. The control channel
-never reads state or changes a lane directly.
+`fabricated drain`) routes them like any other event. The one exception is
+`metrics`, which is read-only. The control channel never changes a lane
+directly.
 
 ## Commands
 
@@ -14,6 +15,7 @@ never reads state or changes a lane directly.
 | `{"cmd":"emit","kind":"<kind>","payload":{...},"source":"<s>"}` | an event of `<kind>` (payload defaults to `{}`, source to `control`) |
 | `{"cmd":"open","ticket":"T-1","base":"<ref>"}` | `ticket.opened` |
 | `{"cmd":"close","ticket":"T-1"}` | `ticket.closed` |
+| `{"cmd":"metrics","since_ms":N}` | nothing (read-only; `since_ms` optional); replies `{"ok":true,"metrics":{...}}`, see [metrics.md](metrics.md) |
 
 A reply is `{"ok":true,"event_id":"...","kind":"..."}` or
 `{"ok":false,"error":"..."}`. Bad JSON, an unknown `cmd`, a missing field

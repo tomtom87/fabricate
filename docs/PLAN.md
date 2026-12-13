@@ -353,6 +353,11 @@ Added 2026-12-13: one F19 test runs a live `fabricated run` daemon beside the
 `fabricated control` listener; an `open` command over the socket makes the
 daemon open the ticket's worktree on its own, with no `drain` by hand
 (`emit` and `close` through a running daemon are not shown).
+Added 2026-12-13: local-only metrics and an event log tail ([metrics.md](metrics.md)):
+`fabricated metrics [--since-ms MS]`, `fabricated log [--last N] [--kind K]` and a
+read-only `metrics` control command summarise the inbox audit trail (kinds, lane
+claims and durations, gate and code outcomes, rejected count) on request, with no
+lock, network, telemetry or timers. Durations use the display-only `emitted_at_ms`.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
