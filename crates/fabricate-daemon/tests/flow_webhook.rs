@@ -67,6 +67,30 @@ secret = "webhook_secret"
 env = "F18_WEBHOOK_SECRET"
 "#;
 
+/// `[webhook]` with a short read timeout: a client that stalls in the
+/// middle of its request head is closed after the timeout.
+const STALLED_CONFIG: &str = r#"
+[factory]
+name = "flow-f18"
+state_root = "state"
+
+[webhook]
+listen = "127.0.0.1:0"
+secret = "webhook_secret"
+read_timeout_ms = 200
+
+[secrets.webhook_secret]
+env = "F18_WEBHOOK_SECRET"
+
+[[lanes]]
+name = "operator"
+slots = 1
+
+[[routes]]
+kind = "forge.issue.opened"
+lane = "operator"
+"#;
+
 /// Start `fabricated webhook` with the secret in `SECRET_ENV` and read its
 /// first stdout line: the listening address. The child is killed on drop.
 fn start_webhook(cfg: &Path) -> (common::Daemon, SocketAddr) {
@@ -429,4 +453,41 @@ fn f18_the_seen_file_survives_a_restart() {
     assert_eq!(second_body["duplicate"], true);
     assert_eq!(second_body["event_id"], first_id);
     assert_eq!(pending_events(dir.path()).len(), 1, "still one event");
+}
+
+#[test]
+fn f18_a_stalled_connection_is_closed_after_the_read_timeout() {
+    let (dir, cfg) = common::factory(STALLED_CONFIG);
+    let (_daemon, addr) = start_webhook(&cfg);
+
+    // A client that stalls in the middle of the request head: the server
+    // must close the connection after the read timeout instead of holding
+    // its handler thread forever.
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .write_all(b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n")
+        .unwrap();
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut got = Vec::new();
+    stalled
+        .read_to_end(&mut got)
+        .expect("the server closed the stalled connection (a guard timeout means it did not)");
+
+    // The listener keeps serving: a valid signed delivery still lands.
+    let body = issue_opened_body();
+    let response = post(
+        addr,
+        "issues",
+        &body,
+        &sign(SECRET, &body),
+        Some(DELIVERY_ID),
+    );
+    assert_eq!(status_of(&response), 202);
+    assert_eq!(
+        pending_events(dir.path()).len(),
+        1,
+        "exactly one inbox event"
+    );
 }

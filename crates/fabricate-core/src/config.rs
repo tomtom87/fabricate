@@ -872,6 +872,10 @@ pub struct WebhookConfig {
     /// The path a delivery is POSTed to. Default `/webhook`.
     #[serde(default)]
     pub path: Option<String>,
+    /// How long an accepted connection may stall before it is closed, in
+    /// milliseconds. Default 30000; 0 is refused at startup.
+    #[serde(default)]
+    pub read_timeout_ms: Option<u64>,
 }
 
 impl WebhookConfig {
@@ -880,5 +884,13 @@ impl WebhookConfig {
     }
     pub fn path(&self) -> &str {
         self.path.as_deref().unwrap_or("/webhook")
+    }
+    /// The read timeout for accepted connections. Default
+    /// [`crate::webhook_server::DEFAULT_READ_TIMEOUT`].
+    pub fn read_timeout(&self) -> std::time::Duration {
+        match self.read_timeout_ms {
+            Some(ms) => std::time::Duration::new(ms / 1000, (ms % 1000) as u32 * 1_000_000),
+            None => crate::webhook_server::DEFAULT_READ_TIMEOUT,
+        }
     }
 }

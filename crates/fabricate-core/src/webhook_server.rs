@@ -4,8 +4,11 @@
 //! crate), verifies the delivery with [`crate::webhook::translate`] and
 //! answers with one response carrying `Connection: close`. [`serve`] blocks
 //! on `accept()` and hands every connection to its own std thread: no
-//! timers, no timeouts, no polling (docs/RULES.md §1). The secret and the
-//! signature never appear in a response or a log line.
+//! timers, no polling (docs/RULES.md §1). The one exception is the read
+//! timeout on each accepted connection: a client that stalls without
+//! finishing its request is closed instead of holding its handler thread
+//! forever. The secret and the signature never appear in a response or a
+//! log line.
 //!
 //! De-duplication: each accepted `X-GitHub-Delivery` id is remembered in
 //! one small file under `seen_dir` (one file per id, holding the event id
@@ -16,6 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::inbox::Inbox;
 use crate::webhook::{translate, Delivery, WebhookError};
@@ -29,6 +33,10 @@ const MAX_BODY: u64 = 1024 * 1024;
 /// A delivery id longer than this is not remembered (treated like a
 /// missing id).
 const MAX_DELIVERY_ID: usize = 128;
+
+/// How long an accepted connection may stall before it is closed: the
+/// default for `[webhook] read_timeout_ms`.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::new(30, 0);
 
 /// One process-wide lock held across the seen-check, the emit and the
 /// record, so two concurrent deliveries with the same id make one event.
@@ -69,14 +77,32 @@ pub fn handle_connection(
 
 /// Block on `accept()` and handle each connection on its own thread.
 ///
+/// Each accepted stream gets a read timeout of `read_timeout`: a client
+/// that stalls without finishing its request is closed instead of holding
+/// its handler thread forever — the one exception to the no-timers rule,
+/// at the listener boundary only (docs/RULES.md §1).
+///
 /// `seen_dir` is the de-dup store (`<state_root>/webhook/seen`), created on
 /// start; when it cannot be created, deliveries are simply not
 /// de-duplicated (none is lost).
-pub fn serve(listener: TcpListener, secret: String, path: String, inbox: Inbox, seen_dir: &Path) {
+pub fn serve(
+    listener: TcpListener,
+    secret: String,
+    path: String,
+    inbox: Inbox,
+    seen_dir: &Path,
+    read_timeout: Duration,
+) {
     if let Err(e) = std::fs::create_dir_all(seen_dir) {
         eprintln!("fabricated: cannot create the webhook seen dir {seen_dir:?}: {e}");
     }
     for stream in listener.incoming().flatten() {
+        // A stalled client must not hold its handler thread forever: a
+        // read that times out is an I/O error, the thread ends and drops
+        // the stream, which closes the connection.
+        if let Err(e) = stream.set_read_timeout(Some(read_timeout)) {
+            eprintln!("fabricated: cannot set the webhook read timeout: {e}");
+        }
         let secret = secret.clone();
         let path = path.clone();
         let inbox = inbox.clone();

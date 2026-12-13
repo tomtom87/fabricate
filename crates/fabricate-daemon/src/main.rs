@@ -534,6 +534,9 @@ fn webhook(cfg: &Config) -> Res<()> {
     if !addr.ip().is_loopback() {
         return Err("the webhook listens on loopback only; put a reverse proxy in front".into());
     }
+    if cfg.webhook.read_timeout_ms == Some(0) {
+        return Err("[webhook] read_timeout_ms must be at least 1".into());
+    }
     let listener = std::net::TcpListener::bind(listen)?;
     let inbox = Inbox::open(&cfg.factory.state_root)?;
     let seen_dir = cfg.factory.state_root.join("webhook").join("seen");
@@ -548,6 +551,7 @@ fn webhook(cfg: &Config) -> Res<()> {
         cfg.webhook.path().to_owned(),
         inbox,
         &seen_dir,
+        cfg.webhook.read_timeout(),
     );
     Ok(())
 }
