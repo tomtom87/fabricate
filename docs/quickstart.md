@@ -125,8 +125,9 @@ plant-manager: pm.review.requested
   reviewer process (the scripted one) for the round. Its verdict, round
   history and objections go into `plans/add.md` and `factory/state/plans/`.
 - **code**: the coder runs in `worktrees/T-1` twice, first to write the test
-  (`FABRICATE_PHASE=test`), which must fail, then to make it pass. Hooks and
-  the acceptance test run after.
+  (`FABRICATE_PHASE=test`), which must fail, then to make it pass. A retry
+  after that red proof skips the test phase and runs only the code phase.
+  Hooks and the acceptance test run after.
 - **gate**: checks the change without touching it: the acceptance test, that
   every changed file is one the spec lists, and the blast radius.
 - **merge**: commits only the spec's files on `fabricate/T-1`, pushes the

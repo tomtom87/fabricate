@@ -39,6 +39,12 @@ and `{stem}` in `test` come from the spec's `Acceptance: file::test`.
    anything else it touched in this phase fails at `test-first`. The
    acceptance test must then **fail**; if it already passes, that fails at
    `test-first` too. The red proof is needed once per ticket and is kept.
+   A later attempt on the same spec version (a retry after `code.failed`,
+   `gate.failed`, `code.rejected` or `pm.revise`) whose red proof is already
+   kept skips the test phase and goes straight to **Code**; the brief still
+   carries the earlier failures and reasons, and the acceptance test must
+   still pass after coding. A re-spec clears the red proof, so the test
+   phase runs again.
 3. **Code.** The coder runs with `FABRICATE_PHASE=code`. A non-zero exit
    fails at `coder`.
 4. **End-of-task hooks.** Every `[hooks] end_of_task` command must exit 0
