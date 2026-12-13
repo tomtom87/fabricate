@@ -363,8 +363,10 @@ fn a_failure_goes_back_for_revision_in_place_with_the_failure_kept() {
     assert_eq!(reports[0].detail["stage"], "tdd");
     assert_eq!(reports[0].detail["attempts_left"], 1);
     assert_eq!(reports[1].detail["attempt"], 2);
-    // The second brief tells the coder what went wrong last time.
-    let b = r.brief("test", 2);
+    // The second brief tells the coder what went wrong last time; attempt 2
+    // gets it in the code phase, the test phase being skipped.
+    assert!(!r.tools.join("brief-test-2").exists());
+    let b = r.brief("code", 2);
     assert!(b.contains("attempt 1 failed at tdd"), "{b}");
     // The red proof from attempt 1 is kept; the worktree was not reset.
     let rec = r.record();
@@ -446,6 +448,33 @@ fn a_failed_gate_goes_back_to_the_coder_with_its_reasons() {
         (gate.result.as_str(), gate.stage.as_deref()),
         ("code.rejected", Some("gate"))
     );
+}
+
+#[test]
+fn a_retry_after_a_failed_gate_with_the_red_proof_kept_goes_straight_to_the_code_phase() {
+    let r = rig("good");
+    r.approve();
+    // Attempt 1 ran both phases and kept the red proof.
+    assert!(r.tools.join("brief-test-1").exists());
+    assert!(r.tools.join("brief-code-1").exists());
+    assert!(r.record().red_proven);
+    let (reports, _) = r.emit(
+        "gate.failed",
+        json!({"ticket": "T-1", "plan": "plans/add.md", "reason": "blast-radius: touches docs/ci/"}),
+    );
+    assert_eq!(results(&reports), vec!["code.done"]);
+    assert_eq!(reports[0].detail["attempt"], 2);
+    // The coder was never invoked with FABRICATE_PHASE=test on attempt 2.
+    assert!(!r.tools.join("brief-test-2").exists());
+    assert!(r.tools.join("brief-code-2").exists());
+    // The retry brief still carries the gate's reason.
+    let brief = r.brief("code", 2);
+    assert!(
+        brief.contains("failed at the gate") && brief.contains("touches docs/ci/"),
+        "{brief}"
+    );
+    assert!(acceptance_passes(&r.worktree()));
+    assert!(r.record().red_proven);
 }
 
 #[test]

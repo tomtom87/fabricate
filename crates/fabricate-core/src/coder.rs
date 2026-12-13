@@ -7,7 +7,9 @@
 //!    earlier attempts, and the output of the `[hooks] briefing` commands.
 //! 2. **Test first.** The coder runs with `FABRICATE_PHASE=test` and may
 //!    only touch tests. The acceptance test must then fail. That red proof
-//!    is needed once per ticket and is kept.
+//!    is needed once per ticket and is kept: the test phase runs only until
+//!    the red proof is kept, and a retry with `red_proven` goes straight to
+//!    the code phase.
 //! 3. **Code.** The coder runs with `FABRICATE_PHASE=code`.
 //! 4. **End of task.** The `[hooks] end_of_task` commands (fast local lint)
 //!    must pass, then the acceptance test must pass (the TDD hook).
@@ -391,38 +393,38 @@ impl Job<'_> {
         }
         fs::write(&brief_path, &brief).map_err(|e| fail("briefing", e.to_string(), ""))?;
 
-        // 2. Test first.
+        // 2. Test first, until the red proof is kept.
         let coder = &self.input.coder.command;
-        let before = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
-        let (ok, out) = run(
-            coder,
-            wt,
-            &format!("{brief}\nphase: test\n"),
-            &self.env("test", attempt, &brief_path),
-        );
-        if !ok {
-            return Err(fail("coder", "the coder failed in the test phase", &out));
-        }
-        let after = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
-        let touched: Vec<&str> = before
-            .keys()
-            .chain(after.keys())
-            .filter(|p| !is_test_path(p) && before.get(*p) != after.get(*p))
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !touched.is_empty() {
-            return Err(fail(
-                "test-first",
-                format!(
-                    "the test phase changed code before the test failed: {}",
-                    touched.join(", ")
-                ),
-                &out,
-            ));
-        }
         if !record.red_proven {
+            let before = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
+            let (ok, out) = run(
+                coder,
+                wt,
+                &format!("{brief}\nphase: test\n"),
+                &self.env("test", attempt, &brief_path),
+            );
+            if !ok {
+                return Err(fail("coder", "the coder failed in the test phase", &out));
+            }
+            let after = snapshot(wt).map_err(|e| fail("test-first", e, ""))?;
+            let touched: Vec<&str> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|p| !is_test_path(p) && before.get(*p) != after.get(*p))
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !touched.is_empty() {
+                return Err(fail(
+                    "test-first",
+                    format!(
+                        "the test phase changed code before the test failed: {}",
+                        touched.join(", ")
+                    ),
+                    &out,
+                ));
+            }
             let (passes, test_out) = self.acceptance_passes();
             if passes {
                 return Err(fail(

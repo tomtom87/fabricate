@@ -269,7 +269,9 @@ fn f7_issue_spec_plan_grill_code_fail_revise_done_reject_revise_done() {
         "add() { echo 0; }\n"
     );
     // The second brief had the first failure; both briefs had the hook.
-    let b2 = std::fs::read_to_string(f.tools().join("brief-test-2")).unwrap();
+    // Attempt 2 skipped the test phase (red proof kept), so its brief is
+    // the code phase one.
+    let b2 = std::fs::read_to_string(f.tools().join("brief-code-2")).unwrap();
     assert!(b2.contains("attempt 1 failed at tdd"), "{b2}");
     assert!(b2.contains("## `git log --oneline -1`"), "{b2}");
 
