@@ -347,6 +347,8 @@ accepted connection (`[webhook] read_timeout_ms`, default 30 s), so a client
 that stalls mid-request is closed instead of holding its thread. Tom approved
 this as the one exception to the no-timers rule, at the HTTP listener
 boundary only; the daemon core stays timer-free. The timeout is per read.
+Added 2026-12-13: the webhook seen store is capped (`[webhook] seen_limit`, default
+1000); recording a delivery id prunes the oldest records, event-driven with no timer.
 Added 2026-12-13: one F19 test runs a live `fabricated run` daemon beside the
 `fabricated control` listener; an `open` command over the socket makes the
 daemon open the ticket's worktree on its own, with no `drain` by hand

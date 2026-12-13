@@ -12,6 +12,7 @@ listen = "127.0.0.1:8787"   # default; loopback only
 secret = "webhook_secret"   # name of a [secrets.*] entry (required)
 path   = "/webhook"         # default
 read_timeout_ms = 30000     # default; how long a connection may stall before it is closed
+seen_limit = 1000           # default; how many delivery records the seen store keeps
 
 [secrets.webhook_secret]
 env = "FABRICATE_WEBHOOK_SECRET"
@@ -87,8 +88,17 @@ id make one event.
   separators, dots, too long) is treated like a missing one and never used
   in a path.
 - Ignored events (204) and every error status record nothing.
-- Records are never pruned, and the dedupe is per state root, not across
-  hosts.
+- **Pruning.** The seen store is capped at `[webhook] seen_limit` records
+  (default 1000; 0 is refused at startup with
+  `fabricated: [webhook] seen_limit must be at least 1`). Each time a record
+  is written, the oldest records beyond the limit are deleted (by file
+  modified time, ties by name); the record just written is always kept, and
+  dot-files such as temp names are never touched. It runs inside the same
+  lock, with no timer or background task, and a failed prune never changes the
+  202 answer. A redelivery of a retained id is still skipped; a redelivery of a
+  pruned id is accepted as a new event, so keep the limit well above the number
+  of deliveries GitHub could redeliver.
+- The dedupe is per state root, not across hosts.
 
 Route the `forge.*` kinds you care about. To have a new issue start the
 planner, route `forge.issue.opened` to a lane with `stage = "issue-source"`:
