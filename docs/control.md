@@ -41,5 +41,9 @@ client cannot make scheduler or worktree decisions.
 There is no authentication beyond the file modes, and no remote transport:
 it is a local socket on purpose.
 
+One flow test (F19 item 5) shows a running `fabricated run` daemon opening a
+ticket's worktree from an `open` command on the socket, with no `drain` by
+hand.
+
 Code: `crates/fabricate-core/src/control.rs` (`handle_line`); the command is
 in `crates/fabricate-daemon/src/main.rs`. Flow: [F19](flow/F19-control.md).

@@ -343,6 +343,10 @@ Added 2026-12-11: the forge webhook source ([webhook.md](webhook.md),
 (the webhook is loopback-only plain HTTP, skips a repeated delivery id but a crash
 between writing the event and recording the id can still duplicate one, and a
 stalled connection holds its thread).
+Added 2026-12-13: one F19 test runs a live `fabricated run` daemon beside the
+`fabricated control` listener; an `open` command over the socket makes the
+daemon open the ticket's worktree on its own, with no `drain` by hand
+(`emit` and `close` through a running daemon are not shown).
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
