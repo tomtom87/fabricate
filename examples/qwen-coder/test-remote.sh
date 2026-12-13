@@ -141,6 +141,48 @@ err="$("$coder" host -- 2>&1 >/dev/null)"; rc=$?
 check "no CMD exits 2" eq "$rc" 2
 check "no CMD message" starts_with "$err" "remote-coder:"
 
+# --- second run: gitignored files are not shipped, .fabricate/ is -----------
+printf 'target/\n.fabricate/\n' >> "$wt/.gitignore"
+mkdir -p "$wt/target" "$wt/.fabricate"
+printf 'huge\n' > "$wt/target/huge.bin"
+printf '*\n' > "$wt/.fabricate/.gitignore"
+printf 'the brief file\n' > "$wt/.fabricate/brief.md"
+printf 'untracked\n' > "$wt/untracked.txt"
+
+fake_cmd2="$tmp/fake-cmd2"
+cat > "$fake_cmd2" <<'EOF'
+#!/usr/bin/env bash
+cd "$FABRICATE_WORKTREE"
+for p in target/huge.bin keep.txt untracked.txt .fabricate/brief.md .gitignore; do
+  if [ -e "$p" ]; then echo "present $p"; else echo "absent $p"; fi
+done > listing.txt
+# .git: step 3's git init creates a .git directory here, so -e would always
+# be true; a regular .git file means the linked worktree's .git file arrived.
+if [ -f .git ]; then echo "present .git" >> listing.txt; else echo "absent .git" >> listing.txt; fi
+if [ -e .fabricate/brief.md ]; then
+  cp .fabricate/brief.md brief-copy.txt
+fi
+EOF
+chmod +x "$fake_cmd2"
+
+FABRICATE_WORKTREE="$wt" \
+  FAKE_SSH_MKTEMP="$mktemp_log" \
+  REMOTE_CODER_SSH="$fake_ssh" \
+  "$coder" host -- "$fake_cmd2" < "$brief" \
+  >"$tmp/out2.txt" 2>"$tmp/err2.txt"
+rc=$?
+
+check "second run exits 0" eq "$rc" 0
+check "listing.txt came back" test -e "$wt/listing.txt"
+check "gitignored target/huge.bin was not shipped" grep -q '^absent target/huge\.bin$' "$wt/listing.txt"
+check "tracked keep.txt was shipped" grep -q '^present keep\.txt$' "$wt/listing.txt"
+check "untracked untracked.txt was shipped" grep -q '^present untracked\.txt$' "$wt/listing.txt"
+check ".fabricate/brief.md was shipped" grep -q '^present \.fabricate/brief\.md$' "$wt/listing.txt"
+check ".git was not shipped" grep -q '^absent \.git$' "$wt/listing.txt"
+printf 'the brief file\n' > "$tmp/brief-expected.txt"
+check "brief-copy.txt equals the brief byte-for-byte" cmp -s "$wt/brief-copy.txt" "$tmp/brief-expected.txt"
+check "local target/huge.bin still exists" test -e "$wt/target/huge.bin"
+
 if [ "$fail" -eq 0 ]; then
   echo "ok"
   exit 0
