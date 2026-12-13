@@ -16,6 +16,20 @@ a bug.
   each needed two attempts; the pull request was answered by a fake `gh` and the
   remote was a local bare repository). See
   [qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11).
+- **One real pull request, end to end, on the real forge** (issue #5, 2026-12-13,
+  [tomtom87/fabricate](https://github.com/tomtom87/fabricate), private): a real
+  `fabricated issue 5` read the issue with real `gh`; real Qwen planned, wrote the plan, reviewed
+  it (grill approved on round 1) and coded it; the gate (acceptance, spec-conformance,
+  blast-radius, `scripts/check.sh`) passed; the merge stage pushed `fabricate/GH-5` to the real
+  remote and opened [PR #6](https://github.com/tomtom87/fabricate/pull/6) through the real
+  GitHub adapter, as `Tom <tom@gript.co.uk>`. The diff (3 files, +47 -13) makes
+  `issue_source.rs` and `merge.rs` build the `RepoRef` through `RepoRef::from_config`; the acceptance
+  test fails on the old sources and passes on the new. Merged as `73f2689` (code commit `0762fdb`);
+  issue #5 closed. Coder attempt 1 stopped at the test-first check (the first test
+  passed before coding) and attempt 2 passed; no Rust was hand-written. Limits: one small
+  refactor; the Plant Manager review was requested (`pm.review.requested`) but no decision was
+  recorded and no comment was posted, so the merge was done by the operator, not by a Plant Manager
+  decision.
 - **Earlier real-model runs, planner and coder.** The planner run is in the
   [same page](qwen-coder.md#the-planner-and-one-issue-end-to-end-2026-12-10): one
   issue, one spec that passed lint first time, coded and gated; the plan was

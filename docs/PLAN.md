@@ -414,7 +414,7 @@ forge to a pull request with real Qwen as planner, plan writer, grill reviewer
 and coder, and real `gh` read the issue
 ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)).
 Limits of that run: one issue, one model; the pull request was answered by a
-fake `gh` and the remote was a local bare repository. Not built: committing the
+fake `gh` and the remote was a local bare repository. On 2026-12-13 issue #5 (DRY: `RepoRef::from_config`) went the whole way on the real forge: real `gh`, real Qwen at every model step, a real push and [PR #6](https://github.com/tomtom87/fabricate/pull/6), merged as `73f2689` with issue #5 closed (see [proven.md](proven.md)); the Plant Manager review was requested but no decision was recorded. Not built: committing the
 grill history (M6 harness and steward). Added 2026-12-11: an `issue-source` stage bridges the webhook source
 ([F18](flow/F18-webhook.md)) to the planner. A `forge.issue.opened` delivery
 routed to it becomes the issue file, `ticket.opened` and `issue.fetched`, which
