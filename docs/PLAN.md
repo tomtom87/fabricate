@@ -426,7 +426,8 @@ delivery through it is not shown. One F20 test runs it with a live daemon: a
 real `fabricated run`, live `work issue-source` and `work planner` processes and
 the webhook listener carry one signed delivery to `spec.saved` on filesystem
 events alone (no drain by hand). The stages run in their own `work` processes,
-not inside the daemon.
+not inside the daemon. Added 2026-12-13: `fabricated issue` now emits `ticket.opened` before `issue.fetched` (the
+stage order), so a crash between them can no longer start the planner on an unopened ticket or announce an issue twice on a re-run.
 
 **M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
 hooks, merge hooks. A failed spec check returns for re-spec, not a retry

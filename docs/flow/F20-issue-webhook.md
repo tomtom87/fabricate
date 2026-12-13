@@ -65,5 +65,10 @@ or the file plus `ticket.opened`), not by killing a process mid-run. The
 completion happens when a *new* issue-source job for the issue runs (a new
 delivery with a different delivery id, or a re-queued job): the webhook still
 answers a repeated delivery id with 202 and writes no event, so a redelivery
-of the very same id cannot trigger it. The `fabricated issue` command has its
-own window between the file and `issue.fetched` and is unchanged.
+of the very same id cannot trigger it. The `fabricated issue` command had its
+own window (it emitted `issue.fetched` before `ticket.opened`, so a crash between
+them started the planner on a ticket that was never opened, and a re-run announced
+the issue twice). Since 2026-12-13 (spec s18) it shares the stage order: `ticket.opened`
+first, `issue.fetched` last, so a re-run after a crash completes with one
+`issue.fetched`. Shown by a re-run after a ticket-only leftover, not by killing a
+process mid-run.
