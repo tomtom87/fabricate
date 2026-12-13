@@ -95,7 +95,7 @@ With no checks listed, the gate runs `acceptance`, `spec-conformance` and
 
 | Kind | Passes when | Fails when |
 |---|---|---|
-| `command` | the command exits 0 (output tail kept) | it does not, or no command is configured |
+| `command` | the command exits 0 (an excerpt of the output kept) | it does not, or no command is configured |
 | `acceptance` | the spec's `Acceptance: file::test` passes, run through `[coder] test` | it fails, the spec names none, or `[coder] test` is missing |
 | `spec-conformance` | every changed file is in the spec's `Files:`, and the acceptance test file and `(new)` files exist | a change is outside the spec, or something the spec needs is missing |
 | `blast-radius` | files and non-test code files are within the limits, and no denied path is touched | any limit is passed; the report gives files, code and test files, lines added and removed |
@@ -105,6 +105,16 @@ With no checks listed, the gate runs `acceptance`, `spec-conformance` and
 Each check reports `pass`, `fail` or `hold`, a reason, how long it took, and a
 detail object. The gate is `gate.failed` if any check failed, else
 `gate.held` if any held, else `gate.passed`.
+
+A check that runs a command (a `command` check, the acceptance test, the
+coverage command) keeps at most 3 KB of the output in its `tail`. Output
+that fits is kept whole. Longer output keeps the lines from the first line
+that looks like a failure (`FAILED`, `failures:`, `assertion`, `panicked`,
+`error:`, `error[`, `Diff in`, `Mismatch`, or a line starting with `error`),
+or from the start if there is none, then a `... (N bytes omitted) ...`
+marker, then the end, so an early assertion or fmt diff is not lost behind
+later output. If that first failure line is already within the last 3 KB,
+the plain tail is kept.
 
 The coverage command writes its report into the worktree; the gate removes
 the report again if it was not there before, so the next run's "changed"
