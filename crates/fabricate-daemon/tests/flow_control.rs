@@ -128,6 +128,28 @@ fn f19_open_via_the_socket_makes_the_worktree() {
 }
 
 #[test]
+fn f19_a_running_daemon_routes_control_commands_on_events_alone() {
+    let (dir, cfg) = rig();
+    let d = Running::start(&cfg);
+    d.next_where(&|l| l["status"] == "ready");
+
+    let (_c, sock) = start_control(&cfg);
+
+    let reply = command(&sock, r#"{"cmd":"open","ticket":"T-1"}"#);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["kind"], "ticket.opened");
+
+    // No `drain` by hand: the running daemon reacts to the event file on
+    // its own and opens the worktree.
+    let opened = d.next_where(&|l| l["outcome"] == "ticket_opened" && l["ticket"] == "T-1");
+    assert_eq!(opened["ticket"], "T-1");
+    assert!(dir.path().join("wt/T-1/README").is_file());
+
+    let bad = command(&sock, r#"{"cmd":"nope"}"#);
+    assert_eq!(bad["ok"], false);
+}
+
+#[test]
 fn f19_a_second_listener_is_refused_and_a_stale_socket_is_replaced() {
     let (_dir, cfg) = common::factory(CONFIG);
     let (first, sock) = start_control(&cfg);
