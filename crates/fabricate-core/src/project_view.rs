@@ -222,5 +222,6 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
         "failing_checks": failing_checks,
         "bugs": { "open": bugs.len(), "items": bugs },
         "open_questions": open_questions,
+        "coverage": crate::coverage::coverage(&gates, &history, &open, &cfg.gates.checks()),
     }))
 }

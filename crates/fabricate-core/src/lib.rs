@@ -9,6 +9,7 @@ pub mod config;
 pub mod config_edit;
 pub mod config_view;
 pub mod control;
+pub mod coverage;
 pub mod dispatcher;
 pub mod event;
 pub mod forge;
