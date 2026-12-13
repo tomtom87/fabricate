@@ -364,6 +364,12 @@ tools: `factory_status`, `get_metrics`, `tail_logs`, `emit_event`, `open_ticket`
 `close_ticket`. Reads reuse the `state`/metrics code; changes go over the existing control socket,
 so its invariants stay the single source of truth. Claude Code, Claude Desktop, Cursor, Qwen Code
 CLI, OpenCode and Grok can therefore drive the factory with no bespoke chat client.
+Added 2026-12-13: richer MCP ([mcp.md](mcp.md)): four more tools (`list_tickets`, `get_ticket`,
+`pm_decide`, `resolve_gate`; ten in all) give clients plain-English ticket context (title, stage,
+plan/code/gate/plant-manager/PR status, running jobs, spec text) and let them record a plant
+manager decision or resolve a held gate over the control socket (new `decide` and `resolve`
+control commands, [control.md](control.md)); four MCP resources (`fabricate://state`, `metrics`,
+`logs/recent`, `tickets`) read through the same code. Still stdio only, no timers or new dependencies.
 
 **M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder

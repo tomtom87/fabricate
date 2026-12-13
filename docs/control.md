@@ -15,6 +15,8 @@ directly.
 | `{"cmd":"emit","kind":"<kind>","payload":{...},"source":"<s>"}` | an event of `<kind>` (payload defaults to `{}`, source to `control`) |
 | `{"cmd":"open","ticket":"T-1","base":"<ref>"}` | `ticket.opened` |
 | `{"cmd":"close","ticket":"T-1"}` | `ticket.closed` |
+| `{"cmd":"decide","ticket":"T-1","decision":"approve","note":"..","by":".."}` | the plant manager's decision (a `pm.*` event); `decision` is `approve`, `revise` or `respec`, `by` defaults to `control`; replies `{"ok":true,"event_id","kind","revision","decision","posted"}` plus `post_error` if the comment failed |
+| `{"cmd":"resolve","ticket":"T-1","decision":"pass","reason":"..","by":".."}` | `gate.resolve`; `decision` is `pass` or `fail`; refused unless the ticket's gate is held |
 | `{"cmd":"metrics","since_ms":N}` | nothing (read-only; `since_ms` optional); replies `{"ok":true,"metrics":{...}}`, see [metrics.md](metrics.md) |
 
 A reply is `{"ok":true,"event_id":"...","kind":"..."}` or

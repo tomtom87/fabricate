@@ -10,12 +10,13 @@ without a bespoke chat client.
   (diagnostics go to stderr). It exits 0 when stdin closes.
 - Protocol: it answers `initialize` with the client's `protocolVersion` when it is
   one of `2025-06-18`, `2025-03-26`, `2024-11-05`, else `2025-06-18`. Capabilities:
-  `tools` only. `ping` and `tools/list` work; notifications are never answered.
+  `tools` and `resources`. `ping`, `tools/list`, `resources/list` and `resources/read` work;
+  notifications are never answered.
 - No network listener, no timers, no threads, no new dependencies, and no lock
   (like `state`), so it is safe next to a running daemon.
-- Reads (`factory_status`, `get_metrics`, `tail_logs`) use the same code as
-  `fabricated state`, `metrics` and `log`. Changes (`emit_event`, `open_ticket`,
-  `close_ticket`) go over the existing [control socket](control.md), so its
+- Reads (`factory_status`, `get_metrics`, `tail_logs`, `list_tickets`, `get_ticket`) use the same
+  code as `fabricated state`, `metrics` and `log`, plus one read-only ticket view. Changes
+  (`emit_event`, `open_ticket`, `close_ticket`, `pm_decide`, `resolve_gate`) go over the existing [control socket](control.md), so its
   invariants (dispatcher-owned kinds refused, ticket name checks) stay the single
   source of truth. They need `fabricated control` to be running (Unix only);
   otherwise the tool returns an error that says the control channel is "not running".
@@ -30,12 +31,34 @@ without a bespoke chat client.
 | `emit_event` | `kind` string, `payload?` object, `source?` string (default `mcp`) | the control reply (`ok`, `event_id`, `kind`) |
 | `open_ticket` | `ticket` string, `base?` string | the control reply for `ticket.opened` |
 | `close_ticket` | `ticket` string | the control reply for `ticket.closed` |
+| `list_tickets` | none | every tracked ticket in plain context (see below) |
+| `get_ticket` | `ticket` string | one ticket in full (see below); an unknown ticket is a tool error |
+| `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
+| `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
 A tool result is one text content item holding the JSON value, with `isError`
 false. A failure at run time (no control socket, a refused kind, an inbox error)
 is `isError` true with the message as text, not a JSON-RPC error. An unknown tool,
 a missing or wrongly typed argument, or an unknown argument is a JSON-RPC
 `-32602 Invalid params`.
+
+## Ticket context
+
+`list_tickets` and `get_ticket` answer in words, not bare ticket numbers. A ticket is tracked
+when it has a ticket record or appears in the inbox history. Each entry has `ticket`, `title`
+(the first heading of its spec, else the fetched issue's title), `open`, `branch`, `stage` and
+`status` (from its last event), `last_event`, `plan`, `code`, `gate`, `pm` and `pr` status, and
+`active`: the lane jobs running for it. `get_ticket` adds the full `record`, `spec` text (first
+16000 bytes), `plan_record`, `code_record`, `gate_record`, `pm_record`, `merge_record` and its last
+20 `events`. Both are read-only and take no lock.
+
+## Resources
+
+Four fixed JSON resources read through the same code as the tools (`resources/list`,
+`resources/read`; `mimeType` `application/json`): `fabricate://state` (`factory_status`),
+`fabricate://metrics` (`get_metrics`), `fabricate://logs/recent` (`tail_logs`, last 20) and
+`fabricate://tickets` (`list_tickets`). An unknown or missing uri is `-32602`; a read that fails at
+run time is `-32603`.
 
 ## Quick setup
 
