@@ -20,6 +20,10 @@
 //! The ticket, plan and spec travel on in every payload, so routes can send
 //! `gate.passed` straight to the merge stage. The gate reads; it does not
 //! commit or change the worktree. Records are in `state/gates/`.
+//!
+//! A command check that fails keeps an excerpt of its output in `tail`
+//! ([`crate::coder::failure_excerpt`]): the whole output if it is short,
+//! otherwise the context around the first failure line and the end.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -344,7 +348,7 @@ fn run_cmd(ctx: &Ctx, cmd: &[String], what: &str) -> Outcome {
             cmd.join(" "),
             if ok { "passed" } else { "failed" }
         ),
-        tail: Some(coder::tail_of(&text)),
+        tail: Some(coder::failure_excerpt(&text)),
         detail: Value::Null,
     }
 }

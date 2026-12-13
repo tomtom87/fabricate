@@ -43,6 +43,23 @@ Author: planner
 2. Fix add in src/add.sh.
 ";
 
+/// A failing command check that fails early and then prints a lot: its
+/// output is well over the excerpt budget.
+const LONG_FAILING_CHECK: &str = "\
+echo running 3 tests
+echo \"assertion failed: left == right\"
+echo \"  left: 5\"
+echo \" right: 4\"
+echo \"test adds ... FAILED\"
+i=1
+while [ $i -le 300 ]; do
+  echo \"later suite output line $i\"
+  i=$((i+1))
+done
+echo \"error: test failed, to rerun pass ...\"
+exit 1
+";
+
 struct Rig {
     _dir: tempfile::TempDir,
     co: PathBuf,
@@ -497,4 +514,52 @@ fn a_gate_without_a_ticket_or_an_open_worktree_is_an_error() {
     let job = Event::new("code.done", "test", json!({"plan": "plans/nope.md"})).unwrap();
     assert!(worker::run_stage(&r.cfg, Stage::Gate, &job).is_err());
     let _ = Path::new("");
+}
+
+#[test]
+fn a_long_failing_check_keeps_the_early_failure_line_and_the_end() {
+    // The check's output must be well over the excerpt budget.
+    let o = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(LONG_FAILING_CHECK)
+        .output()
+        .unwrap();
+    let total = o.stdout.len() + o.stderr.len();
+    assert!(total > 6000, "the check prints only {total} bytes");
+    let r = rig(&format!(
+        "[[gates.checks]]\nname = \"check\"\nkind = \"command\"\ncommand = [\"sh\", \"-c\", \"\"\"\n{LONG_FAILING_CHECK}\"\"\"]"
+    ));
+    r.good();
+    let (k, p) = r.gate();
+    assert_eq!(k, "gate.failed");
+    let out = check(&p, "check")["tail"].as_str().unwrap();
+    // The early failure is kept, not just the end.
+    assert!(out.contains("assertion failed: left == right"), "{out}");
+    // So is the end.
+    assert!(out.contains("error: test failed, to rerun pass"), "{out}");
+    // The cut is marked.
+    assert!(out.contains("bytes omitted"), "{out}");
+    assert!(out.len() <= 3000, "kept {} bytes", out.len());
+    // The saved record keeps the same text.
+    let rec = r.record();
+    let saved = rec.history[0]
+        .checks
+        .iter()
+        .find(|c| c.name == "check")
+        .expect("the check in the record");
+    assert_eq!(saved.tail.as_deref(), Some(out));
+}
+
+#[test]
+fn a_short_failing_check_keeps_all_of_its_output() {
+    let r = rig(
+        "[[gates.checks]]\nname = \"check\"\nkind = \"command\"\ncommand = [\"sh\", \"-c\", \"echo first line; echo second line; exit 1\"]",
+    );
+    r.good();
+    let (k, p) = r.gate();
+    assert_eq!(k, "gate.failed");
+    assert_eq!(
+        check(&p, "check")["tail"].as_str().unwrap(),
+        "first line\nsecond line\n"
+    );
 }

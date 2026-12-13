@@ -175,6 +175,124 @@ pub(crate) fn tail_of(s: &str) -> String {
     s[i..].to_owned()
 }
 
+/// What a gate check keeps of a failing command's output. At most
+/// `TAIL_BYTES` is kept whole; longer output keeps the context around the
+/// first failure line (or the start, if no line looks like a failure) and
+/// the end, with the gap between them marked. The result is at most
+/// `TAIL_BYTES` bytes, cut on char boundaries and, where that costs little,
+/// on line boundaries.
+pub(crate) fn failure_excerpt(s: &str) -> String {
+    if s.len() <= TAIL_BYTES {
+        return tail_of(s);
+    }
+    match first_failure_line(s) {
+        // A failure line already inside the plain tail: the plain tail.
+        Some(f) if f >= s.len() - TAIL_BYTES => tail_of(s),
+        Some(f) => excerpt(s, f),
+        None => excerpt(s, 0),
+    }
+}
+
+/// The head from `start` (about half the budget), a marker line for the
+/// gap, and the end (the rest of the budget).
+fn excerpt(s: &str, start: usize) -> String {
+    let head_end = cut_after_line(s, start, TAIL_BYTES / 2);
+    let head = &s[start..head_end];
+    let head_nl = usize::from(!head.ends_with('\n'));
+    // The marker's length depends on the omitted byte count, which depends
+    // on the marker's length; a few passes settle both.
+    let c = s.len() - TAIL_BYTES - start + head_nl + 1;
+    let (mut n, mut m) = (c + 1, 0);
+    for _ in 0..8 {
+        m = 24 + n.to_string().len();
+        n = c + m;
+    }
+    let tail_len = TAIL_BYTES - head.len() - head_nl - m - 1;
+    let tail_start = cut_before_line(s, s.len() - tail_len, tail_len);
+    let tail = &s[tail_start..];
+    let omitted = tail_start - head_end;
+    let mut out = String::with_capacity(TAIL_BYTES);
+    out.push_str(head);
+    if head_nl == 1 {
+        out.push('\n');
+    }
+    out.push_str(&format!("... ({omitted} bytes omitted) ...\n"));
+    out.push_str(tail);
+    out
+}
+
+/// The byte offset of the first line that looks like a failure, if any.
+fn first_failure_line(s: &str) -> Option<usize> {
+    const MARKERS: [&str; 8] = [
+        "FAILED",
+        "failures:",
+        "assertion",
+        "panicked",
+        "error:",
+        "error[",
+        "Diff in",
+        "Mismatch",
+    ];
+    let is_failure = |line: &str| {
+        MARKERS.iter().any(|m| line.contains(*m)) || line.trim_start().starts_with("error")
+    };
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        if c != '\n' {
+            continue;
+        }
+        if is_failure(&s[start..i]) {
+            return Some(start);
+        }
+        start = i + 1;
+    }
+    (start < s.len() && is_failure(&s[start..])).then_some(start)
+}
+
+/// The head's end: up to `budget` bytes from `start`, ending at a line end
+/// when the line running through the cut is not too long.
+fn cut_after_line(s: &str, start: usize, budget: usize) -> usize {
+    let limit = boundary_before(s, (start + budget).min(s.len()));
+    if let Some(nl) = s[start..limit].rfind('\n') {
+        let at = start + nl + 1;
+        if limit - at <= (limit - start) / 2 {
+            return at;
+        }
+    }
+    limit
+}
+
+/// The tail's start: `budget` bytes from the end, starting at a line start
+/// when the line running through the cut is not too long.
+fn cut_before_line(s: &str, raw: usize, budget: usize) -> usize {
+    let i = boundary_after(s, raw);
+    if let Some(nl) = s[i..].find('\n') {
+        let at = i + nl + 1;
+        if at - i <= budget / 2 {
+            return at;
+        }
+    }
+    i
+}
+
+/// The nearest char boundary at or before `i`.
+fn boundary_before(s: &str, i: usize) -> usize {
+    let mut i = i;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The nearest char boundary at or after `i`.
+fn boundary_after(s: &str, i: usize) -> usize {
+    let mut i = i;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// Run a command in `dir`; returns (success, stdout then stderr).
 pub(crate) fn run(
     cmd: &[String],
