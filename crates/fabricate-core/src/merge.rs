@@ -134,7 +134,6 @@ pub fn merge(
         .as_ref()
         .and_then(|r| r.checkout.as_deref())
         .ok_or("no `repo.checkout` is configured")?;
-    let repo = cfg.repo.as_ref().expect("checked above");
     let plan_rel = job
         .payload
         .get("plan")
@@ -328,10 +327,7 @@ pub fn merge(
     if !ok {
         return failed(&mut end, &mut rec, &with, "push", out, false);
     }
-    let r = RepoRef {
-        owner: repo.owner.clone(),
-        name: repo.name.clone(),
-    };
+    let r = RepoRef::from_config(cfg).expect("checked above");
     let found = match forge.find_open(&r, &branch) {
         Ok(f) => f,
         Err(e) => return forge_failed(&mut end, &mut rec, &with, e),

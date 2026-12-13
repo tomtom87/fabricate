@@ -5,6 +5,8 @@
 mod common;
 use common::script;
 
+use std::path::Path;
+
 use fabricate_core::config::Config;
 use fabricate_core::forge::{
     forge_for, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
@@ -72,6 +74,49 @@ here=$(dirname "$0")
 echo "$*" >> "$here/gh.log"
 [ -n "$GH_TOKEN" ] && echo token-set >> "$here/gh.log"
 "#;
+
+/// `RepoRef::from_config` is the single way the issue fetch and the merge
+/// push/PR step build the ref the forge gets, so the forge sees the
+/// configured `[repo]` owner and name, and a config without `[repo]` has no
+/// ref to build. The helper reads the configured `[repo]`, and both call
+/// sites build the ref through it rather than cloning `cfg.repo`'s fields.
+#[test]
+fn repo_ref_from_config_reads_the_configured_repo() {
+    // The helper reads the configured `[repo]` owner and name.
+    let r = rig("github", "exit 0", None);
+    assert_eq!(
+        RepoRef::from_config(&r.cfg),
+        Some(RepoRef {
+            owner: "o".into(),
+            name: "n".into(),
+        })
+    );
+    // A config without a `[repo]` table has no configured repo.
+    let bare = Config::from_toml_str(&format!(
+        "[factory]\nname = \"bare\"\nstate_root = \"{}\"\n",
+        r.dir.path().display()
+    ))
+    .unwrap();
+    assert_eq!(RepoRef::from_config(&bare), None);
+
+    // The issue fetch and the merge push/PR step build the ref through the
+    // helper, so the forge gets the same owner and name. `repo.owner` marks
+    // the old field-clone; the other `[repo]` reads in these files bind a
+    // different name, so it is a safe marker for it.
+    for file in ["issue_source.rs", "merge.rs"] {
+        let src =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+                .unwrap();
+        assert!(
+            src.contains("RepoRef::from_config"),
+            "{file} must build the ref through RepoRef::from_config"
+        );
+        assert!(
+            !src.contains("repo.owner"),
+            "{file} must not clone cfg.repo's fields into the ref"
+        );
+    }
+}
 
 #[test]
 fn the_github_adapter_opens_a_pull_request_with_gh_and_the_referenced_token() {
