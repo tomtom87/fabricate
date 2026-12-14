@@ -238,16 +238,23 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
   config used; otherwise the old error stands.
 - `project_status`, `code_graph` and `get_config` accept an optional `project` argument: the name of a registered project,
   read from its own config. Without it they behave exactly as before. An unknown project or an unloadable config is a tool
-  error. The resources `fabricate://project`, `fabricate://graph` and `fabricate://config` stay on the server's own config.
+  error. The resources take the same selector as a `?project=<name>` query (see Resources).
 - Gap: there is no daemon multiplexing yet; run one daemon per project.
 
 ## Resources
 
 Eight fixed JSON resources read through the same code as the tools (`resources/list`,
-`resources/read`; `mimeType` `application/json`): `fabricate://state` (`factory_status`),
+`resources/templates/list`, `resources/read`; `mimeType` `application/json`): `fabricate://state` (`factory_status`),
 `fabricate://metrics` (`get_metrics`), `fabricate://logs/recent` (`tail_logs`, last 20) and
 `fabricate://tickets` (`list_tickets`), `fabricate://config` (`get_config`), `fabricate://project` (`project_status`) `fabricate://graph` (`code_graph`) and `fabricate://plugins` (`list_plugins`). An unknown or missing uri is `-32602`; a read that fails at
 run time is `-32603`.
+
+Every resource also accepts an optional `?project=<name>` query, e.g. `fabricate://state?project=beta`, which reads the
+named registered project (via the same `projects.rs` registry and the same resolution as the `project` tool argument)
+instead of the server's own config; the result's `contents[0].uri` echoes the full requested uri. Without the query
+behaviour is unchanged. A malformed query (unknown key, empty or repeated `project`), an unknown project and a config that
+will not load are all `-32602` with `data.uri`. `resources/templates/list` returns one `<uri>{?project}` template per
+resource (eight, built from the same table). Tool and resource counts are unchanged (21 and 8).
 
 ## Quick setup
 
