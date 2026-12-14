@@ -269,7 +269,7 @@ fn add_preserves_comments_and_appends() {
                 "version": "1.2.0",
                 "enabled": true
             },
-            "restart_required": true,
+            "restart_required": false,
             "dry_run": false
         })
     );
@@ -308,7 +308,7 @@ fn add_dry_run_writes_nothing_and_emits_no_event() {
 
     let v = plugins::add_plugin(&path, "gh", "github", "owner/repo", None, true, true).unwrap();
     assert_eq!(v["dry_run"], true);
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false);
 
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -422,7 +422,7 @@ fn remove_deletes_exactly_that_entry() {
                 "version": null,
                 "enabled": true
             },
-            "restart_required": true,
+            "restart_required": false,
             "dry_run": false
         })
     );
@@ -471,7 +471,7 @@ fn remove_dry_run_leaves_the_file() {
 
     let v = plugins::remove_plugin(&path, "a", true).unwrap();
     assert_eq!(v["dry_run"], true);
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false);
     assert_eq!(
         std::fs::read(&path).unwrap(),
         before,

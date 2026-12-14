@@ -1,4 +1,4 @@
-use fabricate_core::config::Config;
+use fabricate_core::config::{Config, RouteConfig};
 use fabricate_core::dispatcher::{Dispatcher, Outcome};
 use fabricate_core::event::Event;
 use fabricate_core::lanes::FinishStatus;
@@ -342,4 +342,126 @@ fn reconcile_wakes_lanes_whose_jobs_were_left_waiting() {
         0,
         "nothing queued, nothing to wake"
     );
+}
+
+// ---- hot config reload (s28) ----
+
+/// A dispatcher whose config is file-loaded (with a `source_path`), the
+/// way the daemon loads it, so `config.changed` can reload it.
+fn setup_file() -> (tempfile::TempDir, std::path::PathBuf, Dispatcher) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fabricate.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[factory]
+name = "t"
+state_root = "{}"
+
+[[lanes]]
+name = "coder"
+slots = 1
+
+[[routes]]
+kind = "spec.saved"
+lane = "coder"
+"#,
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let cfg = Config::load_resolved(&path).unwrap();
+    let d = Dispatcher::open(&cfg).unwrap();
+    (dir, path, d)
+}
+
+#[test]
+fn reload_adds_a_route_and_new_events_are_routed() {
+    let (_dir, _path, mut disp) = setup_file();
+    // Before the reload the kind has no route.
+    let ev = Event::new("forge.issue.opened", "t", json!({})).unwrap();
+    let p = disp.inbox().emit(&ev).unwrap();
+    assert!(
+        matches!(disp.handle(&p).unwrap(), Outcome::Rejected { ref reason, .. } if reason.contains("no route")),
+        "before the reload the kind is unroutable"
+    );
+
+    let mut new = disp.config().clone();
+    new.routes.push(RouteConfig {
+        kind: "forge.issue.opened".into(),
+        lane: "coder".into(),
+    });
+    disp.reload(new).expect("the reload succeeds");
+
+    let ev = Event::new("forge.issue.opened", "t", json!({})).unwrap();
+    let p = disp.inbox().emit(&ev).unwrap();
+    assert!(
+        matches!(disp.handle(&p).unwrap(), Outcome::Routed { ref lane, .. } if lane == "coder"),
+        "after the reload the new route works"
+    );
+}
+
+#[test]
+fn reload_adds_lane_slots() {
+    let (_dir, _path, mut disp) = setup_file();
+    let mut new = disp.config().clone();
+    new.lanes[0].slots = 3;
+    disp.reload(new).expect("the reload succeeds");
+    assert_eq!(disp.lanes().load("coder").unwrap().slots, 3);
+}
+
+#[test]
+fn reload_refuses_a_moved_state_root_and_keeps_the_config() {
+    let (dir, _path, mut disp) = setup_file();
+    let mut new = disp.config().clone();
+    new.factory.state_root = dir.path().join("elsewhere");
+    let e = disp.reload(new).expect_err("the state root cannot move");
+    assert!(e.to_string().contains("state root"), "{e}");
+
+    // The old routes still work.
+    let ev = Event::new("spec.saved", "t", json!({})).unwrap();
+    let p = disp.inbox().emit(&ev).unwrap();
+    assert!(matches!(disp.handle(&p).unwrap(), Outcome::Routed { .. }));
+}
+
+#[test]
+fn apply_config_changed_reloads_and_processes_the_event() {
+    let (_dir, path, mut disp) = setup_file();
+    // A hot change in the file.
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[coder]\nmax_attempts = 4\n");
+    std::fs::write(&path, text).unwrap();
+
+    let ev = Event::new("config.changed", "config", json!({})).unwrap();
+    let p = disp.inbox().emit(&ev).unwrap();
+    let v = disp
+        .apply_config_changed(&p)
+        .expect("the reload succeeds")
+        .expect("a status");
+    assert_eq!(v["status"], "reloaded");
+    assert_eq!(v["pending_restart"], json!([]));
+    assert_eq!(v["factory"], "t");
+    assert_eq!(disp.config().coder.max_attempts(), 4);
+    // The event is archived as processed.
+    assert!(disp.inbox().processed_dir().join(ev.file_name()).exists());
+}
+
+#[test]
+fn apply_config_changed_with_an_invalid_file_rejects_and_keeps_the_config() {
+    let (_dir, path, mut disp) = setup_file();
+    std::fs::write(&path, "not [toml").unwrap();
+
+    let ev = Event::new("config.changed", "config", json!({})).unwrap();
+    let p = disp.inbox().emit(&ev).unwrap();
+    let e = disp
+        .apply_config_changed(&p)
+        .expect_err("an invalid file is refused");
+    assert!(!e.is_empty());
+    // The event is rejected with a reason.
+    assert!(disp.inbox().rejected_dir().join(ev.file_name()).exists());
+    // The old config still routes.
+    let old = Event::new("spec.saved", "t", json!({})).unwrap();
+    let p = disp.inbox().emit(&old).unwrap();
+    assert!(matches!(disp.handle(&p).unwrap(), Outcome::Routed { .. }));
 }

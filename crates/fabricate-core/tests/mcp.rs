@@ -1047,7 +1047,7 @@ fn set_config_tool_changes_the_file_and_refuses_secrets() {
     assert_eq!(v["key"], "factory.name");
     assert_eq!(v["old"], "mcp");
     assert_eq!(v["new"], "renamed");
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false, "factory.name is hot");
     assert_eq!(v["dry_run"], false);
     let text = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(text.contains("name = \"renamed\""), "{text}");
@@ -1064,7 +1064,7 @@ fn set_config_tool_changes_the_file_and_refuses_secrets() {
     let v: Value =
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(v["dry_run"], true);
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false, "factory.name is hot");
     assert_eq!(v["old"], "renamed");
     assert_eq!(v["new"], "again");
     let text = std::fs::read_to_string(&cfg_path).unwrap();

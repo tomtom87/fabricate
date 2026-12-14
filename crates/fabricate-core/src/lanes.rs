@@ -158,16 +158,32 @@ impl LaneStore {
             finished_dir: state_root.join("state").join("finished"),
             _lock: Arc::new(lock),
         };
+        store.sync(lanes)?;
+        Ok(store)
+    }
+
+    /// Re-point the store at a new set of lane configs after a config
+    /// reload: the writer lock is already held, so the files are re-synced
+    /// in place instead of re-opening. Existing queues and running jobs
+    /// are kept.
+    pub fn reconfigure(&mut self, lanes: &[LaneConfig]) -> Result<(), LaneError> {
+        self.reader.lanes = lanes.to_vec();
+        self.sync(lanes)
+    }
+
+    /// Create missing lane files and sync `slots` from config. Existing
+    /// queues are kept.
+    fn sync(&self, lanes: &[LaneConfig]) -> Result<(), LaneError> {
         for lane in lanes {
             // Only write when something must change.
-            if store.path(&lane.name).exists() {
-                let mut s = store.load(&lane.name)?;
+            if self.path(&lane.name).exists() {
+                let mut s = self.load(&lane.name)?;
                 if s.slots != lane.slots {
                     s.slots = lane.slots;
-                    store.save(&s)?;
+                    self.save(&s)?;
                 }
             } else {
-                store.save(&LaneState {
+                self.save(&LaneState {
                     lane: lane.name.clone(),
                     slots: lane.slots,
                     queued: Vec::new(),
@@ -175,7 +191,7 @@ impl LaneStore {
                 })?;
             }
         }
-        Ok(store)
+        Ok(())
     }
 
     fn path(&self, lane: &str) -> PathBuf {

@@ -50,7 +50,7 @@ fn comments_are_preserved_and_the_change_is_there() {
             "key": "workers.lanes.code.slots",
             "old": 1,
             "new": 3,
-            "restart_required": true,
+            "restart_required": false,
             "dry_run": false
         })
     );
@@ -137,7 +137,7 @@ fn dry_run_validates_without_writing() {
 
     let v = config_edit::set_config(&path, "workers.lanes.code.slots", &json!(4), true).unwrap();
     assert_eq!(v["dry_run"], true);
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false);
     assert_eq!(v["old"], 1);
     assert_eq!(v["new"], 4);
 
@@ -237,6 +237,43 @@ fn setting_the_same_value_writes_nothing() {
     assert!(!dir.path().join(".fabricate.toml.tmp").exists());
     let inbox = Inbox::open(&dir.path().join("state")).unwrap();
     assert!(inbox.history().unwrap().is_empty());
+}
+
+#[test]
+fn restart_required_follows_the_key_not_the_change() {
+    // A restart-only key: the webhook listener reads it only at start.
+    let (_dir, path) = config_file();
+    let v =
+        config_edit::set_config(&path, "webhook.listen", &json!("127.0.0.1:9999"), false).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(
+        v["old"], "127.0.0.1:8787",
+        "the view shows the effective default"
+    );
+    assert_eq!(v["new"], "127.0.0.1:9999");
+    assert_eq!(v["restart_required"], true, "{v}");
+
+    // A hot key: the running daemon applies it.
+    let (_dir, path) = config_file();
+    let v = config_edit::set_config(&path, "coders.coder.max_attempts", &json!(5), false).unwrap();
+    assert_eq!(v["restart_required"], false, "{v}");
+
+    // An unchanged value: no write, no event, no restart.
+    let (dir, path) = config_file();
+    let before = std::fs::read(&path).unwrap();
+    let v =
+        config_edit::set_config(&path, "webhook.listen", &json!("127.0.0.1:8787"), false).unwrap();
+    assert_eq!(v["restart_required"], false, "{v}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "an unchanged value writes nothing"
+    );
+    let inbox = Inbox::open(&dir.path().join("state")).unwrap();
+    assert!(
+        inbox.history().unwrap().is_empty(),
+        "an unchanged value emits nothing"
+    );
 }
 
 #[test]

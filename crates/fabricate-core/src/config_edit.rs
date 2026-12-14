@@ -532,9 +532,10 @@ pub(crate) fn apply_edit(
 
     let old = view_value(&config_view::config_view(&before), key);
     let new = view_value(&config_view::config_view(&after), key);
-    let restart_required = old != new;
+    let changed = old != new;
+    let restart_required = changed && crate::config_reload::requires_restart(key);
 
-    if !restart_required || dry_run {
+    if !changed || dry_run {
         return Ok(json!({
             "ok": true,
             "key": key,
@@ -553,7 +554,7 @@ pub(crate) fn apply_edit(
         "key": key,
         "old": old,
         "new": new,
-        "restart_required": true,
+        "restart_required": restart_required,
         "dry_run": dry_run,
     });
     let event = Event::new(
@@ -713,7 +714,7 @@ fn nested_strings_array(items: Vec<Vec<String>>) -> TomlValue {
 /// The value of `key` in the config view: plain segments index objects,
 /// and a `lanes`, `checks` or `plugins` segment picks the entry named by
 /// the next segment. Null when the key is not there.
-fn view_value(view: &Value, key: &str) -> Value {
+pub(crate) fn view_value(view: &Value, key: &str) -> Value {
     let segs: Vec<&str> = key.split('.').collect();
     let mut cur = view;
     let mut i = 0;

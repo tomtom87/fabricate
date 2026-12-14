@@ -39,7 +39,7 @@ fn f_config_set_ci_max_failures_rewrites_the_file() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["key"], "ci.max_failures");
     assert_eq!(v["new"], 5);
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false);
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert!(text.contains("max_failures = 5"), "{text}");
 }

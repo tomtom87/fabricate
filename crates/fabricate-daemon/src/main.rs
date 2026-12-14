@@ -227,13 +227,7 @@ fn real_main(args: &[String]) -> Res<()> {
 /// Load config; relative `state_root`, `repo.checkout` and `worktrees.root`
 /// are relative to the config file.
 fn load_config(path: &Path) -> Res<Config> {
-    let mut cfg = Config::load(path)?;
-    // Absolute, so a config named by a relative path (or by default, as
-    // ./fabricate.toml) gives absolute state, checkout and worktree paths.
-    let abs = std::path::absolute(path)?;
-    let base = abs.parent().unwrap_or(Path::new("/"));
-    cfg.resolve_paths(base);
-    Ok(cfg)
+    Ok(Config::load_resolved(path)?)
 }
 
 fn print(v: &Value) -> Res<()> {
@@ -1242,8 +1236,38 @@ fn probe(cfg: &Config) -> Res<()> {
     print(&serde_json::to_value(probe_machine(cfg))?)
 }
 
+/// One event file the watcher reported: a `config.changed` is applied to
+/// the running dispatcher in place, everything else is dispatched as
+/// before. A file that cannot be read (already handled) falls through to
+/// the dispatcher, which reports it gone.
+fn handle_event(d: &mut Dispatcher, path: &Path) -> Res<()> {
+    if d.inbox()
+        .read(path)
+        .is_ok_and(|e| e.kind == "config.changed")
+    {
+        return match d.apply_config_changed(path) {
+            Ok(Some(v)) => print(&v),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                print(&json!({ "status": "reload_failed", "error": e }))?;
+                eprintln!("fabricated: config reload failed: {e}");
+                Ok(())
+            }
+        };
+    }
+    match d.handle(path) {
+        Ok(o) => {
+            if let Some(v) = outcome_json(&o) {
+                print(&v)?;
+            }
+        }
+        Err(e) => eprintln!("fabricated: {}: {e}", path.display()),
+    }
+    Ok(())
+}
+
 fn run(cfg: &Config) -> Res<()> {
-    let d = Dispatcher::open(cfg)?;
+    let mut d = Dispatcher::open(cfg)?;
     let events_dir = d.inbox().events_dir();
 
     // Arm the watcher before draining, so nothing lands in the gap.
@@ -1287,14 +1311,7 @@ fn run(cfg: &Config) -> Res<()> {
             if !Inbox::is_event_file(path) {
                 continue;
             }
-            match d.handle(path) {
-                Ok(o) => {
-                    if let Some(v) = outcome_json(&o) {
-                        print(&v)?;
-                    }
-                }
-                Err(e) => eprintln!("fabricated: {}: {e}", path.display()),
-            }
+            handle_event(&mut d, path)?;
         }
     }
     Ok(())

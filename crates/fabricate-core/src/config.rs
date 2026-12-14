@@ -387,6 +387,22 @@ impl Config {
         Ok(cfg)
     }
 
+    /// `load`, then `resolve_paths` against the config file's own
+    /// directory: the way the daemon and a hot reload read
+    /// `fabricate.toml`, so a config named by a relative path (or by
+    /// default, as ./fabricate.toml) gives absolute state, checkout and
+    /// worktree paths.
+    pub fn load_resolved(path: &Path) -> Result<Self, ConfigError> {
+        let mut cfg = Self::load(path)?;
+        let abs = std::path::absolute(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let base = abs.parent().unwrap_or(Path::new("/"));
+        cfg.resolve_paths(base);
+        Ok(cfg)
+    }
+
     /// Where ticket worktrees go: `worktrees.root`, or `<state_root>/worktrees`.
     pub fn worktrees_root(&self) -> PathBuf {
         self.worktrees

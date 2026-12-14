@@ -7,6 +7,7 @@ pub mod code_graph;
 pub mod coder;
 pub mod config;
 pub mod config_edit;
+pub mod config_reload;
 pub mod config_view;
 pub mod control;
 pub mod coverage;

@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use std::path::PathBuf;
 
@@ -30,6 +31,8 @@ pub enum DispatchError {
     Ticket(#[from] TicketError),
     #[error("cannot write machine state: {0}")]
     Machine(#[from] std::io::Error),
+    #[error("a reload cannot move the state root: {0} -> {1}")]
+    StateRootMoved(PathBuf, PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +146,10 @@ impl Dispatcher {
 
     pub fn lanes(&self) -> &LaneStore {
         &self.lanes
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
     }
 
     /// Handle one event file.
@@ -577,5 +584,48 @@ impl Dispatcher {
             }
         }
         Ok(woken)
+    }
+
+    /// Apply a reloaded config: the state root cannot move (the inbox, the
+    /// lane state and the control socket live there), everything else is
+    /// taken over. The router and the lanes are rebuilt from the new
+    /// config, and the lanes are reconciled, so a change that adds slots
+    /// wakes the jobs left waiting.
+    pub fn reload(&mut self, new: Config) -> Result<(), DispatchError> {
+        if new.factory.state_root != self.cfg.factory.state_root {
+            return Err(DispatchError::StateRootMoved(
+                self.cfg.factory.state_root.clone(),
+                new.factory.state_root,
+            ));
+        }
+        self.cfg = new;
+        self.router = Router::new(&self.cfg.routes);
+        self.lanes.reconfigure(&self.cfg.lanes)?;
+        self.reconcile()?;
+        Ok(())
+    }
+
+    /// A `config.changed` event: re-read the config file, apply the hot
+    /// changes, and report what waits for a restart. On any error the old
+    /// config stays and the event is rejected with the reason.
+    pub fn apply_config_changed(&mut self, path: &Path) -> Result<Option<Value>, String> {
+        let reloaded = match crate::config_reload::reload(&self.cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.inbox.mark_rejected(path, &e);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.reload(reloaded.config) {
+            let reason = e.to_string();
+            let _ = self.inbox.mark_rejected(path, &reason);
+            return Err(reason);
+        }
+        self.inbox.mark_processed(path).map_err(|e| e.to_string())?;
+        Ok(Some(json!({
+            "status": "reloaded",
+            "pending_restart": reloaded.pending_restart,
+            "factory": self.cfg.factory.name,
+        })))
     }
 }

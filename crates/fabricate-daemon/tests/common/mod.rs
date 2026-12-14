@@ -126,6 +126,13 @@ impl Running {
             }
         }
     }
+
+    /// The next output line, blocking until the daemon prints it. No
+    /// timeout: a daemon that stops printing while a line is expected is
+    /// a bug the test must not paper over.
+    pub fn next_line(&self) -> serde_json::Value {
+        json(&self.rx.recv().expect("the daemon's stdout closed"))
+    }
 }
 
 // ---- git and fake tools (unix) ----
