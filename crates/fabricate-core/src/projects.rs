@@ -127,6 +127,13 @@ pub fn load(path: &Path) -> Result<Registry, String> {
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `load` with its error typed: an unreadable or invalid registry file
+/// is [`ResolveError::RegistryUnreadable`] (the same message text); a
+/// missing file is an empty registry, as `load` does.
+pub fn load_checked(path: &Path) -> Result<Registry, ResolveError> {
+    load(path).map_err(ResolveError::RegistryUnreadable)
+}
+
 /// The one edit pipeline for the registry file: read it (a missing file
 /// is empty text), validate it with `parse`, apply `edit` to the
 /// toml_edit document (comments kept), re-validate the whole new text
@@ -195,18 +202,22 @@ pub fn registry_path_from_env() -> Result<PathBuf, String> {
 }
 
 /// The typed failure of [`resolve_checked`]: `Unknown` when the name is
-/// not registered (or nothing is selected), `Other` for any other
-/// failure (e.g. a registry that will not load).
+/// not registered (or nothing is selected), `RegistryUnreadable` when
+/// the registry file itself cannot be read or parsed, and `Other` for
+/// any other failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
     Unknown(String),
+    RegistryUnreadable(String),
     Other(String),
 }
 
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResolveError::Unknown(m) | ResolveError::Other(m) => f.write_str(m),
+            ResolveError::Unknown(m)
+            | ResolveError::RegistryUnreadable(m)
+            | ResolveError::Other(m) => f.write_str(m),
         }
     }
 }

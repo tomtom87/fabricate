@@ -802,8 +802,9 @@ impl From<String> for ToolError {
 }
 
 /// A project-selection failure: the message is the tool error text,
-/// `reason` names the failure class ("unknown_project" or
-/// "config_unloadable") and `project` the requested name, when known.
+/// `reason` names the failure class ("unknown_project",
+/// "registry_unreadable" or "config_unloadable") and `project` the
+/// requested name, when known.
 pub struct ProjectError {
     pub message: String,
     pub reason: Option<&'static str>,
@@ -822,8 +823,8 @@ impl From<String> for ProjectError {
 
 /// The shared `data` object of the project-related -32602 errors of
 /// `resources/read`: the requested uri (when known), the reason
-/// ("unknown_project", "config_unloadable" or "bad_query") and the
-/// requested project name (when known).
+/// ("unknown_project", "registry_unreadable", "config_unloadable" or
+/// "bad_query") and the requested project name (when known).
 fn project_error_data(uri: Option<&str>, reason: &str, project: Option<&str>) -> Value {
     let mut data = json!({ "reason": reason });
     if let Some(u) = uri {
@@ -851,7 +852,8 @@ fn project_tool_error(e: ProjectError) -> ToolError {
 /// The config a tool's optional `project` argument selects: absent, the
 /// server's own config (byte-for-byte unchanged); present, the named
 /// registered project's config, loaded and resolved the way the daemon
-/// loads it. An unknown project or an unloadable config is a tool error.
+/// loads it. An unreadable registry, an unknown project or an
+/// unloadable config is a tool error.
 fn project_config<'a>(
     cfg: &'a Config,
     project: Option<&str>,
@@ -859,19 +861,26 @@ fn project_config<'a>(
     let Some(name) = project else {
         return Ok(Cow::Borrowed(cfg));
     };
+    let name = name.to_owned();
+    let unreadable = |message: String| ProjectError {
+        message,
+        reason: Some("registry_unreadable"),
+        project: Some(name.clone()),
+    };
     let unloadable = |message: String| ProjectError {
         message,
         reason: Some("config_unloadable"),
-        project: Some(name.to_owned()),
+        project: Some(name.clone()),
     };
-    let path = projects::registry_path_from_env().map_err(unloadable)?;
-    let reg = projects::load(&path).map_err(unloadable)?;
-    let cfg_path = projects::resolve_checked(&reg, Some(name)).map_err(|e| match e {
+    let path = projects::registry_path_from_env().map_err(unreadable)?;
+    let reg = projects::load_checked(&path).map_err(|e| unreadable(e.to_string()))?;
+    let cfg_path = projects::resolve_checked(&reg, Some(&name)).map_err(|e| match e {
         projects::ResolveError::Unknown(m) => ProjectError {
             message: m,
             reason: Some("unknown_project"),
-            project: Some(name.to_owned()),
+            project: Some(name.clone()),
         },
+        projects::ResolveError::RegistryUnreadable(m) => unreadable(m),
         projects::ResolveError::Other(m) => unloadable(m),
     })?;
     let cfg = Config::load_resolved(&cfg_path).map_err(|e| unloadable(e.to_string()))?;

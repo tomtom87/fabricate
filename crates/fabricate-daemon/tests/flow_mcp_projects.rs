@@ -278,6 +278,78 @@ fn f_mcp_broken_project_config_is_a_tool_error_with_data() {
 }
 
 #[test]
+fn f_mcp_unreadable_registry_is_a_distinct_reason() {
+    let (_dir, cfg_a, _cfg_b, registry) = rig();
+    // The registry file itself no longer parses: a distinct reason, not
+    // config_unloadable.
+    std::fs::write(&registry, "selected = [").unwrap();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_config","arguments":{"project":"beta"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_status","arguments":{"project":"beta"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_graph","arguments":{"project":"beta"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://state?project=beta"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"fabricate://config?project=beta"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 5);
+
+    // The three project-aware tools: tool errors carrying the reason.
+    for l in &lines[..3] {
+        assert_eq!(l["result"]["isError"], true, "{l:?}");
+        assert_eq!(l["result"]["data"]["reason"], "registry_unreadable");
+        assert_eq!(l["result"]["data"]["project"], "beta");
+    }
+
+    // The resource reads: -32602 carrying uri, reason and project.
+    assert_eq!(lines[3]["error"]["code"], -32602);
+    assert_eq!(lines[3]["error"]["data"]["reason"], "registry_unreadable");
+    assert_eq!(lines[3]["error"]["data"]["project"], "beta");
+    assert_eq!(
+        lines[3]["error"]["data"]["uri"],
+        "fabricate://state?project=beta"
+    );
+    assert_eq!(lines[4]["error"]["code"], -32602);
+    assert_eq!(lines[4]["error"]["data"]["reason"], "registry_unreadable");
+    assert_eq!(lines[4]["error"]["data"]["project"], "beta");
+    assert_eq!(
+        lines[4]["error"]["data"]["uri"],
+        "fabricate://config?project=beta"
+    );
+}
+
+#[test]
+fn f_mcp_registry_path_is_a_directory_is_a_distinct_reason() {
+    let (_dir, cfg_a, _cfg_b, registry) = rig();
+    // The registry path is a directory: it cannot be read.
+    std::fs::remove_file(&registry).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_config","arguments":{"project":"beta"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"fabricate://config?project=beta"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 2);
+
+    assert_eq!(lines[0]["result"]["isError"], true, "{:?}", lines[0]);
+    assert_eq!(lines[0]["result"]["data"]["reason"], "registry_unreadable");
+    assert_eq!(lines[0]["result"]["data"]["project"], "beta");
+
+    assert_eq!(lines[1]["error"]["code"], -32602);
+    assert_eq!(lines[1]["error"]["data"]["reason"], "registry_unreadable");
+    assert_eq!(lines[1]["error"]["data"]["project"], "beta");
+    assert_eq!(
+        lines[1]["error"]["data"]["uri"],
+        "fabricate://config?project=beta"
+    );
+}
+
+#[test]
 fn f_mcp_resources_percent_encoded_project_query() {
     let (_dir, cfg_a, _cfg_b, registry) = rig();
     let lines = mcp(

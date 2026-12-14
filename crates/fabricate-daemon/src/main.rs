@@ -263,11 +263,12 @@ fn choose_config(
 }
 
 /// `choose_config` against the real registry: it is consulted only when it
-/// can decide — a `--project`, or no local `fabricate.toml` — so a missing
-/// or unreadable registry never changes the old behaviour.
+/// can decide — no `--config`, and either a `--project` or no local
+/// `fabricate.toml` — so a missing or unreadable registry never changes
+/// the old behaviour.
 fn choose_config_path(config: Option<PathBuf>, project: Option<&str>) -> Res<PathBuf> {
     let default_exists = Path::new("fabricate.toml").exists();
-    let reg = if project.is_some() || !default_exists {
+    let reg = if config.is_none() && (project.is_some() || !default_exists) {
         match fabricate_core::projects::registry_path_from_env() {
             Ok(p) => fabricate_core::projects::load(&p)?,
             Err(_) => fabricate_core::projects::Registry::default(),
