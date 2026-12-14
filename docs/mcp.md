@@ -109,8 +109,9 @@ taken as a string, so `config set factory.name demo` works, and plain `config` s
 Missing arguments are a usage error.
 
 - Result: `{"ok": true, "key", "old", "new", "restart_required", "dry_run"}`, where `old` and `new` are the key's values
-  in the `get_config` view before and after. `restart_required` is true when the file changed (a running daemon reads
-  its config at start), and false when `old` equals `new` (then nothing is written). `audit_error` is added when the
+  in the `get_config` view before and after. `restart_required` is true only when the file changed and the key is one
+  of the restart-only keys (see Hot config reload below); hot keys give false because a running `fabricated run`
+  applies them, and false when `old` equals `new` (then nothing is written). `audit_error` is added when the
   change was written but its audit event could not be recorded.
 - `dry_run` true validates everything and reports the result, but writes nothing and records no event.
 - The edit uses `toml_edit`, so comments and formatting in the file survive; missing tables such as `[gates]` are
@@ -152,8 +153,29 @@ configuration only: nothing is installed, downloaded, executed or contacted. Eac
   "dry_run"}`. A duplicate name fails with `plugin <name> already exists`, an unknown one with `unknown plugin <name>`.
 - Edits share the `set_config` pipeline (one `apply_edit` function): comments are kept, the whole file is re-validated
   before an atomic write, `dry_run` writes and records nothing, and a `config.changed` event with key `plugins.<name>`
-  (`old` or `new` null) is recorded after a write. `restart_required` is true when the file changed.
+  (`old` or `new` null) is recorded after a write. `restart_required` is false: plugin edits are hot.
 - Over MCP the config file is the one the server was started with.
+
+## Hot config reload
+
+Added 2026-12-14 (s28): a running `fabricated run` applies config edits without a restart. Every real edit through
+`set_config`, `add_plugin`, `remove_plugin`, `fabricated config set` or `fabricated plugins` records a `config.changed`
+event; the daemon's existing filesystem watcher delivers it (no timers, no file polling). The daemon re-reads
+`fabricate.toml` through the same loader and validation as at start (`Config::load_resolved`), rebuilds its router and
+lanes (added slots wake waiting jobs) and leaves in-flight jobs alone.
+
+- Hot keys (applied at once): lanes and slots, routes, gates/ci, coders, watchdog, specs limits and paths, worktrees
+  root, `repo.checkout`, `factory.name`, `plugins.*`.
+- Restart-only keys (read only at start by the webhook listener, the control socket or the MCP server):
+  `factory.state_root`, `webhook.*` (including `webhook.secret`), `plant_manager.*`, `repo.forge`, `repo.owner`,
+  `repo.name`. A reload keeps their current values, so nothing is half-applied, and lists the changed ones in
+  `pending_restart`; restart those processes to apply them.
+- On success the daemon prints `{"status":"reloaded","pending_restart":[...],"factory":name}` and marks the event
+  processed. If the file is invalid or unreadable, or would move `factory.state_root`, the old config stays, the event
+  is rejected with the reason, and the daemon prints `{"status":"reload_failed","error":...}` and keeps serving.
+- A hand-edited file is picked up by emitting the event: `fabricated emit config.changed` (an empty payload is fine).
+- `fabricated drain`, the `webhook`, `control` and `mcp` processes, and the startup backlog drain of `run` read config
+  at start and do not apply `config.changed` themselves.
 
 ## Code graph
 
