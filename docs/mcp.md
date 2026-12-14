@@ -40,6 +40,7 @@ without a bespoke chat client.
 | `list_plugins` | `kind?` string | the plugin/source registry from `fabricate.toml` with the known kinds (see below); the JSON `fabricated plugins` prints |
 | `add_plugin` | `name`, `kind`, `source` strings, `version?` string, `enabled?` boolean (default true), `dry_run?` boolean | the result of registering one plugin (see below) |
 | `remove_plugin` | `name` string, `dry_run?` boolean | the result of removing one plugin (see below) |
+| `list_projects` | none | the registered projects of this install: registry path, `selected`, and each project's `name`, `config`, `selected` and `exists`, with `counts.total` (s31, see below) |
 | `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
 | `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
@@ -203,6 +204,33 @@ forever: a file already read or scanned is not followed again, and the module re
 `contains` edge. `level: "crate"` or no `level` gives the crate graph exactly as before; any other `level` is a tool error
 naming the allowed values. The resource `fabricate://graph` stays crate level. `fabricated graph` with any argument other
 than `--modules` is a usage error.
+
+## Projects
+
+Added 2026-12-14 (s31): one Fabricate install can manage several repos through a user-level project registry (eighteen
+tools, eight resources). The registry file is `FABRICATE_PROJECTS` when set, else `$XDG_CONFIG_HOME/fabricate/projects.toml`,
+else `$HOME/.config/fabricate/projects.toml`. It holds an optional `selected = "<name>"` and `[[projects]]` entries with
+`name` (unique, 1-64 chars of `[a-z0-9._-]`, starting with a letter or digit) and `config` (an absolute path to that
+project's `fabricate.toml`). A missing file is an empty registry. A `selected` that names no project is rejected.
+
+- `fabricated projects [list]` prints `{"registry", "selected", "projects": [{name, config, selected, exists}], "counts": {"total"}}`.
+  The MCP tool `list_projects` returns the same JSON.
+- `fabricated projects add <name> <config> [--dry-run]` stores a relative config path made absolute against the current
+  directory. The config must be absolute and load as a valid fabricate config. A duplicate name fails with
+  `project <name> already exists`. The first project added to an empty registry becomes `selected`.
+- `fabricated projects remove <name> [--dry-run]` removes exactly that entry (comments elsewhere are kept) and clears
+  `selected` when it named that project. `fabricated projects use <name> [--dry-run]` sets `selected`. An unknown name
+  fails with `unknown project <name>`.
+- Edits keep comments, re-validate the whole file, write atomically, and `--dry-run` writes nothing. No audit event is
+  recorded, because the registry is not a project config.
+- Global `--project <name>` is an alternative to `--config`: it resolves to that project's config. Giving both is an error
+  (`use either --config or --project`), and so is `--project` together with the `projects` command. With neither flag, a
+  `./fabricate.toml` in the current directory is used as before; only when it does not exist is the selected project's
+  config used; otherwise the old error stands.
+- `project_status`, `code_graph` and `get_config` accept an optional `project` argument: the name of a registered project,
+  read from its own config. Without it they behave exactly as before. An unknown project or an unloadable config is a tool
+  error. The resources `fabricate://project`, `fabricate://graph` and `fabricate://config` stay on the server's own config.
+- Gap: there is no daemon multiplexing yet; run one daemon per project.
 
 ## Resources
 

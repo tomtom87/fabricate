@@ -653,3 +653,4 @@ an earlier alternative and is not used here unless Tom reopens it.
 - Extracting or copying code from Thicket, inflight, or graph-review.
 - Enabling telemetry.
 - Any change to Thicket production, staging, queues, or pipeline controls.
+Added 2026-12-14: multi-project support, first cut (s31, [mcp.md](mcp.md)): a user-level project registry (projects.toml) listing projects {name, config}, `fabricated projects [list | add | remove | use]`, a global `--project <name>` alternative to `--config`, the MCP tool `list_projects` and an optional `project` argument on `project_status`, `code_graph` and `get_config`. Gap: no daemon multiplexing yet (one daemon per project).
