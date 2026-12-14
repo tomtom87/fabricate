@@ -982,6 +982,103 @@ fn resources_list_and_read() {
 }
 
 #[test]
+fn resources_accept_an_optional_project_query() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // Every resource accepts ?project=<name>; an unregistered name is
+    // -32602 naming the project, with the full uri in data.
+    for base in [
+        "fabricate://state",
+        "fabricate://metrics",
+        "fabricate://logs/recent",
+        "fabricate://tickets",
+        "fabricate://config",
+        "fabricate://project",
+        "fabricate://graph",
+        "fabricate://plugins",
+    ] {
+        let uri = format!("{base}?project=no-such-project-xyz");
+        let r = rpc(
+            &cfg,
+            &status,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+            ),
+        )
+        .expect("answered");
+        assert_eq!(r["error"]["code"], -32602, "{uri}");
+        let message = r["error"]["message"].as_str().unwrap();
+        // The base uri is known, so this is the project-resolution error,
+        // not a "Resource not found".
+        assert!(message.contains("Invalid params"), "{uri}: {message}");
+        assert!(message.contains("no-such-project-xyz"), "{uri}: {message}");
+        assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+    }
+
+    // A malformed query (unknown key, empty value, repeated key) is
+    // -32602 with the full uri in data.
+    for uri in [
+        "fabricate://state?bogus=1",
+        "fabricate://state?project=",
+        "fabricate://state?project=a&project=b",
+    ] {
+        let r = rpc(
+            &cfg,
+            &status,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+            ),
+        )
+        .expect("answered");
+        assert_eq!(r["error"]["code"], -32602, "{uri}");
+        assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+    }
+
+    // An unknown base uri with a query is the same "Resource not found",
+    // with the full requested uri.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"fabricate://nope?project=x"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["error"]["code"], -32602);
+    assert!(r["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Resource not found"));
+    assert_eq!(r["error"]["data"]["uri"], "fabricate://nope?project=x");
+
+    // Reads without a query are unchanged: the state resource is the
+    // factory_status tool, the config resource the get_config tool.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://state"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["result"]["contents"][0]["uri"], "fabricate://state");
+    assert_eq!(
+        serde_json::from_str::<Value>(r["result"]["contents"][0]["text"].as_str().unwrap())
+            .expect("the text is JSON"),
+        json!({ "factory": "t" })
+    );
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"fabricate://config"}}"#,
+    )
+    .expect("answered");
+    assert_eq!(r["result"]["contents"][0]["uri"], "fabricate://config");
+    let tool = call(&cfg, &status, "6", "get_config", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+}
+
+#[test]
 fn get_config_and_project_status_tools_and_resources() {
     let (_dir, cfg) = factory();
     let status = ok_status();
@@ -1375,6 +1472,52 @@ fn add_plugin_dry_run_leaves_the_file() {
     assert_eq!(v["action"], "added");
     assert_eq!(v["dry_run"], true);
     assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+}
+
+#[test]
+fn resource_templates_list_has_one_template_per_resource() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#,
+    )
+    .expect("answered");
+    let templates = r["result"]["resourceTemplates"]
+        .as_array()
+        .expect("a resourceTemplates array");
+    assert_eq!(templates.len(), 8);
+
+    // resources/list is unchanged: exactly the same eight uris in table
+    // order, and each template is its uri plus the project query.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+    )
+    .expect("answered");
+    let resources = r["result"]["resources"]
+        .as_array()
+        .expect("a resources array");
+    assert_eq!(resources.len(), 8);
+    for (t, res) in templates.iter().zip(resources) {
+        let uri = res["uri"].as_str().unwrap();
+        assert_eq!(t["uriTemplate"], format!("{uri}{{?project}}"));
+        assert_eq!(
+            t["name"],
+            format!("{} (per project)", res["name"].as_str().unwrap())
+        );
+        assert_eq!(
+            t["description"],
+            format!(
+                "{} Add ?project=<name> to read a registered project instead.",
+                res["description"].as_str().unwrap()
+            )
+        );
+        assert_eq!(t["mimeType"], "application/json");
+    }
 }
 
 #[test]

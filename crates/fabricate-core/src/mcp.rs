@@ -57,6 +57,7 @@ pub fn handle_line(cfg: &Config, status: StatusFn, line: &str) -> Option<String>
         "tools/list" => result_response(id, json!({ "tools": tools_list() })),
         "tools/call" => call_response(cfg, status, id, params),
         "resources/list" => result_response(id, resources_list()),
+        "resources/templates/list" => result_response(id, resource_templates_list()),
         "resources/read" => resources_read_response(cfg, status, id, params),
         other => error_response(id, -32601, format!("Method not found: {other}")),
     })
@@ -536,6 +537,27 @@ fn resources_list() -> Value {
     json!({ "resources": resources })
 }
 
+/// The resource templates: one per resource in the same table, in table
+/// order, each advertising the optional `?project=` query that
+/// `resources/read` accepts.
+fn resource_templates_list() -> Value {
+    let templates = RESOURCES
+        .iter()
+        .map(|r| {
+            json!({
+                "uriTemplate": format!("{}{{?project}}", r.uri),
+                "name": format!("{} (per project)", r.name),
+                "description": format!(
+                    "{} Add ?project=<name> to read a registered project instead.",
+                    r.description
+                ),
+                "mimeType": "application/json",
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "resourceTemplates": templates })
+}
+
 fn initialize_result(params: Option<&Value>) -> Value {
     let pv = params
         .and_then(|p| p.get("protocolVersion"))
@@ -602,9 +624,12 @@ fn call_response(cfg: &Config, status: StatusFn, id: Value, params: Option<&Valu
 }
 
 /// `resources/read`: look the uri up in the one table and run the tool it
-/// names through the same [`run_tool`] as `tools/call`. A missing or
-/// non-string uri, and an unknown uri, are -32602; a tool that fails at
-/// run time is -32603.
+/// names through the same [`run_tool`] as `tools/call`. The uri may carry
+/// one optional query, `?project=<name>`, which selects the named
+/// registered project's config for the read; without it the read is
+/// byte-for-byte the server's own. A missing or non-string uri, a
+/// malformed query, an unknown uri, and an unresolvable project are
+/// -32602; a tool that fails at run time is -32603.
 fn resources_read_response(
     cfg: &Config,
     status: StatusFn,
@@ -621,13 +646,35 @@ fn resources_read_response(
             )
         }
     };
-    let resource = match RESOURCES.iter().find(|r| r.uri == uri) {
+    let (base, project) = match split_resource_uri(uri) {
+        Ok(sp) => sp,
+        Err(detail) => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Invalid params: {detail}"),
+                Some(json!({ "uri": uri })),
+            )
+        }
+    };
+    let resource = match RESOURCES.iter().find(|r| r.uri == base) {
         Some(r) => r,
         None => {
             return error_response_data(
                 id,
                 -32602,
                 format!("Resource not found: {uri}"),
+                Some(json!({ "uri": uri })),
+            )
+        }
+    };
+    let cfg = match project_config(cfg, project) {
+        Ok(c) => c,
+        Err(e) => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Invalid params: {e}"),
                 Some(json!({ "uri": uri })),
             )
         }
@@ -640,12 +687,12 @@ fn resources_read_response(
     for (name, value) in resource.args {
         args.insert((*name).to_owned(), value.value());
     }
-    match run_tool(cfg, status, tool, &Value::Object(args)) {
+    match run_tool(&cfg, status, tool, &Value::Object(args)) {
         Ok(v) => result_response(
             id,
             json!({
                 "contents": [{
-                    "uri": resource.uri,
+                    "uri": uri,
                     "mimeType": "application/json",
                     "text": v.to_string(),
                 }],
@@ -653,6 +700,35 @@ fn resources_read_response(
         ),
         Err(e) => error_response(id, -32603, format!("Internal error: {e}")),
     }
+}
+
+/// Split a resource uri at the first `?`: the base uri (looked up in the
+/// table) and the optional project name. The query may contain only one
+/// key, `project`, with a non-empty value; no percent-decoding is needed,
+/// project names are `[a-z0-9-_]` by `projects::validate_name`.
+fn split_resource_uri(uri: &str) -> Result<(&str, Option<&str>), String> {
+    let Some((base, query)) = uri.split_once('?') else {
+        return Ok((uri, None));
+    };
+    let mut project: Option<&str> = None;
+    for pair in query.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("the query of {uri} must be key=value pairs"))?;
+        if key != "project" {
+            return Err(format!(
+                "unknown query key `{key}` (only `project` is accepted)"
+            ));
+        }
+        if value.is_empty() {
+            return Err("the `project` query value must not be empty".to_owned());
+        }
+        if project.is_some() {
+            return Err("the `project` query key is repeated".to_owned());
+        }
+        project = Some(value);
+    }
+    Ok((base, project))
 }
 
 /// The config a tool's optional `project` argument selects: absent, the

@@ -59,6 +59,11 @@ fn text(lines: &[serde_json::Value], i: usize) -> serde_json::Value {
     json(lines[i]["result"]["content"][0]["text"].as_str().unwrap())
 }
 
+/// The parsed JSON of one resources/read result's text.
+fn rtext(lines: &[serde_json::Value], i: usize) -> serde_json::Value {
+    json(lines[i]["result"]["contents"][0]["text"].as_str().unwrap())
+}
+
 #[test]
 fn f_mcp_list_projects_shows_the_registry() {
     let (_dir, cfg_a, cfg_b, registry) = rig();
@@ -134,6 +139,68 @@ fn f_mcp_project_status_and_code_graph_project_argument() {
         .collect();
     assert!(ids.contains(&"alpha"), "{ids:?}");
     assert!(ids.contains(&"beta"), "{ids:?}");
+}
+
+#[test]
+fn f_mcp_resources_project_query() {
+    let (_dir, cfg_a, _cfg_b, registry) = rig();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"fabricate://config?project=beta"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"fabricate://config"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"fabricate://project?project=beta"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://graph?project=beta"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"fabricate://state?project=nope"}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"fabricate://metrics?project=beta"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 6);
+
+    // config?project=beta: the uri echoes the query, the text is beta's config.
+    assert_eq!(
+        lines[0]["result"]["contents"][0]["uri"],
+        "fabricate://config?project=beta"
+    );
+    assert_eq!(rtext(&lines, 0)["factory"]["name"], "beta-factory");
+
+    // config, no query: the server's own config.
+    assert_eq!(
+        lines[1]["result"]["contents"][0]["uri"],
+        "fabricate://config"
+    );
+    assert_eq!(rtext(&lines, 1)["factory"]["name"], "alpha");
+
+    // project?project=beta: beta's status.
+    assert_eq!(rtext(&lines, 2)["factory"], "beta-factory");
+
+    // graph?project=beta: beta's checkout workspace crates. A has no repo
+    // at all, so this proves the named project's config was used.
+    let g = rtext(&lines, 3);
+    assert_eq!(g["ok"], true);
+    let ids: Vec<&str> = g["nodes"]
+        .as_array()
+        .expect("a nodes array")
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"alpha"), "{ids:?}");
+    assert!(ids.contains(&"beta"), "{ids:?}");
+
+    // state?project=nope: an unknown project is a -32602 carrying the uri.
+    assert_eq!(lines[4]["error"]["code"], -32602);
+    assert_eq!(
+        lines[4]["error"]["data"]["uri"],
+        "fabricate://state?project=nope"
+    );
+
+    // metrics?project=beta: a result echoing the queried uri, no error.
+    assert!(lines[5].get("error").is_none(), "{:?}", lines[5]);
+    assert_eq!(
+        lines[5]["result"]["contents"][0]["uri"],
+        "fabricate://metrics?project=beta"
+    );
 }
 
 #[test]
