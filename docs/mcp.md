@@ -40,6 +40,8 @@ without a bespoke chat client.
 | `list_plugins` | `kind?` string | the plugin/source registry from `fabricate.toml` with the known kinds (see below); the JSON `fabricated plugins` prints |
 | `add_plugin` | `name`, `kind`, `source` strings, `version?` string, `enabled?` boolean (default true), `dry_run?` boolean | the result of registering one plugin (see below) |
 | `remove_plugin` | `name` string, `dry_run?` boolean | the result of removing one plugin (see below) |
+| `enable_plugin` | `name` string, `dry_run?` boolean | the result of enabling one plugin (see below) |
+| `disable_plugin` | `name` string, `dry_run?` boolean | the result of disabling one plugin (see below) |
 | `list_projects` | none | the registered projects of this install: registry path, `selected`, and each project's `name`, `config`, `selected` and `exists`, with `counts.total` (s31, see below) |
 | `add_project` | `name`, `config` (both required), `dry_run` (bool, default false) | adds a project to the user-level project registry: the name is validated, `config` (absolute path to a `fabricate.toml`) is canonicalized and loaded, and the entry is appended; the first project added to an empty registry becomes `selected`. Returns the same JSON as `fabricated projects add`. Unknown or invalid input is a tool error (s32) |
 | `remove_project` | `name` (required), `dry_run` (bool, default false) | removes a project from the registry by name; removing the selected project clears `selected`. An unknown name is a tool error (s32) |
@@ -157,6 +159,7 @@ configuration only: nothing is installed, downloaded, executed or contacted. Eac
 - `add_plugin` (`plugins add <name> <kind> <source> [--version V] [--disabled] [--dry-run]`) and `remove_plugin`
   (`plugins remove <name> [--dry-run]`) return `{"ok": true, "action": "added"|"removed", "plugin", "restart_required",
   "dry_run"}`. A duplicate name fails with `plugin <name> already exists`, an unknown one with `unknown plugin <name>`.
+- `enable_plugin` and `disable_plugin` (`plugins enable|disable <name> [--dry-run]`, added 2026-12-15, s34; twenty-three tools, eight resources) set `enabled` on one entry through the same pipeline (one `set_plugin_enabled` behind the CLI and MCP) and return the same shape with `action` `enabled`, `disabled` or `unchanged`. Toggling to the state a plugin already has is `unchanged`: nothing is written and no `config.changed` event is recorded. An unknown name is `unknown plugin <name>`. `list_plugins` and `fabricate://plugins` show the new `enabled` after the write. Nothing is installed or executed.
 - Edits share the `set_config` pipeline (one `apply_edit` function): comments are kept, the whole file is re-validated
   before an atomic write, `dry_run` writes and records nothing, and a `config.changed` event with key `plugins.<name>`
   (`old` or `new` null) is recorded after a write. `restart_required` is false: plugin edits are hot.
