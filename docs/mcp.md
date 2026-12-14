@@ -35,7 +35,7 @@ without a bespoke chat client.
 | `get_ticket` | `ticket` string | one ticket in full (see below); an unknown ticket is a tool error |
 | `get_config` | none | the factory's configuration, with no secret values (see below); the JSON `fabricated config` prints |
 | `project_status` | none | version, repo, ticket counts, gate pass rate and what waits on a human (see below); the JSON `fabricated project-status` prints |
-| `code_graph` | none | the managed repo's crate dependency graph (see below); the JSON `fabricated graph` prints |
+| `code_graph` | `level` (optional) | the managed repo's dependency graph: crate level by default, module level with `level: "module"` (see below); the JSON `fabricated graph [--modules]` prints |
 | `set_config` | `key` string, `value` any JSON, `dry_run?` boolean (default false) | the result of changing one setting in `fabricate.toml` (see below); the JSON `fabricated config set` prints |
 | `list_plugins` | `kind?` string | the plugin/source registry from `fabricate.toml` with the known kinds (see below); the JSON `fabricated plugins` prints |
 | `add_plugin` | `name`, `kind`, `source` strings, `version?` string, `enabled?` boolean (default true), `dry_run?` boolean | the result of registering one plugin (see below) |
@@ -188,8 +188,21 @@ lanes (added slots wake waiting jobs) and leaves in-flight jobs alone.
 Each edge is `from`, `to` (crate names; `from` depends on `to`) and `kind` (`normal`, `dev` or `build`);
 dependencies on crates outside the workspace are left out. Nodes are sorted by name, edges by (from, to, kind).
 When no checkout is configured, the checkout has no `Cargo.toml`, or `cargo metadata` fails, the result is the same
-object with `ok` false, an `error` text and empty `nodes`/`edges` (the CLI still exits 0). Top-level modules are not
-included yet. Read-only, takes no lock.
+object with `ok` false, an `error` text and empty `nodes`/`edges` (the CLI still exits 0). Read-only, takes no lock.
+
+Added 2026-12-14 (s30): module level. `code_graph` with `level: "module"` (`fabricated graph --modules`) returns the same
+object with the crates' modules added: each module node has `id` (`<crate ident>::<module path>`, the crate ident with `-`
+written as `_`), `name`, `kind` (`module`), `crate` (the package name) and `path` (its file relative to the workspace root).
+Nodes are the crate nodes followed by the module nodes sorted by id. Edges add `contains` (from a crate or module to its
+child module) and `uses` (from the module or crate holding a `use` statement to the deepest known module or crate the path
+resolves to; paths to external crates and self-edges are left out); duplicates are removed and edges are sorted by
+(from, to, kind). Module files are found by following `mod NAME;` declarations from each crate's lib root (or its bin root
+when it has no lib), trying `NAME.rs` then `NAME/mod.rs`. The scan is line-based: macros, `cfg` gating, `#[path]` and
+`include!` are not understood, and mods inside functions belong to the enclosing module. A `mod` cycle cannot recurse
+forever: a file already read or scanned is not followed again, and the module reached through the cycle keeps its node and
+`contains` edge. `level: "crate"` or no `level` gives the crate graph exactly as before; any other `level` is a tool error
+naming the allowed values. The resource `fabricate://graph` stays crate level. `fabricated graph` with any argument other
+than `--modules` is a usage error.
 
 ## Resources
 
