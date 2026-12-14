@@ -990,3 +990,77 @@ fn project_status_does_not_create_a_missing_state_root() {
     assert_eq!(v["tickets"]["total"], json!(0));
     assert!(!state.exists(), "project_status must not create state_root");
 }
+
+// ---- distinct status_failed reason (s38a) ----
+
+#[test]
+fn reason_status_failed_is_the_distinct_reason() {
+    assert_eq!(projects::REASON_STATUS_FAILED, "status_failed");
+}
+
+#[test]
+fn list_projects_status_keeps_config_unloadable_for_a_missing_config() {
+    let dir = tempdir().unwrap();
+    let (reg, _a, b) = two_projects_one_broken(dir.path());
+    let v = projects::list_projects_status(&reg).unwrap();
+    let beta = &v["projects"][1];
+    assert_eq!(beta["name"], json!("beta"));
+    assert_eq!(beta["config"], b.to_string_lossy().into_owned());
+    assert!(beta["status"].is_null(), "{beta}");
+    assert_eq!(
+        beta["error"]["reason"],
+        json!(projects::REASON_CONFIG_UNLOADABLE)
+    );
+    assert_eq!(beta["error"]["reason"], json!("config_unloadable"));
+    assert!(
+        !beta["error"]["message"].as_str().unwrap_or("").is_empty(),
+        "non-empty message: {beta}"
+    );
+}
+
+#[test]
+fn list_projects_status_reports_status_failed_when_the_summary_fails() {
+    let dir = tempdir().unwrap();
+    let reg = registry_file(dir.path());
+    let a = project_config(dir.path(), "alpha");
+    let b = project_config(dir.path(), "beta");
+    projects::add_project(&reg, "alpha", &a, false).unwrap();
+    projects::add_project(&reg, "beta", &b, false).unwrap();
+    // Break beta's summary: make the ticket lane a regular file.
+    let tickets = b
+        .parent()
+        .unwrap()
+        .join("state")
+        .join("state")
+        .join("tickets");
+    std::fs::create_dir_all(tickets.parent().unwrap()).unwrap();
+    std::fs::write(&tickets, "not a directory\n").unwrap();
+
+    // The config itself still loads.
+    fabricate_core::config::Config::load_resolved(&b).unwrap();
+
+    let v = projects::list_projects_status(&reg).unwrap();
+    let alpha = &v["projects"][0];
+    assert_eq!(alpha["name"], json!("alpha"));
+    assert!(!alpha["status"].is_null(), "{alpha}");
+    assert!(
+        alpha.get("error").is_none(),
+        "healthy entry has no error: {alpha}"
+    );
+
+    let beta = &v["projects"][1];
+    assert_eq!(beta["name"], json!("beta"));
+    assert!(beta["status"].is_null(), "{beta}");
+    assert_eq!(
+        beta["error"]["reason"],
+        json!(projects::REASON_STATUS_FAILED)
+    );
+    assert_eq!(beta["error"]["reason"], json!("status_failed"));
+    assert!(
+        !beta["error"]["message"].as_str().unwrap_or("").is_empty(),
+        "non-empty message: {beta}"
+    );
+
+    let text = projects::render_status_table(&v);
+    assert!(text.contains("error: status_failed"), "{text}");
+}

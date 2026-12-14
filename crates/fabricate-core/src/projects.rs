@@ -274,16 +274,23 @@ pub fn list_projects(path: &Path) -> Result<Value, String> {
 }
 
 /// The reason a listed project's status could not be computed (s37a):
-/// its config does not load (or the summary itself failed).
+/// its config does not load.
 pub const REASON_CONFIG_UNLOADABLE: &str = "config_unloadable";
 
-/// [`list_projects`] with each project's compact status added (s37a):
-/// the entry keeps every existing field and gains `"status"` — the
-/// [`crate::project_view::project_summary`] of its loaded config — or,
-/// when the config does not load or the summary fails, `"status": null`
-/// plus `"error": { "reason", "message" }`. A healthy entry has no
-/// `"error"` key; the registry-level fields are unchanged, and a
-/// registry that cannot be read is an `Err` exactly as [`list_projects`].
+/// The reason a listed project's status could not be computed (s38a):
+/// its config loaded but the status summary itself failed.
+pub const REASON_STATUS_FAILED: &str = "status_failed";
+
+/// [`list_projects`] with each project's compact status added (s37a,
+/// s38a): the entry keeps every existing field and gains `"status"` —
+/// the [`crate::project_view::project_summary`] of its loaded config —
+/// or, when the status cannot be computed, `"status": null` plus
+/// `"error": { "reason", "message" }`, where the reason is
+/// [`REASON_CONFIG_UNLOADABLE`] when the config does not load and
+/// [`REASON_STATUS_FAILED`] when it loads but the summary fails. A
+/// healthy entry has no `"error"` key; the registry-level fields are
+/// unchanged, and a registry that cannot be read is an `Err` exactly as
+/// [`list_projects`].
 pub fn list_projects_status(path: &Path) -> Result<Value, String> {
     let v = list_projects(path)?;
     let projects = v["projects"].as_array().cloned().unwrap_or_default();
@@ -291,22 +298,28 @@ pub fn list_projects_status(path: &Path) -> Result<Value, String> {
     for p in projects {
         let mut entry = p;
         let config = entry["config"].as_str().unwrap_or("");
-        let loaded = Config::load_resolved(Path::new(config)).map_err(|e| e.to_string());
-        match loaded.and_then(|cfg| crate::project_view::project_summary(&cfg)) {
-            Ok(status) => entry["status"] = status,
-            Err(message) => {
-                entry["status"] = Value::Null;
-                entry["error"] = json!({
-                    "reason": REASON_CONFIG_UNLOADABLE,
-                    "message": message,
-                });
+        let status = match Config::load_resolved(Path::new(config)) {
+            Ok(cfg) => {
+                crate::project_view::project_summary(&cfg).map_err(|e| (REASON_STATUS_FAILED, e))
             }
+            Err(e) => Err((REASON_CONFIG_UNLOADABLE, e.to_string())),
+        };
+        match status {
+            Ok(status) => entry["status"] = status,
+            Err((reason, message)) => set_status_error(&mut entry, reason, message),
         }
         out.push(entry);
     }
     let mut v = v;
     v["projects"] = Value::Array(out);
     Ok(v)
+}
+
+/// The one place the failed-status entry shape is written (s38a):
+/// `"status": null` plus `"error": { "reason", "message" }`.
+fn set_status_error(entry: &mut Value, reason: &str, message: String) {
+    entry["status"] = Value::Null;
+    entry["error"] = json!({ "reason": reason, "message": message });
 }
 
 /// One table cell: the number as text, or "-" when absent.
