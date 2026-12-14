@@ -241,7 +241,7 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
   config used; otherwise the old error stands.
 - `project_status`, `code_graph` and `get_config` accept an optional `project` argument: the name of a registered project,
   read from its own config. Without it they behave exactly as before. An unknown project or an unloadable config is a tool
-  error. Since s35 that tool error also carries `data`: `{"reason": "unknown_project" | "config_unloadable", "project":
+  error. Since s35 that tool error also carries `data`: `{"reason": "unknown_project" | "registry_unreadable" | "config_unloadable", "project":
   <requested name>}`, so the two cases can be told apart; other tool errors carry no `data`. The resources take the same
   selector as a `?project=<name>` query (see Resources).
 - Gap: there is no daemon multiplexing yet; run one daemon per project.
@@ -261,7 +261,8 @@ behaviour is unchanged. A malformed query (unknown key, empty or repeated `proje
 percent-encoding), an unknown project and a config that will not load are all `-32602` with `data.uri`. Since s35 the
 `?project=` value is percent-decoded (`%HH`, either hex case; `+` stays a literal plus), and `data.reason` tells the cases
 apart: `bad_query` for a malformed query, `unknown_project` for an unregistered name, `config_unloadable` for a registered
-project whose config (or the registry) will not load; the last two also carry `data.project` with the decoded name. The
+project whose config will not load, and since s36 `registry_unreadable` when the registry file itself
+cannot be read or parsed; the last three also carry `data.project` with the decoded name. The
 same `data` helper builds the tool errors above. `resources/templates/list` returns one `<uri>{?project}` template per
 resource (eight, built from the same table). Tool and resource counts are 23 and 8 (since s34).
 
