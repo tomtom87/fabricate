@@ -76,8 +76,10 @@ everything waiting on a human. Both are read-only and take no lock.
 Added 2026-12-14 (s24): `project_status` also returns four fields for the Project Status surface:
 - `timing`: `stages` (one `{stage, samples, median_ms}` per pipeline stage, in the order `ticket`, `spec`, `plan`, `code`,
   `pr`, `gate`, `pm`; medians over the durations of the 20 most recently closed tickets, null with no samples), `tickets`
-  (one `{ticket, title, stage, in_stage_ms, remaining_stages, eta_ms}` per open ticket; `eta_ms` is the sum of the medians of
-  the current stage and every later one, null when the stage is unknown or any of those medians is null) and `now_ms` (the
+  (one `{ticket, title, stage, in_stage_ms, remaining_stages, eta_ms, overdue}` per open ticket; `eta_ms` is the time left in the current stage, `max(0, median -
+  in_stage_ms)` (since s29; it used to be the whole current-stage median), plus the sum of the medians of every later
+  stage, null when the stage is unknown or any of those medians is null. `overdue` (s29) is true when `in_stage_ms` is
+  strictly greater than the current stage's median, otherwise false) and `now_ms` (the
   latest event time in the history, so no clock is read). A stage's time runs from its first event for a ticket to the first
   later event of a later stage, or to `ticket.closed`.
 - `failing_checks`: for each open ticket, the checks with status fail in its latest gate report, as `{ticket, title, check, reason}`.
