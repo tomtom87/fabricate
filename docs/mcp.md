@@ -42,7 +42,7 @@ without a bespoke chat client.
 | `remove_plugin` | `name` string, `dry_run?` boolean | the result of removing one plugin (see below) |
 | `enable_plugin` | `name` string, `dry_run?` boolean | the result of enabling one plugin (see below) |
 | `disable_plugin` | `name` string, `dry_run?` boolean | the result of disabling one plugin (see below) |
-| `list_projects` | none | the registered projects of this install: registry path, `selected`, and each project's `name`, `config`, `selected` and `exists`, with `counts.total` (s31, see below) |
+| `list_projects` | `include_status` (boolean, default false; s37) | the registered projects of this install: registry path, `selected`, and each project's `name`, `config`, `selected` and `exists`, with `counts.total` (s31, see below) |
 | `add_project` | `name`, `config` (both required), `dry_run` (bool, default false) | adds a project to the user-level project registry: the name is validated, `config` (absolute path to a `fabricate.toml`) is canonicalized and loaded, and the entry is appended; the first project added to an empty registry becomes `selected`. Returns the same JSON as `fabricated projects add`. Unknown or invalid input is a tool error (s32) |
 | `remove_project` | `name` (required), `dry_run` (bool, default false) | removes a project from the registry by name; removing the selected project clears `selected`. An unknown name is a tool error (s32) |
 | `use_project` | `name` (required), `dry_run` (bool, default false) | selects a project in the registry by name. An unknown name is a tool error (s32) |
@@ -221,6 +221,8 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
 
 - `fabricated projects [list]` prints `{"registry", "selected", "projects": [{name, config, selected, exists}], "counts": {"total"}}`.
   The MCP tool `list_projects` returns the same JSON.
+- Portfolio view (s37): `list_projects` with `include_status: true` adds to each project a compact `status`, computed from that project's own config and state root by `project_view::summarize` over the same `project_status` result: `factory`, `tickets` (the counts `total`, `open`, `closed`, `in_progress`, `held_gates`, `escalated`, `awaiting_pm`), `stages` (open tickets counted per stage), `overdue` (the overdue ticket ids), `attention` (count) and `coverage_percent` (the project's latest coverage percent, or null). A project whose config will not load gets `"status": null` and `"error": {"reason": "config_unloadable", "message"}`, and the call still succeeds. Without `include_status` the output is unchanged.
+- `fabricated projects status` prints the same portfolio as a table (columns SELECTED, NAME, OPEN, IN_PROGRESS, ATTENTION, OVERDUE, COVERAGE, STAGES; a project that fails shows `error: <reason>`); `--json` prints the same JSON as `list_projects` with `include_status: true`. Both are read-only: the status views attach to the inbox without creating it (`Inbox::attach`), so a missing `state_root` is never created.
 - `fabricated projects add <name> <config> [--dry-run]` stores a relative config path made absolute against the current
   directory, then canonicalizes it (s32: `..` segments and symlinks are resolved) before storing it. The config must be absolute and load as a valid fabricate config. A duplicate name fails with
   `project <name> already exists`. The first project added to an empty registry becomes `selected`.
