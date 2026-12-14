@@ -37,6 +37,9 @@ without a bespoke chat client.
 | `project_status` | none | version, repo, ticket counts, gate pass rate and what waits on a human (see below); the JSON `fabricated project-status` prints |
 | `code_graph` | none | the managed repo's crate dependency graph (see below); the JSON `fabricated graph` prints |
 | `set_config` | `key` string, `value` any JSON, `dry_run?` boolean (default false) | the result of changing one setting in `fabricate.toml` (see below); the JSON `fabricated config set` prints |
+| `list_plugins` | `kind?` string | the plugin/source registry from `fabricate.toml` with the known kinds (see below); the JSON `fabricated plugins` prints |
+| `add_plugin` | `name`, `kind`, `source` strings, `version?` string, `enabled?` boolean (default true), `dry_run?` boolean | the result of registering one plugin (see below) |
+| `remove_plugin` | `name` string, `dry_run?` boolean | the result of removing one plugin (see below) |
 | `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
 | `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
@@ -128,6 +131,30 @@ Dependency: `toml_edit` 0.22 is now a direct dependency of `fabricate-core`. It 
 dependency of `toml` 0.8, so no new crate is downloaded; it is used because it edits the TOML document in place and
 keeps comments and formatting, which the plain `toml` parser would drop on rewrite.
 
+## Plugins and repos
+
+Added 2026-12-14 (s27): a registry of plugins and sources in `fabricate.toml` (seventeen tools, eight resources). It records
+configuration only: nothing is installed, downloaded, executed or contacted. Each entry is a `[[plugins]]` table with
+`name` (unique, 1-64 chars of `[a-z0-9._-]`, starting with a letter or digit), `kind`, `source`, optional `version`
+(charset `[A-Za-z0-9._+~:-]`, max 64) and optional `enabled` (default true).
+
+- Kinds live in one table in `plugins.rs`, so a new kind is one row: `github` (`owner/repo` or an https://github.com URL),
+  `npm` (package name, optional `@scope/` prefix), `homebrew` (formula, or `user/tap/formula`), `apt` (package name) and
+  `graphify` (an absolute path, an https URL or `owner/repo`).
+- Every source is 1-200 chars with no whitespace, no control characters, none of the shell metacharacters
+  (`; | & $`, backtick, quotes, `< > \ ( ) { } * ? !`), and no URL userinfo, so no credential can be stored. A rejected
+  source is never echoed in the error.
+- `list_plugins` (`fabricated --config F plugins [list [--kind K]]`) returns `{"plugins": [{name, kind, source, version,
+  enabled}], "kinds": [{name, summary, source_hint}], "counts": {"total", "enabled"}}`; an unknown kind filter is an error.
+  `get_config` and `fabricate://config` also carry the `plugins` array.
+- `add_plugin` (`plugins add <name> <kind> <source> [--version V] [--disabled] [--dry-run]`) and `remove_plugin`
+  (`plugins remove <name> [--dry-run]`) return `{"ok": true, "action": "added"|"removed", "plugin", "restart_required",
+  "dry_run"}`. A duplicate name fails with `plugin <name> already exists`, an unknown one with `unknown plugin <name>`.
+- Edits share the `set_config` pipeline (one `apply_edit` function): comments are kept, the whole file is re-validated
+  before an atomic write, `dry_run` writes and records nothing, and a `config.changed` event with key `plugins.<name>`
+  (`old` or `new` null) is recorded after a write. `restart_required` is true when the file changed.
+- Over MCP the config file is the one the server was started with.
+
 ## Code graph
 
 `code_graph` (`fabricated graph`) returns the managed repo's crate dependency graph, built from
@@ -142,10 +169,10 @@ included yet. Read-only, takes no lock.
 
 ## Resources
 
-Seven fixed JSON resources read through the same code as the tools (`resources/list`,
+Eight fixed JSON resources read through the same code as the tools (`resources/list`,
 `resources/read`; `mimeType` `application/json`): `fabricate://state` (`factory_status`),
 `fabricate://metrics` (`get_metrics`), `fabricate://logs/recent` (`tail_logs`, last 20) and
-`fabricate://tickets` (`list_tickets`), `fabricate://config` (`get_config`), `fabricate://project` (`project_status`) and `fabricate://graph` (`code_graph`). An unknown or missing uri is `-32602`; a read that fails at
+`fabricate://tickets` (`list_tickets`), `fabricate://config` (`get_config`), `fabricate://project` (`project_status`) `fabricate://graph` (`code_graph`) and `fabricate://plugins` (`list_plugins`). An unknown or missing uri is `-32602`; a read that fails at
 run time is `-32603`.
 
 ## Quick setup
