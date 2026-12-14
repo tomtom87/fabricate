@@ -259,3 +259,95 @@ fn f_graph_rejects_extra_args_with_usage() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("usage:"), "{stderr}");
 }
+
+/// A Rust workspace at `dir/checkout`: crate alpha depends on crate beta,
+/// and alpha has one file module, so the module graph has work to do.
+fn rust_workspace(dir: &Path) {
+    let co = dir.join("checkout");
+    std::fs::create_dir_all(co.join("alpha/src")).unwrap();
+    std::fs::create_dir_all(co.join("beta/src")).unwrap();
+    std::fs::write(
+        co.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nbeta = { path = \"../beta\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/src/lib.rs"),
+        "pub mod beta;\n\npub fn f() -> u32 {\n    beta::g() + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/src/beta.rs"),
+        "pub fn g() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("beta/src/lib.rs"),
+        "pub fn h() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn f_graph_modules_cli() {
+    let (dir, cfg) = common::factory(
+        r#"
+[factory]
+name = "flow-mcp"
+state_root = "state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "checkout"
+
+[[lanes]]
+name = "operator"
+slots = 1
+"#,
+    );
+    rust_workspace(dir.path());
+
+    // `graph --modules` prints the crate and module graph: ok, with the
+    // crate nodes and the module nodes among them.
+    let modules = json(&run(&cfg, &["graph", "--modules"]));
+    assert_eq!(modules["ok"], true);
+    let nodes = modules["nodes"].as_array().expect("a nodes array");
+    let ids: Vec<&str> = nodes.iter().map(|n| n["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"alpha"), "{ids:?}");
+    assert!(ids.contains(&"alpha::beta"), "{ids:?}");
+    assert!(nodes.iter().any(|n| n["kind"] == "module"), "{modules:?}");
+    assert_eq!(modules["counts"]["nodes"], nodes.len());
+
+    // `graph` without the flag is exactly the core crate-level graph,
+    // and it has no module nodes.
+    let cli = json(&run(&cfg, &["graph"]));
+    let loaded = fabricate_core::config::Config::load_resolved(&cfg).unwrap();
+    assert_eq!(cli, fabricate_core::code_graph::code_graph(&loaded));
+    assert!(
+        !cli["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["kind"] == "module"),
+        "the crate graph has no module nodes"
+    );
+
+    // Any other extra arg is still a usage error.
+    let out = run_raw(&cfg, &["graph", "--bogus"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usage:"), "{stderr}");
+}

@@ -156,7 +156,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -617,15 +617,24 @@ fn project_status_cmd(cfg: &Config, args: &[String]) -> Res<()> {
     print(&fabricate_core::project_view::project_status(cfg)?)
 }
 
-/// Read-only: the managed repo's crate dependency graph as one JSON
-/// object. Takes no lock and writes nothing, so it is safe next to the
-/// running daemon, like `state`. Exits 0 even when the graph is an error:
-/// the structured error is in the JSON.
+/// Read-only: the managed repo's dependency graph as one JSON object:
+/// the crate graph by default, the crate and module graph with
+/// `--modules`. Takes no lock and writes nothing, so it is safe next to
+/// the running daemon, like `state`. Exits 0 even when the graph is an
+/// error: the structured error is in the JSON.
 fn graph_cmd(cfg: &Config, args: &[String]) -> Res<()> {
-    if !args.is_empty() {
-        return Err(USAGE.into());
+    let mut modules = false;
+    for a in args {
+        if a != "--modules" {
+            return Err(USAGE.into());
+        }
+        modules = true;
     }
-    print(&fabricate_core::code_graph::code_graph(cfg))
+    if modules {
+        print(&fabricate_core::code_graph::code_graph_modules(cfg))
+    } else {
+        print(&fabricate_core::code_graph::code_graph(cfg))
+    }
 }
 
 /// Read-only: print the last N events of the inbox audit trail, one JSON

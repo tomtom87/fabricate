@@ -3,7 +3,7 @@
 //! IO); `code_graph` drives `cargo metadata` in the configured checkout
 //! and reads nothing else, writes nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fabricate_core::code_graph;
@@ -213,6 +213,101 @@ fn graph_from_metadata_requires_a_packages_array() {
     );
 }
 
+/// A copy of `workspace_metadata` where each package gets a `targets`
+/// array: lib targets for core and watchdog, a bin target for daemon.
+fn workspace_metadata_with_targets() -> Value {
+    let targets = json!({
+        "fabricate-core": [
+            { "kind": ["lib"], "src_path": "/w/crates/fabricate-core/src/lib.rs" }
+        ],
+        "fabricate-daemon": [
+            { "kind": ["bin"], "src_path": "/w/crates/fabricate-daemon/src/main.rs" }
+        ],
+        "fabricate-watchdog": [
+            { "kind": ["lib"], "src_path": "/w/crates/fabricate-watchdog/src/lib.rs" }
+        ]
+    });
+    let mut meta = workspace_metadata();
+    for p in meta["packages"].as_array_mut().unwrap() {
+        p["targets"] = targets[p["name"].as_str().unwrap()].clone();
+    }
+    meta
+}
+
+#[test]
+fn crate_roots_lists_workspace_crates_sorted_by_name() {
+    let roots =
+        code_graph::crate_roots(&workspace_metadata_with_targets()).expect("the roots build");
+    assert_eq!(
+        roots,
+        vec![
+            code_graph::CrateRoot {
+                name: "fabricate-core".to_owned(),
+                dir: "crates/fabricate-core".to_owned(),
+                root_file: "/w/crates/fabricate-core/src/lib.rs".to_owned()
+            },
+            code_graph::CrateRoot {
+                name: "fabricate-daemon".to_owned(),
+                dir: "crates/fabricate-daemon".to_owned(),
+                root_file: "/w/crates/fabricate-daemon/src/main.rs".to_owned()
+            },
+            code_graph::CrateRoot {
+                name: "fabricate-watchdog".to_owned(),
+                dir: "crates/fabricate-watchdog".to_owned(),
+                root_file: "/w/crates/fabricate-watchdog/src/lib.rs".to_owned()
+            }
+        ]
+    );
+
+    // The same packages-array error as `graph_from_metadata`.
+    assert_eq!(
+        code_graph::crate_roots(&json!({ "workspace_root": "/w" })),
+        Err("metadata has no packages array".to_owned())
+    );
+}
+
+#[test]
+fn crate_roots_prefers_lib_and_skips_test_only() {
+    let meta = json!({
+        "packages": [
+            {
+                "name": "both",
+                "version": "0.1.0",
+                "id": "path+file:///w/both#0.1.0",
+                "manifest_path": "/w/both/Cargo.toml",
+                // The bin target comes first: the lib one must still win.
+                "targets": [
+                    { "kind": ["bin"], "src_path": "/w/both/src/main.rs" },
+                    { "kind": ["lib"], "src_path": "/w/both/src/lib.rs" }
+                ]
+            },
+            {
+                "name": "tests-only",
+                "version": "0.1.0",
+                "id": "path+file:///w/tests-only#0.1.0",
+                "manifest_path": "/w/tests-only/Cargo.toml",
+                "targets": [
+                    { "kind": ["test"], "src_path": "/w/tests-only/tests/it.rs" }
+                ]
+            }
+        ],
+        "workspace_members": [
+            "path+file:///w/both#0.1.0",
+            "path+file:///w/tests-only#0.1.0"
+        ],
+        "workspace_root": "/w"
+    });
+    let roots = code_graph::crate_roots(&meta).expect("the roots build");
+    assert_eq!(
+        roots,
+        vec![code_graph::CrateRoot {
+            name: "both".to_owned(),
+            dir: "both".to_owned(),
+            root_file: "/w/both/src/lib.rs".to_owned()
+        }]
+    );
+}
+
 /// A config whose `[repo]` checkout points at `checkout`.
 fn config_with(checkout: &Path) -> Config {
     Config::from_toml_str(&format!(
@@ -348,4 +443,573 @@ fn code_graph_writes_nothing() {
 
     assert_eq!(listing(checkout.path()), before_checkout);
     assert_eq!(listing(state.path()), before_state);
+}
+
+/// A single crate root, the shape `crate_roots` produces.
+fn crate_root(name: &str, dir: &str, root_file: &str) -> code_graph::CrateRoot {
+    code_graph::CrateRoot {
+        name: name.to_owned(),
+        dir: dir.to_owned(),
+        root_file: root_file.to_owned(),
+    }
+}
+
+/// `files` as a BTreeMap from absolute path to source text.
+fn file_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(p, s)| (p.to_string(), s.to_string()))
+        .collect()
+}
+
+#[test]
+fn module_graph_nested_file_modules() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[
+        ("/w/src/lib.rs", "pub mod a;\nmod b;\n"),
+        ("/w/src/a.rs", "pub mod c;\n"),
+        ("/w/src/a/c.rs", ""),
+        ("/w/src/b/mod.rs", ""),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::a", "name": "a", "kind": "module", "crate": "demo", "path": "src/a.rs" }),
+            json!({ "id": "demo::a::c", "name": "c", "kind": "module", "crate": "demo", "path": "src/a/c.rs" }),
+            json!({ "id": "demo::b", "name": "b", "kind": "module", "crate": "demo", "path": "src/b/mod.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::a", "kind": "contains" }),
+            json!({ "from": "demo", "to": "demo::b", "kind": "contains" }),
+            json!({ "from": "demo::a", "to": "demo::a::c", "kind": "contains" })
+        ]
+    );
+}
+
+#[test]
+fn module_graph_inline_modules_scope_declarations() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[
+        (
+            "/w/src/lib.rs",
+            "mod outer {\n  pub mod inner {\n  }\n}\nmod after;\n",
+        ),
+        ("/w/src/after.rs", ""),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    // Inline modules keep the file they are written in.
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::after", "name": "after", "kind": "module", "crate": "demo", "path": "src/after.rs" }),
+            json!({ "id": "demo::outer", "name": "outer", "kind": "module", "crate": "demo", "path": "src/lib.rs" }),
+            json!({ "id": "demo::outer::inner", "name": "inner", "kind": "module", "crate": "demo", "path": "src/lib.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::after", "kind": "contains" }),
+            json!({ "from": "demo", "to": "demo::outer", "kind": "contains" }),
+            json!({ "from": "demo::outer", "to": "demo::outer::inner", "kind": "contains" })
+        ]
+    );
+    // `after` is a sibling of `outer`, not a child of `inner`.
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e["from"] == "demo::outer::inner" && e["to"] == "demo::after"),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn module_graph_file_modules_resolve_under_the_module_dir() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[
+        ("/w/src/lib.rs", "mod a;\n"),
+        ("/w/src/a.rs", "mod d;\n"),
+        ("/w/src/a/d.rs", ""),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::a", "name": "a", "kind": "module", "crate": "demo", "path": "src/a.rs" }),
+            json!({ "id": "demo::a::d", "name": "d", "kind": "module", "crate": "demo", "path": "src/a/d.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::a", "kind": "contains" }),
+            json!({ "from": "demo::a", "to": "demo::a::d", "kind": "contains" })
+        ]
+    );
+}
+
+#[test]
+fn module_graph_ignores_comments_and_reads_attributes() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[(
+        "/w/src/lib.rs",
+        "// mod hidden;\n/* mod also_hidden; */\n#[cfg(test)] mod tests;\n",
+    )]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    // Only `tests` is recognised; it has no file, so it keeps the
+    // declaring file's path.
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::tests", "name": "tests", "kind": "module", "crate": "demo", "path": "src/lib.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![json!({ "from": "demo", "to": "demo::tests", "kind": "contains" })]
+    );
+}
+
+#[test]
+fn module_graph_missing_file_keeps_the_declaring_path() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[("/w/src/lib.rs", "mod gone;\n")]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::gone", "name": "gone", "kind": "module", "crate": "demo", "path": "src/lib.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![json!({ "from": "demo", "to": "demo::gone", "kind": "contains" })]
+    );
+}
+
+#[test]
+fn module_graph_uses_edges_between_modules() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[
+        ("/w/src/lib.rs", "mod a;\nmod b;\n"),
+        ("/w/src/a.rs", "use crate::b::Thing;\nuse super::b;\n"),
+        ("/w/src/b.rs", "use crate::a;\nuse std::fmt;\n"),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::a", "name": "a", "kind": "module", "crate": "demo", "path": "src/a.rs" }),
+            json!({ "id": "demo::b", "name": "b", "kind": "module", "crate": "demo", "path": "src/b.rs" })
+        ]
+    );
+    // `use crate::b::Thing` and `use super::b` both resolve to `demo::b`
+    // and dedup; `use std::fmt` gives no edge; contains edges unchanged.
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::a", "kind": "contains" }),
+            json!({ "from": "demo", "to": "demo::b", "kind": "contains" }),
+            json!({ "from": "demo::a", "to": "demo::b", "kind": "uses" }),
+            json!({ "from": "demo::b", "to": "demo::a", "kind": "uses" })
+        ]
+    );
+}
+
+#[test]
+fn module_graph_uses_edges_across_crates() {
+    let crates = vec![
+        crate_root("one", "one", "/w/one/src/lib.rs"),
+        crate_root("two-x", "two-x", "/w/two-x/src/lib.rs"),
+    ];
+    let files = file_map(&[
+        ("/w/one/src/lib.rs", "use two_x::util::f;\n"),
+        ("/w/two-x/src/lib.rs", "pub mod util;\n"),
+        ("/w/two-x/src/util.rs", ""),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "two_x::util", "name": "util", "kind": "module", "crate": "two-x", "path": "two-x/src/util.rs" })
+        ]
+    );
+    // `two_x` is the crate ident of package `two-x`; the target is the
+    // deepest known module below it.
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "one", "to": "two_x::util", "kind": "uses" }),
+            json!({ "from": "two-x", "to": "two_x::util", "kind": "contains" })
+        ]
+    );
+}
+
+#[test]
+fn module_graph_self_super_and_crate_level_uses() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[
+        ("/w/src/lib.rs", "use crate::a;\nmod a;\n"),
+        ("/w/src/a.rs", "use self::x::*;\nmod x;\n"),
+        ("/w/src/a/x.rs", "use super::super::a::x;\n"),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::a", "name": "a", "kind": "module", "crate": "demo", "path": "src/a.rs" }),
+            json!({ "id": "demo::a::x", "name": "x", "kind": "module", "crate": "demo", "path": "src/a/x.rs" })
+        ]
+    );
+    // The crate-level `use crate::a` edges from the crate node; the
+    // `self` use reaches `demo::a::x`; the `super::super::a::x` use in
+    // `a/x.rs` resolves back to its own module and is dropped.
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::a", "kind": "contains" }),
+            json!({ "from": "demo", "to": "demo::a", "kind": "uses" }),
+            json!({ "from": "demo::a", "to": "demo::a::x", "kind": "contains" }),
+            json!({ "from": "demo::a", "to": "demo::a::x", "kind": "uses" })
+        ]
+    );
+}
+
+#[test]
+fn module_graph_multiline_grouped_and_commented_uses() {
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+
+    // A grouped use spanning lines: the items resolve against the prefix.
+    let files = file_map(&[
+        ("/w/src/lib.rs", "mod a;\nmod b;\n"),
+        ("/w/src/a.rs", "use crate::{\n  b::X,\n};\n"),
+    ]);
+    let (_, edges) = code_graph::module_graph(&crates, &files);
+    assert_eq!(
+        edges,
+        vec![
+            json!({ "from": "demo", "to": "demo::a", "kind": "contains" }),
+            json!({ "from": "demo", "to": "demo::b", "kind": "contains" }),
+            json!({ "from": "demo::a", "to": "demo::b", "kind": "uses" })
+        ]
+    );
+
+    // The pub(crate) grouped form resolves the same way.
+    let files = file_map(&[
+        ("/w/src/lib.rs", "mod a;\nmod b;\n"),
+        ("/w/src/a.rs", "pub(crate) use crate::b::{\n X\n};\n"),
+    ]);
+    let (_, edges) = code_graph::module_graph(&crates, &files);
+    assert!(
+        edges
+            .iter()
+            .any(|e| *e == json!({ "from": "demo::a", "to": "demo::b", "kind": "uses" })),
+        "{edges:?}"
+    );
+
+    // A commented-out use gives no edge.
+    let files = file_map(&[
+        ("/w/src/lib.rs", "mod a;\nmod b;\n"),
+        ("/w/src/a.rs", "// use crate::b;\n"),
+    ]);
+    let (_, edges) = code_graph::module_graph(&crates, &files);
+    assert!(!edges.iter().any(|e| e["kind"] == "uses"), "{edges:?}");
+}
+
+#[test]
+fn module_graph_crate_in_subdir_uses_underscore_ident() {
+    let crates = vec![crate_root(
+        "two-x",
+        "crates/two-x",
+        "/w/crates/two-x/src/lib.rs",
+    )];
+    let files = file_map(&[
+        ("/w/crates/two-x/src/lib.rs", "pub mod util;\n"),
+        ("/w/crates/two-x/src/util.rs", ""),
+    ]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    // The node id uses the underscored ident; the `crate` field and the
+    // top-level edge's `from` keep the package name.
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "two_x::util", "name": "util", "kind": "module", "crate": "two-x", "path": "crates/two-x/src/util.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![json!({ "from": "two-x", "to": "two_x::util", "kind": "contains" })]
+    );
+}
+
+#[test]
+fn module_graph_stops_on_cycle() {
+    // The self cycle: `lib` in lib.rs resolves to lib.rs itself.
+    let crates = vec![crate_root("demo", ".", "/w/src/lib.rs")];
+    let files = file_map(&[("/w/src/lib.rs", "pub mod lib;\n")]);
+    let (nodes, edges) = code_graph::module_graph(&crates, &files);
+
+    // The module node and its contains edge exist; the cycle is not
+    // followed, so there is nothing below it.
+    assert_eq!(
+        nodes,
+        vec![
+            json!({ "id": "demo::lib", "name": "lib", "kind": "module", "crate": "demo", "path": "src/lib.rs" })
+        ]
+    );
+    assert_eq!(
+        edges,
+        vec![json!({ "from": "demo", "to": "demo::lib", "kind": "contains" })]
+    );
+}
+
+#[test]
+fn read_sources_follows_file_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("a")).unwrap();
+    std::fs::create_dir_all(src.join("b")).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod a;\nmod b;\n").unwrap();
+    std::fs::write(src.join("a.rs"), "pub mod c;\n").unwrap();
+    std::fs::write(src.join("a").join("c.rs"), "").unwrap();
+    std::fs::write(src.join("b").join("mod.rs"), "").unwrap();
+    // Declared by nothing: it must not be read.
+    std::fs::write(src.join("unused.rs"), "").unwrap();
+
+    let roots = vec![crate_root(
+        "demo",
+        ".",
+        &src.join("lib.rs").to_string_lossy(),
+    )];
+    let map = code_graph::read_sources(&roots);
+    let key = |p: &Path| p.to_string_lossy().into_owned();
+
+    assert_eq!(map.len(), 4);
+    assert_eq!(
+        map.get(&key(&src.join("lib.rs"))),
+        Some(&"pub mod a;\nmod b;\n".to_owned())
+    );
+    assert!(map.contains_key(&key(&src.join("a.rs"))));
+    assert!(map.contains_key(&key(&src.join("a").join("c.rs"))));
+    assert!(map.contains_key(&key(&src.join("b").join("mod.rs"))));
+    assert!(!map.contains_key(&key(&src.join("unused.rs"))));
+}
+
+#[test]
+fn read_sources_skips_declared_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "mod gone;\n").unwrap();
+
+    let roots = vec![crate_root(
+        "demo",
+        ".",
+        &src.join("lib.rs").to_string_lossy(),
+    )];
+    let map = code_graph::read_sources(&roots);
+
+    // No panic; only the root file is in the map.
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key(&src.join("lib.rs").to_string_lossy().into_owned()));
+}
+
+#[test]
+fn read_sources_stops_on_self_cycle() {
+    // `lib` in lib.rs resolves to lib.rs itself.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub mod lib;\n").unwrap();
+
+    let roots = vec![crate_root(
+        "demo",
+        ".",
+        &src.join("lib.rs").to_string_lossy(),
+    )];
+    let map = code_graph::read_sources(&roots);
+
+    // The cycle is not followed: the one file is read exactly once.
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key(&src.join("lib.rs").to_string_lossy().into_owned()));
+}
+
+#[test]
+fn read_sources_stops_on_two_step_cycle() {
+    // lib.rs -> a.rs -> a/b.rs, and `b` in a/b.rs resolves to a/b.rs
+    // itself, back on the read path.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("a")).unwrap();
+    std::fs::write(src.join("lib.rs"), "mod a;\n").unwrap();
+    std::fs::write(src.join("a.rs"), "mod b;\n").unwrap();
+    std::fs::write(src.join("a").join("b.rs"), "mod b;\n").unwrap();
+
+    let roots = vec![crate_root(
+        "demo",
+        ".",
+        &src.join("lib.rs").to_string_lossy(),
+    )];
+    let map = code_graph::read_sources(&roots);
+    let key = |p: &Path| p.to_string_lossy().into_owned();
+
+    // The cycle is not followed: each file is in the map exactly once.
+    assert_eq!(map.len(), 3);
+    assert!(map.contains_key(&key(&src.join("lib.rs"))));
+    assert!(map.contains_key(&key(&src.join("a.rs"))));
+    assert!(map.contains_key(&key(&src.join("a").join("b.rs"))));
+}
+
+/// A two-crate workspace: `a` has a `util` module, `b` depends on `a`
+/// and uses `a::util`. Written to `root`.
+fn write_module_workspace(root: &Path) {
+    std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+    std::fs::create_dir_all(root.join("crates/b/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("crates/a/src/lib.rs"), "pub mod util;\n").unwrap();
+    std::fs::write(root.join("crates/a/src/util.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(
+        root.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("crates/b/src/lib.rs"), "use a::util::f;\n").unwrap();
+}
+
+#[test]
+fn code_graph_modules_combines_crate_and_module_graphs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_module_workspace(dir.path());
+    let cfg = config_with(dir.path());
+    let v = code_graph::code_graph_modules(&cfg);
+    assert_eq!(v["ok"], true, "{}", v["error"]);
+
+    // The crate-level nodes and edges are exactly `code_graph`'s.
+    let cg = code_graph::code_graph(&cfg);
+    assert_eq!(cg["ok"], true, "{}", cg["error"]);
+    let nodes = v["nodes"].as_array().unwrap();
+    let edges = v["edges"].as_array().unwrap();
+    let crate_nodes: Vec<Value> = nodes
+        .iter()
+        .filter(|n| n["kind"] == "crate")
+        .cloned()
+        .collect();
+    assert_eq!(Value::Array(crate_nodes), cg["nodes"]);
+    let crate_edges: Vec<Value> = edges
+        .iter()
+        .filter(|e| e["kind"] == "normal")
+        .cloned()
+        .collect();
+    assert_eq!(Value::Array(crate_edges), cg["edges"]);
+
+    // The module node, sorted by id after the crate nodes.
+    let module_nodes: Vec<&Value> = nodes.iter().filter(|n| n["kind"] == "module").collect();
+    assert_eq!(
+        module_nodes,
+        vec![
+            &json!({ "id": "a::util", "name": "util", "kind": "module", "crate": "a", "path": "crates/a/src/util.rs" })
+        ]
+    );
+    assert_eq!(nodes.len(), 3);
+
+    // All edges: crate edge plus contains and uses, sorted by
+    // (from, to, kind); counts match the lengths.
+    assert_eq!(
+        v["edges"],
+        json!([
+            { "from": "a", "to": "a::util", "kind": "contains" },
+            { "from": "b", "to": "a", "kind": "normal" },
+            { "from": "b", "to": "a::util", "kind": "uses" }
+        ])
+    );
+    assert_eq!(
+        v["counts"],
+        json!({ "nodes": nodes.len(), "edges": edges.len() })
+    );
+}
+
+#[test]
+fn code_graph_modules_without_repo_is_a_structured_error() {
+    let cfg = Config::from_toml_str("[factory]\nname = \"f\"\nstate_root = \"state\"\n")
+        .expect("the config parses");
+    let v = code_graph::code_graph_modules(&cfg);
+
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "no repo checkout is configured");
+    assert_eq!(v["nodes"], json!([]));
+    assert_eq!(v["edges"], json!([]));
+    assert_eq!(v["counts"], json!({ "nodes": 0, "edges": 0 }));
+}
+
+#[test]
+fn code_graph_modules_writes_nothing() {
+    let checkout = tempfile::tempdir().unwrap();
+    write_module_workspace(checkout.path());
+    let cfg = config_with(checkout.path());
+
+    let listing = |p: &Path| -> BTreeSet<String> {
+        std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let before = listing(checkout.path());
+
+    let v = code_graph::code_graph_modules(&cfg);
+    assert_eq!(v["ok"], true, "{}", v["error"]);
+
+    assert_eq!(listing(checkout.path()), before);
+}
+
+#[test]
+fn code_graph_modules_stops_on_self_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // `lib` in lib.rs resolves to lib.rs itself.
+    std::fs::write(dir.path().join("src/lib.rs"), "pub mod lib;\n").unwrap();
+    let cfg = config_with(dir.path());
+
+    let v = code_graph::code_graph_modules(&cfg);
+    assert_eq!(v["ok"], true, "{}", v["error"]);
+
+    // Finite: the crate node plus the one module node, one contains edge.
+    assert_eq!(v["counts"], json!({ "nodes": 2, "edges": 1 }));
+    assert_eq!(
+        v["nodes"],
+        json!([
+            { "id": "demo", "name": "demo", "kind": "crate", "version": "0.1.0", "path": "." },
+            { "id": "demo::lib", "name": "lib", "kind": "module", "crate": "demo", "path": "src/lib.rs" }
+        ])
+    );
+    assert_eq!(
+        v["edges"],
+        json!([{ "from": "demo", "to": "demo::lib", "kind": "contains" }])
+    );
 }

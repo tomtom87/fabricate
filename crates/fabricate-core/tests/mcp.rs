@@ -196,11 +196,19 @@ fn tools_list_names_exact_and_schemas_are_objects() {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
     let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
-    // The three executive views take no arguments.
-    for n in ["get_config", "project_status", "code_graph"] {
+    // The two executive views take no arguments; the code graph takes
+    // only the optional level.
+    for n in ["get_config", "project_status"] {
         assert!(by_name(n)["inputSchema"].get("required").is_none(), "{n}");
         assert_eq!(by_name(n)["inputSchema"]["properties"], json!({}), "{n}");
     }
+    assert!(by_name("code_graph")["inputSchema"]
+        .get("required")
+        .is_none());
+    assert_eq!(
+        by_name("code_graph")["inputSchema"]["properties"],
+        json!({ "level": { "type": "string" } })
+    );
     assert_eq!(
         by_name("emit_event")["inputSchema"]["required"],
         json!(["kind"])
@@ -1009,6 +1017,58 @@ fn code_graph_tool_and_resource() {
         r["result"]["contents"][0]["text"],
         tool["result"]["content"][0]["text"]
     );
+}
+
+#[test]
+fn code_graph_tool_level_argument() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // level "module": exactly the crate and module graph, serialized.
+    // The factory has no [repo], so the graph is a structured error —
+    // the text must still equal the core function's output.
+    let r = call(&cfg, &status, "1", "code_graph", r#"{"level":"module"}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        fabricate_core::code_graph::code_graph_modules(&cfg).to_string()
+    );
+
+    // level "crate" and no level: exactly the crate graph.
+    for args in [r#"{"level":"crate"}"#, r#"{}"#] {
+        let r = call(&cfg, &status, "2", "code_graph", args);
+        assert_eq!(r["result"]["isError"], false);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            fabricate_core::code_graph::code_graph(&cfg).to_string()
+        );
+    }
+
+    // An unknown level is a tool error naming the allowed values.
+    let r = call(&cfg, &status, "3", "code_graph", r#"{"level":"x"}"#);
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("crate"), "{text}");
+    assert!(text.contains("module"), "{text}");
+
+    // The tool description mentions the level argument.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+    )
+    .expect("answered");
+    let desc = r["result"]["tools"]
+        .as_array()
+        .expect("a tools array")
+        .iter()
+        .find(|t| t["name"] == "code_graph")
+        .expect("the code_graph tool")["description"]
+        .as_str()
+        .unwrap();
+    assert!(desc.contains("level"), "{desc}");
 }
 
 #[test]

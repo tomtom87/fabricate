@@ -282,8 +282,8 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "code_graph",
-        description: "The managed repo's crate dependency graph: workspace crates as nodes, dependencies between them as edges (the same JSON as `fabricated graph`).",
-        args: &[],
+        description: "The managed repo's dependency graph at a chosen level: \"crate\" (the default) is the workspace crates as nodes with the dependencies between them as edges; \"module\" adds the crates' modules as nodes with their contains and uses edges (the same JSON as `fabricated graph [--modules]`).",
+        args: &[Arg::str("level", false)],
     },
     Tool {
         name: "set_config",
@@ -674,7 +674,11 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
         "get_config" => Ok(crate::config_view::config_view(cfg)),
         "project_status" => crate::project_view::project_status(cfg),
-        "code_graph" => Ok(crate::code_graph::code_graph(cfg)),
+        "code_graph" => match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
+            "crate" => Ok(crate::code_graph::code_graph(cfg)),
+            "module" => Ok(crate::code_graph::code_graph_modules(cfg)),
+            other => Err(format!("level must be one of crate, module (got {other})")),
+        },
         "set_config" => {
             let path = cfg
                 .source_path
