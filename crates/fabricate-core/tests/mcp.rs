@@ -204,7 +204,8 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     }
     let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
     // The project-aware tools take only the optional project; the code
-    // graph also the optional level; list_projects takes nothing.
+    // graph also the optional level; list_projects only the optional
+    // include_status.
     for n in ["get_config", "project_status"] {
         assert!(by_name(n)["inputSchema"].get("required").is_none(), "{n}");
         assert_eq!(
@@ -225,7 +226,7 @@ fn tools_list_names_exact_and_schemas_are_objects() {
         .is_none());
     assert_eq!(
         by_name("list_projects")["inputSchema"]["properties"],
-        json!({})
+        json!({ "include_status": { "type": "boolean" } })
     );
     // The project argument exists on exactly the three project-aware tools.
     for t in tools {

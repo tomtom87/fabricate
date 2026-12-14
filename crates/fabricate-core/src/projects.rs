@@ -273,6 +273,177 @@ pub fn list_projects(path: &Path) -> Result<Value, String> {
     }))
 }
 
+/// The reason a listed project's status could not be computed (s37a):
+/// its config does not load (or the summary itself failed).
+pub const REASON_CONFIG_UNLOADABLE: &str = "config_unloadable";
+
+/// [`list_projects`] with each project's compact status added (s37a):
+/// the entry keeps every existing field and gains `"status"` — the
+/// [`crate::project_view::project_summary`] of its loaded config — or,
+/// when the config does not load or the summary fails, `"status": null`
+/// plus `"error": { "reason", "message" }`. A healthy entry has no
+/// `"error"` key; the registry-level fields are unchanged, and a
+/// registry that cannot be read is an `Err` exactly as [`list_projects`].
+pub fn list_projects_status(path: &Path) -> Result<Value, String> {
+    let v = list_projects(path)?;
+    let projects = v["projects"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(projects.len());
+    for p in projects {
+        let mut entry = p;
+        let config = entry["config"].as_str().unwrap_or("");
+        let loaded = Config::load_resolved(Path::new(config)).map_err(|e| e.to_string());
+        match loaded.and_then(|cfg| crate::project_view::project_summary(&cfg)) {
+            Ok(status) => entry["status"] = status,
+            Err(message) => {
+                entry["status"] = Value::Null;
+                entry["error"] = json!({
+                    "reason": REASON_CONFIG_UNLOADABLE,
+                    "message": message,
+                });
+            }
+        }
+        out.push(entry);
+    }
+    let mut v = v;
+    v["projects"] = Value::Array(out);
+    Ok(v)
+}
+
+/// One table cell: the number as text, or "-" when absent.
+fn cell(v: &Value) -> String {
+    v.as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// The coverage cell: the percent as text (87 -> "87%", 87.5 ->
+/// "87.5%"), or "-" when absent or not a number.
+fn coverage_cell(v: &Value) -> String {
+    match v {
+        Value::Number(n) if n.is_u64() => format!("{}%", n.as_u64().unwrap()),
+        Value::Number(n) if n.is_f64() => format!("{}%", n.as_f64().unwrap()),
+        _ => "-".to_owned(),
+    }
+}
+
+/// The stages cell: "plan=1,code=2" in stage-name order, or "-" when
+/// there are no open stages.
+fn stages_cell(v: &Value) -> String {
+    let Some(m) = v.as_object() else {
+        return "-".to_owned();
+    };
+    let mut entries: Vec<(&String, u64)> = m
+        .iter()
+        .filter_map(|(k, c)| c.as_u64().map(|n| (k, n)))
+        .collect();
+    if entries.is_empty() {
+        return "-".to_owned();
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+        .iter()
+        .map(|(k, n)| format!("{k}={n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The value [`list_projects_status`] returns as a plain text table
+/// (s37a): a header line, then one line per project with the columns
+/// SELECTED ("*" or ""), NAME, OPEN, IN_PROGRESS, ATTENTION, OVERDUE
+/// (count), COVERAGE ("87%" or "-") and STAGES ("plan=1,code=2" in
+/// stage-name order, or "-"). Columns are padded to align and separated
+/// by two spaces; a project whose status is null shows "-" in the
+/// numeric columns and "error: <reason>" in STAGES. No projects render
+/// the single line "no projects registered". No line ends in whitespace
+/// and the output ends with a newline.
+pub fn render_status_table(v: &Value) -> String {
+    let projects = v["projects"].as_array().cloned().unwrap_or_default();
+    if projects.is_empty() {
+        return "no projects registered\n".to_owned();
+    }
+    let header = [
+        "SELECTED",
+        "NAME",
+        "OPEN",
+        "IN_PROGRESS",
+        "ATTENTION",
+        "OVERDUE",
+        "COVERAGE",
+        "STAGES",
+    ];
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(projects.len());
+    for p in &projects {
+        let selected = if p["selected"] == json!(true) {
+            "*".to_owned()
+        } else {
+            String::new()
+        };
+        let name = p["name"].as_str().unwrap_or("").to_owned();
+        let status = &p["status"];
+        let (open, in_progress, attention, overdue, coverage, stages) = if status.is_null() {
+            let reason = p["error"]["reason"]
+                .as_str()
+                .unwrap_or(REASON_CONFIG_UNLOADABLE);
+            (
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                format!("error: {reason}"),
+            )
+        } else {
+            (
+                cell(&status["tickets"]["open"]),
+                cell(&status["tickets"]["in_progress"]),
+                cell(&status["attention"]),
+                status["overdue"]
+                    .as_array()
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                coverage_cell(&status["coverage_percent"]),
+                stages_cell(&status["stages"]),
+            )
+        };
+        rows.push(vec![
+            selected,
+            name,
+            open,
+            in_progress,
+            attention,
+            overdue,
+            coverage,
+            stages,
+        ]);
+    }
+    let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
+    for row in &rows {
+        for (i, c) in row.iter().enumerate() {
+            widths[i] = widths[i].max(c.len());
+        }
+    }
+    let header_cells: Vec<String> = header.iter().map(|h| h.to_string()).collect();
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    let fmt = |row: &[String]| -> String {
+        row.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i + 1 < row.len() {
+                    format!("{c:<w$}", w = widths[i])
+                } else {
+                    c.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    lines.push(fmt(&header_cells));
+    for row in &rows {
+        lines.push(fmt(row));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
 /// Emit the `projects.changed` audit event for the project whose config
 /// is at `config_path`, into that project's own inbox: its config is
 /// loaded with `Config::load_resolved` and the event goes through the

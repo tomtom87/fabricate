@@ -823,3 +823,170 @@ fn a_refused_add_emits_no_event() {
     assert!(!a.parent().unwrap().join("state").exists());
     assert!(project_events(&a).is_empty());
 }
+
+// ---- portfolio status (s37a) ----
+
+/// A registry with two projects: `alpha` healthy, `beta`'s config deleted
+/// after registering.
+fn two_projects_one_broken(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let reg = registry_file(dir);
+    let a = project_config(dir, "alpha");
+    let b = project_config(dir, "beta");
+    projects::add_project(&reg, "alpha", &a, false).unwrap();
+    projects::add_project(&reg, "beta", &b, false).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    (reg, a, b)
+}
+
+#[test]
+fn list_projects_status_adds_a_status_per_project() {
+    let dir = tempdir().unwrap();
+    let (reg, a, b) = two_projects_one_broken(dir.path());
+    let v = projects::list_projects_status(&reg).unwrap();
+    assert_eq!(v["counts"]["total"], json!(2));
+
+    let alpha = &v["projects"][0];
+    assert_eq!(alpha["name"], json!("alpha"));
+    assert_eq!(alpha["config"], a.to_string_lossy().into_owned());
+    assert!(
+        alpha.get("selected").is_some(),
+        "existing fields kept: {alpha}"
+    );
+    assert!(
+        alpha.get("exists").is_some(),
+        "existing fields kept: {alpha}"
+    );
+    assert_eq!(alpha["status"]["factory"], json!("demo"));
+    assert!(
+        alpha.get("error").is_none(),
+        "healthy entry has no error: {alpha}"
+    );
+
+    let beta = &v["projects"][1];
+    assert_eq!(beta["name"], json!("beta"));
+    assert_eq!(beta["config"], b.to_string_lossy().into_owned());
+    assert!(beta["status"].is_null(), "{beta}");
+    assert_eq!(
+        beta["error"]["reason"],
+        json!(projects::REASON_CONFIG_UNLOADABLE)
+    );
+    assert!(
+        !beta["error"]["message"].as_str().unwrap_or("").is_empty(),
+        "non-empty message: {beta}"
+    );
+}
+
+#[test]
+fn list_projects_status_on_a_missing_registry_is_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("projects.toml");
+    let v = projects::list_projects_status(&path).unwrap();
+    assert_eq!(v["projects"], json!([]));
+    assert_eq!(v["counts"]["total"], json!(0));
+}
+
+#[test]
+fn render_status_table_renders_one_line_per_project() {
+    let dir = tempdir().unwrap();
+    let (reg, _a, _b) = two_projects_one_broken(dir.path());
+    let v = projects::list_projects_status(&reg).unwrap();
+    let text = projects::render_status_table(&v);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "header + one line per project:\n{text}");
+
+    // The header names the columns in order.
+    let header = lines[0];
+    let mut pos = 0;
+    for col in [
+        "SELECTED",
+        "NAME",
+        "OPEN",
+        "IN_PROGRESS",
+        "ATTENTION",
+        "OVERDUE",
+        "COVERAGE",
+        "STAGES",
+    ] {
+        let i = header[pos..]
+            .find(col)
+            .unwrap_or_else(|| panic!("header missing {col}: {header}"));
+        pos += i + col.len();
+    }
+
+    let beta_line = lines
+        .iter()
+        .find(|l| l.contains("beta"))
+        .expect("a line per project");
+    assert!(
+        beta_line.contains("error: config_unloadable"),
+        "{beta_line}"
+    );
+    for l in lines {
+        assert!(!l.ends_with(' '), "no trailing spaces: {l:?}");
+    }
+    assert!(text.ends_with('\n'), "ends with a newline");
+}
+
+#[test]
+fn render_status_table_with_no_projects() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": null,
+        "projects": [],
+        "counts": { "total": 0 }
+    });
+    assert_eq!(
+        projects::render_status_table(&v),
+        "no projects registered\n"
+    );
+}
+
+// ---- portfolio status is read-only (s37d) ----
+
+/// A registry naming one project whose state_root does not exist.
+fn project_without_state(dir: &std::path::Path) -> (PathBuf, PathBuf, std::path::PathBuf) {
+    let reg = registry_file(dir);
+    let a = project_config(dir, "alpha");
+    std::fs::write(
+        &reg,
+        format!(
+            "[[projects]]\nname = \"alpha\"\nconfig = \"{}\"\n",
+            a.display()
+        ),
+    )
+    .unwrap();
+    let state = a.parent().unwrap().join("state");
+    assert!(!state.exists(), "precondition: state_root absent");
+    (reg, a, state)
+}
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn list_projects_status_does_not_create_a_missing_state_root() {
+    let dir = tempdir().unwrap();
+    let (reg, a, state) = project_without_state(dir.path());
+    let parent = a.parent().unwrap();
+    let before = dir_names(parent);
+    let v = projects::list_projects_status(&reg).unwrap();
+    let alpha = &v["projects"][0];
+    assert!(!alpha["status"].is_null(), "status: {alpha}");
+    assert_eq!(alpha["status"]["tickets"]["total"], json!(0));
+    assert!(!state.exists(), "status must not create state_root");
+    assert_eq!(dir_names(parent), before, "the project dir is unchanged");
+}
+
+#[test]
+fn project_status_does_not_create_a_missing_state_root() {
+    let dir = tempdir().unwrap();
+    let (_reg, a, state) = project_without_state(dir.path());
+    let cfg = fabricate_core::config::Config::load_resolved(&a).unwrap();
+    let v = fabricate_core::project_view::project_status(&cfg).unwrap();
+    assert_eq!(v["tickets"]["total"], json!(0));
+    assert!(!state.exists(), "project_status must not create state_root");
+}

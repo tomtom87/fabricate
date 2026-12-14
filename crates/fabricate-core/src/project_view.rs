@@ -40,7 +40,7 @@ fn classify(t: &Value) -> Flags {
 /// the open bugs, in ticket order.
 pub fn project_status(cfg: &Config) -> Result<Value, String> {
     let list = crate::ticket_view::list(cfg)?;
-    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let inbox = Inbox::attach(&cfg.factory.state_root);
     // The history once: the metrics and the timings both derive from it.
     let history = inbox.history().map_err(|e| e.to_string())?;
     let m = metrics::summarize(&history, inbox.rejected_count() as u64, None);
@@ -224,4 +224,67 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
         "open_questions": open_questions,
         "coverage": crate::coverage::coverage(&gates, &history, &open, &cfg.gates.checks()),
     }))
+}
+
+/// One missing numeric field of a status: 0, never a panic.
+fn count(v: &Value) -> Value {
+    v.as_u64().map(Value::from).unwrap_or_else(|| json!(0))
+}
+
+/// The compact portfolio summary of one project status (s37a): the
+/// factory name, the ticket counts (without the items), the open
+/// tickets counted per stage, the overdue ticket ids in timing order,
+/// the attention count and the project coverage percent. Pure over the
+/// JSON [`project_status`] returns, so the status stays the one source
+/// of truth; a missing field is null, 0 or empty, never a panic.
+pub fn summarize(status: &Value) -> Value {
+    let tickets = &status["tickets"];
+    let mut stages = serde_json::Map::new();
+    if let Some(items) = tickets["items"].as_array() {
+        for t in items {
+            if let Some(stage) = t["stage"].as_str() {
+                let n = stages.get(stage).and_then(Value::as_u64).unwrap_or(0) + 1;
+                stages.insert(stage.to_owned(), Value::from(n));
+            }
+        }
+    }
+    let overdue = status["timing"]["tickets"]
+        .as_array()
+        .map(|ts| {
+            ts.iter()
+                .filter(|t| t["overdue"] == json!(true))
+                .filter_map(|t| t["ticket"].as_str().map(Value::from))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let attention = status["attention"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .unwrap_or(0);
+    let coverage_percent = match &status["coverage"]["project"]["percent"] {
+        v if v.is_number() => v.clone(),
+        _ => Value::Null,
+    };
+    json!({
+        "factory": status["factory"],
+        "tickets": {
+            "total": count(&tickets["total"]),
+            "open": count(&tickets["open"]),
+            "closed": count(&tickets["closed"]),
+            "in_progress": count(&tickets["in_progress"]),
+            "held_gates": count(&tickets["held_gates"]),
+            "escalated": count(&tickets["escalated"]),
+            "awaiting_pm": count(&tickets["awaiting_pm"]),
+        },
+        "stages": Value::Object(stages),
+        "overdue": overdue,
+        "attention": attention,
+        "coverage_percent": coverage_percent,
+    })
+}
+
+/// The compact portfolio summary (s37a) of the project at `cfg`:
+/// [`summarize`] over [`project_status`].
+pub fn project_summary(cfg: &Config) -> Result<Value, String> {
+    Ok(summarize(&project_status(cfg)?))
 }

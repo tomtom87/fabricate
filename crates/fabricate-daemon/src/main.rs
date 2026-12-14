@@ -158,7 +158,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -280,12 +280,12 @@ fn choose_config_path(config: Option<PathBuf>, project: Option<&str>) -> Res<Pat
 }
 
 /// The project registry (s31): `projects [list | add <name> <config>
-/// [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]]`.
-/// Needs no factory config; the registry path is `FABRICATE_PROJECTS`
-/// (else the XDG/HOME default).
+/// [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] |
+/// status [--json]]`. Needs no factory config; the registry path is
+/// `FABRICATE_PROJECTS` (else the XDG/HOME default).
 fn projects_cmd(args: &[String]) -> Res<()> {
     use fabricate_core::projects;
-    let usage = "usage: fabricated projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]]";
+    let usage = "usage: fabricated projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]]";
     let path = projects::registry_path_from_env()?;
     let (sub, rest) = match args.split_first() {
         None => return print(&projects::list_projects(&path)?),
@@ -331,6 +331,22 @@ fn projects_cmd(args: &[String]) -> Res<()> {
                 return Err(usage.into());
             };
             print(&projects::use_project(&path, name, dry_run_flag(flags)?)?)
+        }
+        "status" => {
+            let json = match rest {
+                [] => false,
+                [flag] if flag == "--json" => true,
+                _ => return Err(usage.into()),
+            };
+            let v = projects::list_projects_status(&path)?;
+            if json {
+                return print(&v);
+            }
+            // The table already ends with a newline: write!, not writeln!.
+            let mut out = std::io::stdout().lock();
+            out.write_all(projects::render_status_table(&v).as_bytes())?;
+            out.flush()?;
+            Ok(())
         }
         _ => Err(usage.into()),
     }

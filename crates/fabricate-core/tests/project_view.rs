@@ -474,6 +474,78 @@ fn bugs_lists_the_open_forge_tickets_labelled_bug() {
     assert_eq!(listing(&cfg.factory.state_root), before);
 }
 
+// ---- portfolio summary (s37a) ----
+
+#[test]
+fn summarize_copies_counts_and_derives_stages_overdue_and_coverage() {
+    let status = json!({
+        "factory": "pv",
+        "tickets": {
+            "total": 3, "open": 2, "closed": 1, "in_progress": 1,
+            "held_gates": 0, "escalated": 0, "awaiting_pm": 0,
+            "items": [
+                { "ticket": "T-1", "title": "One", "stage": "plan", "status": "plan.open", "gate": null, "pm": null, "pr": null, "in_progress": true },
+                { "ticket": "T-2", "title": "Two", "stage": "code", "status": "code.open", "gate": null, "pm": null, "pr": null, "in_progress": false }
+            ]
+        },
+        "attention": [ { "ticket": "T-1" }, { "ticket": "T-2" } ],
+        "timing": {
+            "now_ms": 0,
+            "tickets": [
+                { "ticket": "T-1", "overdue": true },
+                { "ticket": "T-2", "overdue": false }
+            ]
+        },
+        "coverage": { "project": { "percent": 87.5 } }
+    });
+    assert_eq!(
+        project_view::summarize(&status),
+        json!({
+            "factory": "pv",
+            "tickets": {
+                "total": 3, "open": 2, "closed": 1, "in_progress": 1,
+                "held_gates": 0, "escalated": 0, "awaiting_pm": 0
+            },
+            "stages": { "plan": 1, "code": 1 },
+            "overdue": ["T-1"],
+            "attention": 2,
+            "coverage_percent": 87.5
+        })
+    );
+}
+
+#[test]
+fn summarize_of_an_empty_status_does_not_panic() {
+    assert_eq!(
+        project_view::summarize(&json!({})),
+        json!({
+            "factory": null,
+            "tickets": {
+                "total": 0, "open": 0, "closed": 0, "in_progress": 0,
+                "held_gates": 0, "escalated": 0, "awaiting_pm": 0
+            },
+            "stages": {},
+            "overdue": [],
+            "attention": 0,
+            "coverage_percent": null
+        })
+    );
+}
+
+#[test]
+fn project_summary_matches_summarize_of_project_status() {
+    let (_dir, cfg) = factory();
+    let s = project_view::project_summary(&cfg).expect("the summary");
+    assert_eq!(s["tickets"]["total"], json!(0));
+    assert_eq!(s["stages"], json!({}));
+    assert_eq!(s["overdue"], json!([]));
+    assert!(s["coverage_percent"].is_null());
+    assert_eq!(
+        s,
+        project_view::summarize(&project_view::project_status(&cfg).unwrap())
+    );
+}
+
 #[test]
 fn open_questions_are_the_attention_entries_awaiting_a_person() {
     let (_dir, cfg) = factory();

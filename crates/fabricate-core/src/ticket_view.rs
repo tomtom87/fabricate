@@ -44,7 +44,7 @@ struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     fn load(cfg: &'a Config) -> Result<Self, String> {
-        let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+        let inbox = Inbox::attach(&cfg.factory.state_root);
         let history = inbox.history().map_err(|e| e.to_string())?;
         let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes)
             .snapshot()

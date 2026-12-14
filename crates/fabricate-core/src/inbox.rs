@@ -58,6 +58,15 @@ impl Inbox {
         Ok(inbox)
     }
 
+    /// Attach to the inbox under `state_root` without creating anything:
+    /// the same [`Inbox`] as [`open`], for read-only views. Missing
+    /// directories read as empty ([`history`], [`rejected_count`]).
+    pub fn attach(state_root: &Path) -> Self {
+        Inbox {
+            root: state_root.join("inbox"),
+        }
+    }
+
     pub fn events_dir(&self) -> PathBuf {
         self.root.join("events")
     }

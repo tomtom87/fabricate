@@ -332,8 +332,8 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_projects",
-        description: "The registered projects of this install with their config paths and the selected one.",
-        args: &[],
+        description: "The registered projects of this install with their config paths and the selected one; with include_status, each project's compact status, or its error when the config does not load.",
+        args: &[Arg::bool_default("include_status", false)],
     },
     Tool {
         name: "add_project",
@@ -690,7 +690,7 @@ fn resources_read_response(
                 format!("Invalid params: {}", e.message),
                 Some(project_error_data(
                     Some(uri),
-                    e.reason.unwrap_or("config_unloadable"),
+                    e.reason.unwrap_or(projects::REASON_CONFIG_UNLOADABLE),
                     e.project.as_deref().or(project.as_deref()),
                 )),
             )
@@ -843,7 +843,7 @@ fn project_tool_error(e: ProjectError) -> ToolError {
         message: e.message,
         data: Some(project_error_data(
             None,
-            e.reason.unwrap_or("config_unloadable"),
+            e.reason.unwrap_or(projects::REASON_CONFIG_UNLOADABLE),
             e.project.as_deref(),
         )),
     }
@@ -869,7 +869,7 @@ fn project_config<'a>(
     };
     let unloadable = |message: String| ProjectError {
         message,
-        reason: Some("config_unloadable"),
+        reason: Some(projects::REASON_CONFIG_UNLOADABLE),
         project: Some(name.clone()),
     };
     let path = projects::registry_path_from_env().map_err(unreadable)?;
@@ -968,7 +968,18 @@ fn run_tool_inner(
             "module" => Ok(crate::code_graph::code_graph_modules(cfg)),
             other => Err(format!("level must be one of crate, module (got {other})")),
         },
-        "list_projects" => projects::list_projects(&projects::registry_path_from_env()?),
+        "list_projects" => {
+            let path = projects::registry_path_from_env()?;
+            if args
+                .get("include_status")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                projects::list_projects_status(&path)
+            } else {
+                projects::list_projects(&path)
+            }
+        }
         "add_project" => {
             let (path, dry_run) = registry_and_dry_run(args)?;
             projects::add_project(

@@ -86,6 +86,76 @@ fn f_mcp_list_projects_shows_the_registry() {
 }
 
 #[test]
+fn f_mcp_list_projects_include_status() {
+    let (dir, cfg_a, cfg_b, registry) = rig();
+    // A second project, "gamma", whose config is deleted after the
+    // registry lists it.
+    let g = dir.path().join("G");
+    std::fs::create_dir_all(&g).unwrap();
+    let cfg_g = g.join("fabricate.toml");
+    std::fs::write(&cfg_g, CONFIG_B).unwrap();
+    rust_workspace(&g);
+    std::fs::write(
+        &registry,
+        format!(
+            "selected = \"beta\"\n\n[[projects]]\nname = \"beta\"\nconfig = \"{}\"\n\n[[projects]]\nname = \"gamma\"\nconfig = \"{}\"\n",
+            cfg_b.display(),
+            cfg_g.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::remove_file(&cfg_g).unwrap();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects","arguments":{"include_status":false}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{"include_status":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_projects","arguments":{"include_status":"yes"}}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 4);
+
+    // (a) Without the flag, and with it false: the plain list, no
+    // "status" key on any entry.
+    for i in [0, 1] {
+        assert_eq!(lines[i]["result"]["isError"], false);
+        let v = text(&lines, i);
+        let projects = v["projects"].as_array().expect("a projects array");
+        assert!(projects[0].get("status").is_none(), "{v:?}");
+        assert!(projects[1].get("status").is_none(), "{v:?}");
+    }
+
+    // (b) With the flag: the healthy entry gains its compact status and
+    // no "error" key.
+    assert_eq!(lines[2]["result"]["isError"], false);
+    let v = text(&lines, 2);
+    let projects = v["projects"].as_array().expect("a projects array");
+    assert_eq!(projects[0]["name"], "beta");
+    assert_eq!(projects[0]["status"]["factory"], "beta-factory");
+    assert_eq!(projects[0]["status"]["tickets"]["total"], 0);
+    assert_eq!(projects[0]["status"]["stages"], serde_json::json!({}));
+    assert_eq!(projects[0]["status"]["overdue"], serde_json::json!([]));
+    assert!(projects[0]["status"]["coverage_percent"].is_null());
+    assert!(projects[0].get("error").is_none(), "{v:?}");
+
+    // (c) The deleted config: status null and the reason, the call still
+    // succeeds, and the count covers both entries.
+    assert_eq!(v["counts"]["total"], 2);
+    assert_eq!(projects[1]["name"], "gamma");
+    assert!(projects[1]["status"].is_null());
+    assert_eq!(projects[1]["error"]["reason"], "config_unloadable");
+
+    // (d) A non-boolean include_status is a -32602, like other bad types.
+    assert_eq!(lines[3]["error"]["code"], -32602);
+    assert!(lines[3]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("include_status"));
+}
+
+#[test]
 fn f_mcp_get_config_project_argument() {
     let (_dir, cfg_a, _cfg_b, registry) = rig();
     let lines = mcp(
