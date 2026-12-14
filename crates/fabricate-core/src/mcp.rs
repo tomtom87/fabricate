@@ -9,6 +9,7 @@
 //! name checks) stay the single source of truth. No timers, no threads,
 //! no network sockets: stdio only (docs/RULES.md §1).
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 
 use serde_json::{json, Map, Value};
@@ -17,6 +18,7 @@ use crate::config::Config;
 use crate::control;
 use crate::inbox::Inbox;
 use crate::metrics;
+use crate::projects;
 
 /// The protocol version this server speaks.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -272,18 +274,18 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_config",
-        description: "The factory's configuration: workers, coders, gates/CI, System 1, webhook, plant manager and repo/paths, with no secret values (the same JSON as `fabricated config`).",
-        args: &[],
+        description: "The factory's configuration: workers, coders, gates/CI, System 1, webhook, plant manager and repo/paths, with no secret values (the same JSON as `fabricated config`); with `project`, the named registered project's config instead.",
+        args: &[Arg::str("project", false)],
     },
     Tool {
         name: "project_status",
-        description: "The project's status: version, repo, ticket counts, gate pass rate and everything waiting on a human (the same JSON as `fabricated project-status`).",
-        args: &[],
+        description: "The project's status: version, repo, ticket counts, gate pass rate and everything waiting on a human (the same JSON as `fabricated project-status`); with `project`, the named registered project's status instead.",
+        args: &[Arg::str("project", false)],
     },
     Tool {
         name: "code_graph",
-        description: "The managed repo's dependency graph at a chosen level: \"crate\" (the default) is the workspace crates as nodes with the dependencies between them as edges; \"module\" adds the crates' modules as nodes with their contains and uses edges (the same JSON as `fabricated graph [--modules]`).",
-        args: &[Arg::str("level", false)],
+        description: "The managed repo's dependency graph at a chosen level: \"crate\" (the default) is the workspace crates as nodes with the dependencies between them as edges; \"module\" adds the crates' modules as nodes with their contains and uses edges (the same JSON as `fabricated graph [--modules]`); with `project`, the named registered project's repo instead.",
+        args: &[Arg::str("level", false), Arg::str("project", false)],
     },
     Tool {
         name: "set_config",
@@ -315,6 +317,11 @@ static TOOLS: &[Tool] = &[
         name: "remove_plugin",
         description: "Remove one plugin or source from the registry in fabricate.toml by name, re-validating the file, writing atomically and auditing it as a config.changed event. dry_run validates without writing.",
         args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
+    },
+    Tool {
+        name: "list_projects",
+        description: "The registered projects of this install with their config paths and the selected one.",
+        args: &[],
     },
 ];
 
@@ -628,6 +635,21 @@ fn resources_read_response(
     }
 }
 
+/// The config a tool's optional `project` argument selects: absent, the
+/// server's own config (byte-for-byte unchanged); present, the named
+/// registered project's config, loaded and resolved the way the daemon
+/// loads it. An unknown project or an unloadable config is a tool error.
+fn project_config<'a>(cfg: &'a Config, project: Option<&str>) -> Result<Cow<'a, Config>, String> {
+    let Some(name) = project else {
+        return Ok(Cow::Borrowed(cfg));
+    };
+    let path = projects::registry_path_from_env()?;
+    let reg = projects::load(&path)?;
+    let cfg_path = projects::resolve(&reg, Some(name))?;
+    let cfg = Config::load_resolved(&cfg_path).map_err(|e| e.to_string())?;
+    Ok(Cow::Owned(cfg))
+}
+
 /// Run one validated tool. A runtime failure is a tool error (`isError`
 /// true), not a JSON-RPC error.
 fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, String> {
@@ -672,13 +694,23 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "get_ticket" => crate::ticket_view::detail(cfg, args["ticket"].as_str().unwrap()),
         "pm_decide" => control_call(cfg, &decide_command("decide", args, "note")),
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
-        "get_config" => Ok(crate::config_view::config_view(cfg)),
-        "project_status" => crate::project_view::project_status(cfg),
-        "code_graph" => match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
-            "crate" => Ok(crate::code_graph::code_graph(cfg)),
-            "module" => Ok(crate::code_graph::code_graph_modules(cfg)),
-            other => Err(format!("level must be one of crate, module (got {other})")),
-        },
+        "get_config" => {
+            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
+            Ok(crate::config_view::config_view(&cfg))
+        }
+        "project_status" => {
+            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
+            crate::project_view::project_status(&cfg)
+        }
+        "code_graph" => {
+            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
+            match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
+                "crate" => Ok(crate::code_graph::code_graph(&cfg)),
+                "module" => Ok(crate::code_graph::code_graph_modules(&cfg)),
+                other => Err(format!("level must be one of crate, module (got {other})")),
+            }
+        }
+        "list_projects" => projects::list_projects(&projects::registry_path_from_env()?),
         "set_config" => {
             let path = cfg
                 .source_path

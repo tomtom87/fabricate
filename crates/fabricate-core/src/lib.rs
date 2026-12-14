@@ -32,6 +32,7 @@ pub mod pm;
 pub mod probe;
 pub mod procinfo;
 pub mod project_view;
+pub mod projects;
 pub mod readiness;
 pub mod recipe;
 pub mod router;

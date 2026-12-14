@@ -1,0 +1,342 @@
+//! The multi-project registry (s31): a user-level registry file listing
+//! the projects `{name, config path}` one Fabricate install manages, plus
+//! the selected one. Edits (add, remove, use) go through one write
+//! pipeline that re-validates the whole file and writes atomically. No
+//! timers, no threads, no polling.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
+
+use crate::atomic;
+use crate::config::Config;
+
+/// One listed project: its name and the absolute path of its
+/// `fabricate.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub config: PathBuf,
+}
+
+/// The registry: the listed projects and, optionally, the selected one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Registry {
+    pub selected: Option<String>,
+    pub projects: Vec<ProjectEntry>,
+}
+
+/// The project name rule: 1-64 characters of `[a-z0-9._-]`, starting with
+/// a letter or digit.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    if name.len() > 64 {
+        return Err("must be at most 64 characters".to_owned());
+    }
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("must start with a letter or digit".to_owned());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("must be lowercase letters, digits, '.', '_' or '-'".to_owned());
+    }
+    Ok(())
+}
+
+/// The config path rule: non-empty, absolute, no control characters.
+fn validate_config(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        return Err("must not be empty".to_owned());
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err("must not contain control characters".to_owned());
+    }
+    if !Path::new(path).is_absolute() {
+        return Err("must be an absolute path".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRegistry {
+    #[serde(default)]
+    selected: Option<String>,
+    #[serde(default)]
+    projects: Vec<RawProject>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProject {
+    name: String,
+    config: String,
+}
+
+/// Parse and validate a registry file. This is the one validation place:
+/// unknown fields, bad or duplicate names, bad config paths and a
+/// `selected` naming no project are all refused here, each error naming
+/// the problem.
+pub fn parse(text: &str) -> Result<Registry, String> {
+    let raw: RawRegistry = toml::from_str(text).map_err(|e| format!("invalid registry: {e}"))?;
+    let mut seen = HashSet::new();
+    let mut projects = Vec::with_capacity(raw.projects.len());
+    for p in raw.projects {
+        validate_name(&p.name)
+            .map_err(|e| format!("project `{}` has an invalid name: {e}", p.name))?;
+        let config = validate_config(&p.config)
+            .map_err(|e| format!("project `{}` has an invalid config path: {e}", p.name))?;
+        if !seen.insert(p.name.clone()) {
+            return Err(format!("project `{}` is declared more than once", p.name));
+        }
+        projects.push(ProjectEntry {
+            name: p.name,
+            config,
+        });
+    }
+    let selected = raw.selected;
+    if let Some(s) = &selected {
+        if !projects.iter().any(|p| &p.name == s) {
+            return Err(format!("selected project `{s}` is not listed"));
+        }
+    }
+    Ok(Registry { selected, projects })
+}
+
+/// Load the registry at `path`: a missing file is an empty registry; an
+/// unreadable or invalid file is an error naming the path.
+pub fn load(path: &Path) -> Result<Registry, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+        Err(e) => return Err(format!("cannot read registry {}: {e}", path.display())),
+    };
+    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The one edit pipeline for the registry file: read it (a missing file
+/// is empty text), validate it with `parse`, apply `edit` to the
+/// toml_edit document (comments kept), re-validate the whole new text
+/// with `parse`, and — unless `dry_run` or nothing changed — create the
+/// parent directory and write atomically. Returns the registry before
+/// and after the edit and whether a write happened. Nothing is written
+/// when the new text would no longer load.
+fn edit_registry(
+    path: &Path,
+    dry_run: bool,
+    edit: impl FnOnce(&mut DocumentMut, &Registry) -> Result<(), String>,
+) -> Result<(Registry, Registry, bool), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read registry {}: {e}", path.display())),
+    };
+    let before = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: invalid registry: {e}", path.display()))?;
+    edit(&mut doc, &before)?;
+
+    let new_text = doc.to_string();
+    let after = parse(&new_text).map_err(|e| format!("registry would no longer load: {e}"))?;
+
+    let written = if dry_run || new_text == text {
+        false
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        atomic::write_bytes_atomic(path, new_text.as_bytes())
+            .map_err(|e| format!("cannot write registry {}: {e}", path.display()))?;
+        true
+    };
+    Ok((before, after, written))
+}
+
+/// Where the registry lives: `FABRICATE_PROJECTS` (non-empty) wins; else
+/// `XDG_CONFIG_HOME` (non-empty, absolute) + `fabricate/projects.toml`;
+/// else `HOME` + `.config/fabricate/projects.toml`.
+pub fn registry_path(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    if let Some(p) = env("FABRICATE_PROJECTS") {
+        if !p.is_empty() {
+            return Ok(PathBuf::from(p));
+        }
+    }
+    if let Some(x) = env("XDG_CONFIG_HOME") {
+        if !x.is_empty() && Path::new(&x).is_absolute() {
+            return Ok(Path::new(&x).join("fabricate/projects.toml"));
+        }
+    }
+    if let Some(h) = env("HOME") {
+        if !h.is_empty() && Path::new(&h).is_absolute() {
+            return Ok(Path::new(&h).join(".config/fabricate/projects.toml"));
+        }
+    }
+    Err("cannot locate the project registry (set FABRICATE_PROJECTS)".to_owned())
+}
+
+/// `registry_path` against the real environment.
+pub fn registry_path_from_env() -> Result<PathBuf, String> {
+    registry_path(&|k| std::env::var(k).ok())
+}
+
+/// The config path of the named project, or of the selected one when
+/// `project` is `None`.
+pub fn resolve(reg: &Registry, project: Option<&str>) -> Result<PathBuf, String> {
+    let name = match project {
+        Some(n) => n,
+        None => reg
+            .selected
+            .as_deref()
+            .ok_or_else(|| "no project selected".to_owned())?,
+    };
+    reg.projects
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.config.clone())
+        .ok_or_else(|| format!("unknown project {name}"))
+}
+
+/// The registry at `path` as one JSON object: the path, the selected
+/// name, each project (with whether its config file exists and whether it
+/// is the selected one) and the total count.
+pub fn list_projects(path: &Path) -> Result<Value, String> {
+    let reg = load(path)?;
+    let projects: Vec<Value> = reg
+        .projects
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "config": p.config.to_string_lossy(),
+                "selected": reg.selected.as_deref() == Some(p.name.as_str()),
+                "exists": p.config.is_file(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "registry": path.to_string_lossy(),
+        "selected": reg.selected,
+        "projects": projects,
+        "counts": { "total": projects.len() },
+    }))
+}
+
+/// Add a project to the registry at `path`: the name goes through
+/// `validate_name`, the config must be absolute and load through
+/// `Config::load_resolved`, and the name must not be listed yet. The
+/// entry is appended through the shared edit pipeline; the first project
+/// added to an empty registry also becomes the selected one.
+pub fn add_project(path: &Path, name: &str, config: &Path, dry_run: bool) -> Result<Value, String> {
+    validate_name(name).map_err(|e| format!("project `{name}` has an invalid name: {e}"))?;
+    if !config.is_absolute() {
+        return Err(format!(
+            "project {name}: config cannot be loaded: must be an absolute path"
+        ));
+    }
+    Config::load_resolved(config)
+        .map_err(|e| format!("project {name}: config cannot be loaded: {e}"))?;
+    let config_str = config.to_string_lossy().into_owned();
+    let (_, after, _) = edit_registry(path, dry_run, |doc, reg| {
+        if reg.projects.iter().any(|p| p.name == name) {
+            return Err(format!("project {name} already exists"));
+        }
+        if reg.projects.is_empty() {
+            doc.insert("selected", Item::Value(TomlValue::from(name)));
+        }
+        let mut table = Table::new();
+        table.insert("name", Item::Value(TomlValue::from(name)));
+        table.insert("config", Item::Value(TomlValue::from(config_str.as_str())));
+        if !doc.contains_key("projects") {
+            doc.insert("projects", Item::ArrayOfTables(ArrayOfTables::new()));
+        }
+        let aot = doc
+            .get_mut("projects")
+            .and_then(Item::as_array_of_tables_mut)
+            .ok_or_else(|| {
+                "registry would no longer load: `projects` is not an array of tables".to_owned()
+            })?;
+        aot.push(table);
+        Ok(())
+    })?;
+    Ok(json!({
+        "ok": true,
+        "action": "added",
+        "project": { "name": name, "config": config_str },
+        "selected": after.selected,
+        "dry_run": dry_run,
+    }))
+}
+
+/// Remove the project named `name` from the registry at `path`, through
+/// the shared edit pipeline: exactly that entry goes, every other entry
+/// and comment stays, and removing the selected project clears
+/// `selected`.
+pub fn remove_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, String> {
+    let (before, after, _) = edit_registry(path, dry_run, |doc, reg| {
+        let pos = reg
+            .projects
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| format!("unknown project {name}"))?;
+        let aot = doc
+            .get_mut("projects")
+            .and_then(Item::as_array_of_tables_mut)
+            .ok_or_else(|| {
+                "registry would no longer load: `projects` is not an array of tables".to_owned()
+            })?;
+        aot.remove(pos);
+        if reg.selected.as_deref() == Some(name) {
+            doc.remove("selected");
+        }
+        Ok(())
+    })?;
+    let removed = before
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .expect("the edit found the project");
+    Ok(json!({
+        "ok": true,
+        "action": "removed",
+        "project": { "name": removed.name, "config": removed.config.to_string_lossy() },
+        "selected": after.selected,
+        "dry_run": dry_run,
+    }))
+}
+
+/// Select the project named `name` in the registry at `path`, through
+/// the shared edit pipeline.
+pub fn use_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, String> {
+    let (before, _, _) = edit_registry(path, dry_run, |doc, reg| {
+        if !reg.projects.iter().any(|p| p.name == name) {
+            return Err(format!("unknown project {name}"));
+        }
+        doc.insert("selected", Item::Value(TomlValue::from(name)));
+        Ok(())
+    })?;
+    let entry = before
+        .projects
+        .iter()
+        .find(|p| p.name == name)
+        .expect("the edit found the project");
+    Ok(json!({
+        "ok": true,
+        "action": "selected",
+        "project": { "name": entry.name, "config": entry.config.to_string_lossy() },
+        "selected": name,
+        "dry_run": dry_run,
+    }))
+}

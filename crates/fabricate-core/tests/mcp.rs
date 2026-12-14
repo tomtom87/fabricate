@@ -189,26 +189,47 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "set_config",
             "list_plugins",
             "add_plugin",
-            "remove_plugin"
+            "remove_plugin",
+            "list_projects"
         ]
     );
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object");
     }
     let by_name = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap();
-    // The two executive views take no arguments; the code graph takes
-    // only the optional level.
+    // The project-aware tools take only the optional project; the code
+    // graph also the optional level; list_projects takes nothing.
     for n in ["get_config", "project_status"] {
         assert!(by_name(n)["inputSchema"].get("required").is_none(), "{n}");
-        assert_eq!(by_name(n)["inputSchema"]["properties"], json!({}), "{n}");
+        assert_eq!(
+            by_name(n)["inputSchema"]["properties"],
+            json!({ "project": { "type": "string" } }),
+            "{n}"
+        );
     }
     assert!(by_name("code_graph")["inputSchema"]
         .get("required")
         .is_none());
     assert_eq!(
         by_name("code_graph")["inputSchema"]["properties"],
-        json!({ "level": { "type": "string" } })
+        json!({ "level": { "type": "string" }, "project": { "type": "string" } })
     );
+    assert!(by_name("list_projects")["inputSchema"]
+        .get("required")
+        .is_none());
+    assert_eq!(
+        by_name("list_projects")["inputSchema"]["properties"],
+        json!({})
+    );
+    // The project argument exists on exactly the three project-aware tools.
+    for t in tools {
+        let has_project = t["inputSchema"]["properties"].get("project").is_some();
+        let expected = matches!(
+            t["name"].as_str(),
+            Some("get_config" | "project_status" | "code_graph")
+        );
+        assert_eq!(has_project, expected, "{}", t["name"]);
+    }
     assert_eq!(
         by_name("emit_event")["inputSchema"]["required"],
         json!(["kind"])
@@ -1069,6 +1090,44 @@ fn code_graph_tool_level_argument() {
         .as_str()
         .unwrap();
     assert!(desc.contains("level"), "{desc}");
+}
+
+#[test]
+fn project_argument_and_list_projects_tool() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // list_projects reads the install's registry (this test does not
+    // touch the environment): the shape, with the projects as an array
+    // and the count matching. A missing registry file is an empty list.
+    let r = call(&cfg, &status, "1", "list_projects", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(v.get("registry").is_some());
+    assert!(v.get("selected").is_some());
+    let projects = v["projects"].as_array().expect("a projects array");
+    assert_eq!(v["counts"]["total"], projects.len() as u64);
+
+    // A project name that is not registered is a tool error for all
+    // three project-aware tools.
+    for n in ["get_config", "project_status", "code_graph"] {
+        let r = call(
+            &cfg,
+            &status,
+            "2",
+            n,
+            r#"{"project":"no-such-project-xyz"}"#,
+        );
+        assert_eq!(r["result"]["isError"], true, "{n}");
+    }
+
+    // The project argument must be a string: a number is invalid params,
+    // the way every other bad argument behaves.
+    for n in ["get_config", "project_status", "code_graph"] {
+        let r = call(&cfg, &status, "3", n, r#"{"project":42}"#);
+        assert_eq!(r["error"]["code"], -32602, "{n}");
+    }
 }
 
 #[test]

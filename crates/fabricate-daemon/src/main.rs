@@ -156,7 +156,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -171,11 +171,13 @@ fn main() -> ExitCode {
 
 fn real_main(args: &[String]) -> Res<()> {
     let mut config: Option<PathBuf> = None;
+    let mut project: Option<String> = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(it.next().ok_or(USAGE)?.into()),
+            "--project" => project = Some(it.next().ok_or(USAGE)?.into()),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -188,11 +190,18 @@ fn real_main(args: &[String]) -> Res<()> {
         print!("{}", fabricate_core::pm::DEFAULT_TEMPLATE);
         return Ok(());
     }
+    if cmd == "projects" {
+        // The project registry needs no factory config: handled first.
+        if project.is_some() {
+            return Err(USAGE.into());
+        }
+        return projects_cmd(tail);
+    }
     if cmd == "recipe" {
         // A recipe needs no factory config of your own: handled first.
         return recipe(tail, config.as_deref());
     }
-    let config = config.unwrap_or_else(|| PathBuf::from("fabricate.toml"));
+    let config = choose_config_path(config, project.as_deref())?;
     let cfg = load_config(&config)?;
     match cmd.as_str() {
         "emit" => emit(&cfg, tail),
@@ -228,6 +237,112 @@ fn real_main(args: &[String]) -> Res<()> {
 /// are relative to the config file.
 fn load_config(path: &Path) -> Res<Config> {
     Ok(Config::load_resolved(path)?)
+}
+
+/// The config path for this run: `--config` wins, then `--project`, then
+/// `./fabricate.toml` (when it exists), then the selected project; when
+/// nothing applies, `./fabricate.toml` anyway, so the old load error stands.
+fn choose_config(
+    config: Option<PathBuf>,
+    project: Option<&str>,
+    default_exists: bool,
+    reg: &fabricate_core::projects::Registry,
+) -> Result<PathBuf, String> {
+    match (config, project) {
+        (Some(_), Some(_)) => Err("use either --config or --project".to_owned()),
+        (Some(c), None) => Ok(c),
+        (None, Some(name)) => fabricate_core::projects::resolve(reg, Some(name)),
+        (None, None) if default_exists => Ok(PathBuf::from("fabricate.toml")),
+        (None, None) => match reg.selected {
+            Some(_) => fabricate_core::projects::resolve(reg, None),
+            None => Ok(PathBuf::from("fabricate.toml")),
+        },
+    }
+}
+
+/// `choose_config` against the real registry: it is consulted only when it
+/// can decide — a `--project`, or no local `fabricate.toml` — so a missing
+/// or unreadable registry never changes the old behaviour.
+fn choose_config_path(config: Option<PathBuf>, project: Option<&str>) -> Res<PathBuf> {
+    let default_exists = Path::new("fabricate.toml").exists();
+    let reg = if project.is_some() || !default_exists {
+        match fabricate_core::projects::registry_path_from_env() {
+            Ok(p) => fabricate_core::projects::load(&p)?,
+            Err(_) => fabricate_core::projects::Registry::default(),
+        }
+    } else {
+        fabricate_core::projects::Registry::default()
+    };
+    Ok(choose_config(config, project, default_exists, &reg)?)
+}
+
+/// The project registry (s31): `projects [list | add <name> <config>
+/// [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]]`.
+/// Needs no factory config; the registry path is `FABRICATE_PROJECTS`
+/// (else the XDG/HOME default).
+fn projects_cmd(args: &[String]) -> Res<()> {
+    use fabricate_core::projects;
+    let usage = "usage: fabricated projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]]";
+    let path = projects::registry_path_from_env()?;
+    let (sub, rest) = match args.split_first() {
+        None => return print(&projects::list_projects(&path)?),
+        Some((sub, rest)) => (sub, rest),
+    };
+    match sub.as_str() {
+        "list" => {
+            if !rest.is_empty() {
+                return Err(usage.into());
+            }
+            print(&projects::list_projects(&path)?)
+        }
+        "add" => {
+            let [name, config, flags @ ..] = rest else {
+                return Err(usage.into());
+            };
+            // A relative config joins with the current directory; nothing
+            // is canonicalized.
+            let config = if Path::new(config).is_absolute() {
+                PathBuf::from(config)
+            } else {
+                std::env::current_dir()?.join(config)
+            };
+            print(&projects::add_project(
+                &path,
+                name,
+                &config,
+                dry_run_flag(flags)?,
+            )?)
+        }
+        "remove" => {
+            let [name, flags @ ..] = rest else {
+                return Err(usage.into());
+            };
+            print(&projects::remove_project(
+                &path,
+                name,
+                dry_run_flag(flags)?,
+            )?)
+        }
+        "use" => {
+            let [name, flags @ ..] = rest else {
+                return Err(usage.into());
+            };
+            print(&projects::use_project(&path, name, dry_run_flag(flags)?)?)
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+/// The only flag the `projects` subcommands take: `--dry-run`.
+fn dry_run_flag(flags: &[String]) -> Res<bool> {
+    let mut dry_run = false;
+    for f in flags {
+        if f != "--dry-run" {
+            return Err(USAGE.into());
+        }
+        dry_run = true;
+    }
+    Ok(dry_run)
 }
 
 fn print(v: &Value) -> Res<()> {
@@ -1324,4 +1439,69 @@ fn run(cfg: &Config) -> Res<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_config;
+    use fabricate_core::projects::{ProjectEntry, Registry};
+    use std::path::PathBuf;
+
+    fn reg(selected: Option<&str>) -> Registry {
+        Registry {
+            selected: selected.map(str::to_owned),
+            projects: vec![
+                ProjectEntry {
+                    name: "alpha".to_owned(),
+                    config: PathBuf::from("/a/fabricate.toml"),
+                },
+                ProjectEntry {
+                    name: "beta".to_owned(),
+                    config: PathBuf::from("/b/fabricate.toml"),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn f_choose_config_precedence() {
+        // Both flags are refused; `--config` alone wins.
+        assert_eq!(
+            choose_config(
+                Some(PathBuf::from("x.toml")),
+                Some("beta"),
+                false,
+                &reg(None)
+            ),
+            Err("use either --config or --project".to_owned())
+        );
+        assert_eq!(
+            choose_config(Some(PathBuf::from("x.toml")), None, false, &reg(None)),
+            Ok(PathBuf::from("x.toml"))
+        );
+        // `--project` resolves against the registry.
+        assert_eq!(
+            choose_config(None, Some("beta"), false, &reg(None)),
+            Ok(PathBuf::from("/b/fabricate.toml"))
+        );
+        assert_eq!(
+            choose_config(None, Some("nope"), false, &reg(None)),
+            Err("unknown project nope".to_owned())
+        );
+        // A local fabricate.toml wins over the selected project.
+        assert_eq!(
+            choose_config(None, None, true, &reg(Some("beta"))),
+            Ok(PathBuf::from("fabricate.toml"))
+        );
+        // Without it, the selected project's config is used.
+        assert_eq!(
+            choose_config(None, None, false, &reg(Some("beta"))),
+            Ok(PathBuf::from("/b/fabricate.toml"))
+        );
+        // And with neither, the old load error stands.
+        assert_eq!(
+            choose_config(None, None, false, &reg(None)),
+            Ok(PathBuf::from("fabricate.toml"))
+        );
+    }
 }

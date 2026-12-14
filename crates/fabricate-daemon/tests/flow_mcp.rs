@@ -4,12 +4,6 @@
 
 mod common;
 
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
-
 use common::*;
 
 const CONFIG: &str = r#"
@@ -26,57 +20,12 @@ kind = "demo.hello"
 lane = "operator"
 "#;
 
-/// Run `fabricated mcp` with the given stdin lines and return the parsed
-/// stdout lines. Dropping stdin closes it: the server must exit 0 at EOF.
-/// A server that has not finished after 30s is killed, the way `run_raw`
-/// bounds a command that must not block.
-fn mcp(cfg: &Path, input: &[&str]) -> Vec<serde_json::Value> {
-    let mut child = Command::new(BIN)
-        .arg("--config")
-        .arg(cfg)
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn fabricated mcp");
-    {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        for line in input {
-            stdin.write_all(line.as_bytes()).expect("write to stdin");
-            stdin.write_all(b"\n").expect("write to stdin");
-        }
-        stdin.flush().expect("flush stdin");
-    }
-    let (tx, rx) = mpsc::channel();
-    let pid = child.id();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    let out = match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(out) => out.expect("wait for the server"),
-        Err(_) => {
-            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-            panic!("fabricated mcp blocked for 30s");
-        }
-    };
-    assert!(
-        out.status.success(),
-        "fabricated mcp failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .expect("stdout is utf-8")
-        .lines()
-        .map(json)
-        .collect()
-}
-
 #[test]
 fn f_mcp_initialize_list_and_status() {
     let (_dir, cfg) = common::factory(CONFIG);
     let lines = mcp(
         &cfg,
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
@@ -113,7 +62,8 @@ fn f_mcp_initialize_list_and_status() {
             "set_config",
             "list_plugins",
             "add_plugin",
-            "remove_plugin"
+            "remove_plugin",
+            "list_projects"
         ]
     );
 
@@ -131,6 +81,7 @@ fn f_mcp_emits_over_the_running_control_socket() {
 
     let lines = mcp(
         &cfg,
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"emit_event","arguments":{"kind":"demo.hello"}}}"#,
         ],
@@ -149,6 +100,7 @@ fn f_mcp_without_control_socket_is_a_tool_error() {
     let (_dir, cfg) = common::factory(CONFIG);
     let lines = mcp(
         &cfg,
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_ticket","arguments":{"ticket":"T-1"}}}"#,
         ],
@@ -169,6 +121,7 @@ fn f_mcp_lists_tickets_and_reads_resources() {
 
     let lines = mcp(
         &cfg,
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tickets"}}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
@@ -218,6 +171,7 @@ fn f_mcp_resolve_gate_without_control_is_a_tool_error() {
     let (_dir, cfg) = common::factory(CONFIG);
     let lines = mcp(
         &cfg,
+        &[],
         &[
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"resolve_gate","arguments":{"ticket":"T-1","decision":"pass"}}}"#,
         ],
@@ -243,6 +197,7 @@ fn f_graph_cli_matches_the_mcp_code_graph() {
     // It is exactly the text the MCP `code_graph` tool returns.
     let lines = mcp(
         &cfg,
+        &[],
         &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_graph"}}"#],
     );
     assert_eq!(lines.len(), 1);
@@ -258,45 +213,6 @@ fn f_graph_rejects_extra_args_with_usage() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("usage:"), "{stderr}");
-}
-
-/// A Rust workspace at `dir/checkout`: crate alpha depends on crate beta,
-/// and alpha has one file module, so the module graph has work to do.
-fn rust_workspace(dir: &Path) {
-    let co = dir.join("checkout");
-    std::fs::create_dir_all(co.join("alpha/src")).unwrap();
-    std::fs::create_dir_all(co.join("beta/src")).unwrap();
-    std::fs::write(
-        co.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        co.join("alpha/Cargo.toml"),
-        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [dependencies]\nbeta = { path = \"../beta\" }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        co.join("alpha/src/lib.rs"),
-        "pub mod beta;\n\npub fn f() -> u32 {\n    beta::g() + 1\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        co.join("alpha/src/beta.rs"),
-        "pub fn g() -> u32 {\n    1\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        co.join("beta/Cargo.toml"),
-        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        co.join("beta/src/lib.rs"),
-        "pub fn h() -> u32 {\n    2\n}\n",
-    )
-    .unwrap();
 }
 
 #[test]

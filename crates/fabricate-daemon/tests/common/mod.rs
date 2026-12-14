@@ -1,7 +1,7 @@
 //! Shared helpers for flow scenarios that drive the real `fabricated`.
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -31,13 +31,19 @@ pub fn run(cfg: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Run `fabricated` to completion, whatever the exit status. A command that
+/// Spawn `fabricated` with the given args, working directory and extra
+/// environment, and wait for it, whatever the exit status. A command that
 /// has not finished after 30s is killed and the test fails: that bound is a
 /// harness watchdog (it catches a command that blocks when it must not).
-pub fn run_raw(cfg: &Path, args: &[&str]) -> Output {
-    let child = Command::new(BIN)
-        .arg("--config")
-        .arg(cfg)
+fn spawn_wait(cwd: Option<&Path>, env: &[(&str, &Path)], args: &[&str]) -> Output {
+    let mut cmd = Command::new(BIN);
+    if let Some(c) = cwd {
+        cmd.current_dir(c);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,6 +61,106 @@ pub fn run_raw(cfg: &Path, args: &[&str]) -> Output {
             panic!("fabricated {args:?} blocked for 30s");
         }
     }
+}
+
+/// Run `fabricated` to completion, whatever the exit status.
+pub fn run_raw(cfg: &Path, args: &[&str]) -> Output {
+    let mut all: Vec<&str> = vec!["--config", cfg.to_str().unwrap()];
+    all.extend_from_slice(args);
+    spawn_wait(None, &[], &all)
+}
+
+/// Run `fabricated` from `cwd` with `FABRICATE_PROJECTS` set to `registry`,
+/// whatever the exit status (the s31b project-registry scenarios).
+pub fn run_projects(cwd: &Path, registry: &Path, args: &[&str]) -> Output {
+    spawn_wait(Some(cwd), &[("FABRICATE_PROJECTS", registry)], args)
+}
+
+/// Run `fabricated mcp` with the given stdin lines and extra environment
+/// and return the parsed stdout lines. Dropping stdin closes it: the
+/// server must exit 0 at EOF. A server that has not finished after 30s is
+/// killed, the way `run_raw` bounds a command that must not block.
+pub fn mcp(cfg: &Path, env: &[(&str, &Path)], input: &[&str]) -> Vec<serde_json::Value> {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--config");
+    cmd.arg(cfg);
+    cmd.arg("mcp");
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn fabricated mcp");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        for line in input {
+            stdin.write_all(line.as_bytes()).expect("write to stdin");
+            stdin.write_all(b"\n").expect("write to stdin");
+        }
+        stdin.flush().expect("flush stdin");
+    }
+    let (tx, rx) = mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(out) => out.expect("wait for the server"),
+        Err(_) => {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            panic!("fabricated mcp blocked for 30s");
+        }
+    };
+    assert!(
+        out.status.success(),
+        "fabricated mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("stdout is utf-8")
+        .lines()
+        .map(json)
+        .collect()
+}
+
+/// A Rust workspace at `dir/checkout`: crate alpha depends on crate beta,
+/// and alpha has one file module, so the module graph has work to do.
+pub fn rust_workspace(dir: &Path) {
+    let co = dir.join("checkout");
+    std::fs::create_dir_all(co.join("alpha/src")).unwrap();
+    std::fs::create_dir_all(co.join("beta/src")).unwrap();
+    std::fs::write(
+        co.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nbeta = { path = \"../beta\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/src/lib.rs"),
+        "pub mod beta;\n\npub fn f() -> u32 {\n    beta::g() + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("alpha/src/beta.rs"),
+        "pub fn g() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        co.join("beta/src/lib.rs"),
+        "pub fn h() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
 }
 
 pub fn emit(cfg: &Path, kind: &str) -> String {
