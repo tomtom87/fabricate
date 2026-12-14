@@ -623,13 +623,16 @@ fn call_response(cfg: &Config, status: StatusFn, id: Value, params: Option<&Valu
                 "isError": false,
             }),
         ),
-        Err(e) => result_response(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": e }],
+        Err(e) => {
+            let mut result = json!({
+                "content": [{ "type": "text", "text": e.message }],
                 "isError": true,
-            }),
-        ),
+            });
+            if let Some(d) = e.data {
+                result["data"] = d;
+            }
+            result_response(id, result)
+        }
     }
 }
 
@@ -663,7 +666,7 @@ fn resources_read_response(
                 id,
                 -32602,
                 format!("Invalid params: {detail}"),
-                Some(json!({ "uri": uri })),
+                Some(project_error_data(Some(uri), "bad_query", None)),
             )
         }
     };
@@ -678,14 +681,18 @@ fn resources_read_response(
             )
         }
     };
-    let cfg = match project_config(cfg, project) {
+    let cfg = match project_config(cfg, project.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             return error_response_data(
                 id,
                 -32602,
-                format!("Invalid params: {e}"),
-                Some(json!({ "uri": uri })),
+                format!("Invalid params: {}", e.message),
+                Some(project_error_data(
+                    Some(uri),
+                    e.reason.unwrap_or("config_unloadable"),
+                    e.project.as_deref().or(project.as_deref()),
+                )),
             )
         }
     };
@@ -708,19 +715,20 @@ fn resources_read_response(
                 }],
             }),
         ),
-        Err(e) => error_response(id, -32603, format!("Internal error: {e}")),
+        Err(e) => error_response(id, -32603, format!("Internal error: {}", e.message)),
     }
 }
 
 /// Split a resource uri at the first `?`: the base uri (looked up in the
-/// table) and the optional project name. The query may contain only one
-/// key, `project`, with a non-empty value; no percent-decoding is needed,
-/// project names are `[a-z0-9-_]` by `projects::validate_name`.
-fn split_resource_uri(uri: &str) -> Result<(&str, Option<&str>), String> {
+/// table) and the optional, percent-decoded project name. The query may
+/// contain only one key, `project`, with a non-empty value that must be
+/// valid percent-encoding; project names are `[a-z0-9-_]` by
+/// `projects::validate_name`.
+fn split_resource_uri(uri: &str) -> Result<(&str, Option<String>), String> {
     let Some((base, query)) = uri.split_once('?') else {
         return Ok((uri, None));
     };
-    let mut project: Option<&str> = None;
+    let mut project: Option<String> = None;
     for pair in query.split('&') {
         let (key, value) = pair
             .split_once('=')
@@ -736,23 +744,137 @@ fn split_resource_uri(uri: &str) -> Result<(&str, Option<&str>), String> {
         if project.is_some() {
             return Err("the `project` query key is repeated".to_owned());
         }
-        project = Some(value);
+        let decoded = percent_decode(value)
+            .ok_or_else(|| "the project query value is not valid percent-encoding".to_owned())?;
+        project = Some(decoded);
     }
     Ok((base, project))
+}
+
+/// Percent-decode one query value: `%HH` (two hex digits, either case)
+/// becomes that byte, every other byte is copied, and `+` stays a
+/// literal plus. `None` when the encoding is malformed (a trailing `%`,
+/// one hex digit, a non-hex digit) or the decoded bytes are not valid
+/// UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(bytes.get(i + 1)?)?;
+            let lo = hex_val(bytes.get(i + 2)?)?;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The value of one hex digit, in either case.
+fn hex_val(b: &u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// One tool failure: the message is the tool error text and `data` the
+/// optional machine-readable detail (the project errors'
+/// [`project_error_data`]).
+struct ToolError {
+    message: String,
+    data: Option<Value>,
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            data: None,
+        }
+    }
+}
+
+/// A project-selection failure: the message is the tool error text,
+/// `reason` names the failure class ("unknown_project" or
+/// "config_unloadable") and `project` the requested name, when known.
+pub struct ProjectError {
+    pub message: String,
+    pub reason: Option<&'static str>,
+    pub project: Option<String>,
+}
+
+impl From<String> for ProjectError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            reason: None,
+            project: None,
+        }
+    }
+}
+
+/// The shared `data` object of the project-related -32602 errors of
+/// `resources/read`: the requested uri (when known), the reason
+/// ("unknown_project", "config_unloadable" or "bad_query") and the
+/// requested project name (when known).
+fn project_error_data(uri: Option<&str>, reason: &str, project: Option<&str>) -> Value {
+    let mut data = json!({ "reason": reason });
+    if let Some(u) = uri {
+        data["uri"] = json!(u);
+    }
+    if let Some(p) = project {
+        data["project"] = json!(p);
+    }
+    data
+}
+
+/// A project-selection failure as a tool error: the same message text and
+/// the shared [`project_error_data`] (no uri, the tools carry none).
+fn project_tool_error(e: ProjectError) -> ToolError {
+    ToolError {
+        message: e.message,
+        data: Some(project_error_data(
+            None,
+            e.reason.unwrap_or("config_unloadable"),
+            e.project.as_deref(),
+        )),
+    }
 }
 
 /// The config a tool's optional `project` argument selects: absent, the
 /// server's own config (byte-for-byte unchanged); present, the named
 /// registered project's config, loaded and resolved the way the daemon
 /// loads it. An unknown project or an unloadable config is a tool error.
-fn project_config<'a>(cfg: &'a Config, project: Option<&str>) -> Result<Cow<'a, Config>, String> {
+fn project_config<'a>(
+    cfg: &'a Config,
+    project: Option<&str>,
+) -> Result<Cow<'a, Config>, ProjectError> {
     let Some(name) = project else {
         return Ok(Cow::Borrowed(cfg));
     };
-    let path = projects::registry_path_from_env()?;
-    let reg = projects::load(&path)?;
-    let cfg_path = projects::resolve(&reg, Some(name))?;
-    let cfg = Config::load_resolved(&cfg_path).map_err(|e| e.to_string())?;
+    let unloadable = |message: String| ProjectError {
+        message,
+        reason: Some("config_unloadable"),
+        project: Some(name.to_owned()),
+    };
+    let path = projects::registry_path_from_env().map_err(unloadable)?;
+    let reg = projects::load(&path).map_err(unloadable)?;
+    let cfg_path = projects::resolve_checked(&reg, Some(name)).map_err(|e| match e {
+        projects::ResolveError::Unknown(m) => ProjectError {
+            message: m,
+            reason: Some("unknown_project"),
+            project: Some(name.to_owned()),
+        },
+        projects::ResolveError::Other(m) => unloadable(m),
+    })?;
+    let cfg = Config::load_resolved(&cfg_path).map_err(|e| unloadable(e.to_string()))?;
     Ok(Cow::Owned(cfg))
 }
 
@@ -769,7 +891,26 @@ fn registry_and_dry_run(args: &Value) -> Result<(PathBuf, bool), String> {
 
 /// Run one validated tool. A runtime failure is a tool error (`isError`
 /// true), not a JSON-RPC error.
-fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, String> {
+fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, ToolError> {
+    // The project-aware tools run against the named project's config
+    // instead of the server's own; the other tools never take `project`.
+    let cfg: Cow<'_, Config> = match tool.name {
+        "get_config" | "project_status" | "code_graph" => {
+            project_config(cfg, args.get("project").and_then(Value::as_str))
+                .map_err(project_tool_error)?
+        }
+        _ => Cow::Borrowed(cfg),
+    };
+    run_tool_inner(&cfg, status, tool, args).map_err(ToolError::from)
+}
+
+/// The tool table's dispatch, on the resolved config.
+fn run_tool_inner(
+    cfg: &Config,
+    status: StatusFn,
+    tool: &Tool,
+    args: &Value,
+) -> Result<Value, String> {
     match tool.name {
         "factory_status" => status(cfg),
         "get_metrics" => {
@@ -811,22 +952,13 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         "get_ticket" => crate::ticket_view::detail(cfg, args["ticket"].as_str().unwrap()),
         "pm_decide" => control_call(cfg, &decide_command("decide", args, "note")),
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
-        "get_config" => {
-            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
-            Ok(crate::config_view::config_view(&cfg))
-        }
-        "project_status" => {
-            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
-            crate::project_view::project_status(&cfg)
-        }
-        "code_graph" => {
-            let cfg = project_config(cfg, args.get("project").and_then(Value::as_str))?;
-            match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
-                "crate" => Ok(crate::code_graph::code_graph(&cfg)),
-                "module" => Ok(crate::code_graph::code_graph_modules(&cfg)),
-                other => Err(format!("level must be one of crate, module (got {other})")),
-            }
-        }
+        "get_config" => Ok(crate::config_view::config_view(cfg)),
+        "project_status" => crate::project_view::project_status(cfg),
+        "code_graph" => match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
+            "crate" => Ok(crate::code_graph::code_graph(cfg)),
+            "module" => Ok(crate::code_graph::code_graph_modules(cfg)),
+            other => Err(format!("level must be one of crate, module (got {other})")),
+        },
         "list_projects" => projects::list_projects(&projects::registry_path_from_env()?),
         "add_project" => {
             let (path, dry_run) = registry_and_dry_run(args)?;

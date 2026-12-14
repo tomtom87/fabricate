@@ -197,6 +197,46 @@ fn resolve_picks_the_named_or_selected_project() {
 }
 
 #[test]
+fn resolve_checked_distinguishes_unknown_from_other() {
+    let reg = Registry {
+        selected: Some("beta".to_owned()),
+        projects: vec![
+            entry("alpha", "/opt/alpha/fabricate.toml"),
+            entry("beta", "/opt/beta/fabricate.toml"),
+        ],
+    };
+    assert_eq!(
+        projects::resolve_checked(&reg, Some("alpha")).unwrap(),
+        PathBuf::from("/opt/alpha/fabricate.toml")
+    );
+    assert_eq!(
+        projects::resolve_checked(&reg, None).unwrap(),
+        PathBuf::from("/opt/beta/fabricate.toml")
+    );
+    let err = projects::resolve_checked(&reg, Some("gamma")).unwrap_err();
+    assert!(
+        matches!(&err, projects::ResolveError::Unknown(m) if m.contains("gamma")),
+        "an unregistered name is Unknown: {err:?}"
+    );
+    let none = Registry {
+        selected: None,
+        projects: reg.projects.clone(),
+    };
+    assert!(
+        matches!(
+            projects::resolve_checked(&none, None).unwrap_err(),
+            projects::ResolveError::Unknown(_)
+        ),
+        "no selection is Unknown"
+    );
+    // `resolve` stays a thin wrapper with the same messages.
+    assert_eq!(
+        projects::resolve(&reg, Some("gamma")).unwrap_err(),
+        "unknown project gamma"
+    );
+}
+
+#[test]
 fn list_projects_reports_shape_and_existence() {
     let dir = tempdir().unwrap();
     let real = dir.path().join("alpha/fabricate.toml");

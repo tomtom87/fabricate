@@ -1028,6 +1028,11 @@ fn resources_accept_an_optional_project_query() {
         assert!(message.contains("Invalid params"), "{uri}: {message}");
         assert!(message.contains("no-such-project-xyz"), "{uri}: {message}");
         assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+        assert_eq!(r["error"]["data"]["reason"], "unknown_project", "{uri}");
+        assert_eq!(
+            r["error"]["data"]["project"], "no-such-project-xyz",
+            "{uri}"
+        );
     }
 
     // A malformed query (unknown key, empty value, repeated key) is
@@ -1047,6 +1052,7 @@ fn resources_accept_an_optional_project_query() {
         .expect("answered");
         assert_eq!(r["error"]["code"], -32602, "{uri}");
         assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+        assert_eq!(r["error"]["data"]["reason"], "bad_query", "{uri}");
     }
 
     // An unknown base uri with a query is the same "Resource not found",
@@ -1063,6 +1069,10 @@ fn resources_accept_an_optional_project_query() {
         .unwrap()
         .contains("Resource not found"));
     assert_eq!(r["error"]["data"]["uri"], "fabricate://nope?project=x");
+    assert!(
+        r["error"]["data"].get("reason").is_none(),
+        "an unknown base uri carries no reason"
+    );
 
     // Reads without a query are unchanged: the state resource is the
     // factory_status tool, the config resource the get_config tool.
@@ -1090,6 +1100,58 @@ fn resources_accept_an_optional_project_query() {
         r["result"]["contents"][0]["text"],
         tool["result"]["content"][0]["text"]
     );
+}
+
+#[test]
+fn percent_encoded_project_query_is_decoded() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    // A percent-encoded project name is decoded before lookup: an
+    // unregistered decoded name is -32602 naming the decoded project,
+    // with the full uri in data.
+    for uri in [
+        "fabricate://state?project=no%2Dsuch%2Dproject%2Dxyz",
+        "fabricate://state?project=no%2dsuch%2dproject%2dxyz",
+    ] {
+        let r = rpc(
+            &cfg,
+            &status,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+            ),
+        )
+        .expect("answered");
+        assert_eq!(r["error"]["code"], -32602, "{uri}");
+        assert_eq!(r["error"]["data"]["reason"], "unknown_project", "{uri}");
+        assert_eq!(
+            r["error"]["data"]["project"], "no-such-project-xyz",
+            "{uri}"
+        );
+        assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+    }
+
+    // A malformed encoding (trailing %, one hex digit, non-hex digit,
+    // invalid UTF-8) is -32602 with the full uri in data.
+    for uri in [
+        "fabricate://state?project=%",
+        "fabricate://state?project=%2",
+        "fabricate://state?project=%ZZ",
+        "fabricate://state?project=a%2",
+        "fabricate://state?project=%FF",
+    ] {
+        let r = rpc(
+            &cfg,
+            &status,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+            ),
+        )
+        .expect("answered");
+        assert_eq!(r["error"]["code"], -32602, "{uri}");
+        assert_eq!(r["error"]["data"]["reason"], "bad_query", "{uri}");
+        assert_eq!(r["error"]["data"]["uri"], uri, "{uri}");
+    }
 }
 
 #[test]

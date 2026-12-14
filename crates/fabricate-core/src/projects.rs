@@ -194,21 +194,47 @@ pub fn registry_path_from_env() -> Result<PathBuf, String> {
     registry_path(&|k| std::env::var(k).ok())
 }
 
+/// The typed failure of [`resolve_checked`]: `Unknown` when the name is
+/// not registered (or nothing is selected), `Other` for any other
+/// failure (e.g. a registry that will not load).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    Unknown(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolveError::Unknown(m) | ResolveError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
 /// The config path of the named project, or of the selected one when
-/// `project` is `None`.
-pub fn resolve(reg: &Registry, project: Option<&str>) -> Result<PathBuf, String> {
+/// `project` is `None`, with the typed error: an unregistered name (or
+/// no selection) is `Unknown`, anything else `Other`.
+pub fn resolve_checked(reg: &Registry, project: Option<&str>) -> Result<PathBuf, ResolveError> {
     let name = match project {
         Some(n) => n,
         None => reg
             .selected
             .as_deref()
-            .ok_or_else(|| "no project selected".to_owned())?,
+            .ok_or_else(|| ResolveError::Unknown("no project selected".to_owned()))?,
     };
     reg.projects
         .iter()
         .find(|p| p.name == name)
         .map(|p| p.config.clone())
-        .ok_or_else(|| format!("unknown project {name}"))
+        .ok_or_else(|| ResolveError::Unknown(format!("unknown project {name}")))
+}
+
+/// The config path of the named project, or of the selected one when
+/// `project` is `None`.
+pub fn resolve(reg: &Registry, project: Option<&str>) -> Result<PathBuf, String> {
+    resolve_checked(reg, project).map_err(|e| e.to_string())
 }
 
 /// The registry at `path` as one JSON object: the path, the selected

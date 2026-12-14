@@ -98,9 +98,11 @@ fn f_mcp_get_config_project_argument() {
     );
     assert_eq!(lines.len(), 2);
 
-    // With project beta: beta's factory name, not the server's own.
+    // With project beta: beta's factory name, not the server's own, and
+    // a successful result carries no `data`.
     assert_eq!(lines[0]["result"]["isError"], false);
     assert_eq!(text(&lines, 0)["factory"]["name"], "beta-factory");
+    assert!(lines[0]["result"].get("data").is_none(), "{:?}", lines[0]);
 
     // Without: exactly the server's own config, as `fabricated config`
     // prints it.
@@ -225,7 +227,76 @@ fn f_mcp_unknown_project_is_a_tool_error() {
                 .contains("unknown project"),
             "{l:?}"
         );
+        assert_eq!(l["result"]["data"]["reason"], "unknown_project");
+        assert_eq!(l["result"]["data"]["project"], "nope");
     }
+}
+
+#[test]
+fn f_mcp_broken_project_config_is_a_tool_error_with_data() {
+    let (dir, cfg_a, cfg_b, registry) = rig();
+    // Re-register the registry with a second project, "broken", whose
+    // config path is a missing file.
+    let broken_cfg = dir.path().join("missing/fabricate.toml");
+    assert!(!broken_cfg.exists());
+    std::fs::write(
+        &registry,
+        format!(
+            "selected = \"beta\"\n\n[[projects]]\nname = \"beta\"\nconfig = \"{}\"\n\n[[projects]]\nname = \"broken\"\nconfig = \"{}\"\n",
+            cfg_b.display(),
+            broken_cfg.display(),
+        ),
+    )
+    .unwrap();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_config","arguments":{"project":"broken"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_status","arguments":{"project":"broken"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_graph","arguments":{"project":"broken"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"fabricate://state?project=broken"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 4);
+
+    // The three project-aware tools: tool errors carrying the reason.
+    for l in &lines[..3] {
+        assert_eq!(l["result"]["isError"], true, "{l:?}");
+        assert_eq!(l["result"]["data"]["reason"], "config_unloadable");
+        assert_eq!(l["result"]["data"]["project"], "broken");
+    }
+
+    // The resource read: a -32602 carrying uri, reason and project.
+    assert_eq!(lines[3]["error"]["code"], -32602);
+    assert_eq!(lines[3]["error"]["data"]["reason"], "config_unloadable");
+    assert_eq!(lines[3]["error"]["data"]["project"], "broken");
+    assert_eq!(
+        lines[3]["error"]["data"]["uri"],
+        "fabricate://state?project=broken"
+    );
+}
+
+#[test]
+fn f_mcp_resources_percent_encoded_project_query() {
+    let (_dir, cfg_a, _cfg_b, registry) = rig();
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"fabricate://config?project=%62eta"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"fabricate://config?project=beta%2"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 2);
+
+    // %62eta decodes to "beta": beta's config.
+    assert!(lines[0].get("error").is_none(), "{:?}", lines[0]);
+    assert_eq!(rtext(&lines, 0)["factory"]["name"], "beta-factory");
+
+    // "beta%2" is not valid percent-encoding: a -32602 bad_query.
+    assert_eq!(lines[1]["error"]["code"], -32602);
+    assert_eq!(lines[1]["error"]["data"]["reason"], "bad_query");
 }
 
 #[test]
