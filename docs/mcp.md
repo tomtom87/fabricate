@@ -41,6 +41,9 @@ without a bespoke chat client.
 | `add_plugin` | `name`, `kind`, `source` strings, `version?` string, `enabled?` boolean (default true), `dry_run?` boolean | the result of registering one plugin (see below) |
 | `remove_plugin` | `name` string, `dry_run?` boolean | the result of removing one plugin (see below) |
 | `list_projects` | none | the registered projects of this install: registry path, `selected`, and each project's `name`, `config`, `selected` and `exists`, with `counts.total` (s31, see below) |
+| `add_project` | `name`, `config` (both required), `dry_run` (bool, default false) | adds a project to the user-level project registry: the name is validated, `config` (absolute path to a `fabricate.toml`) is canonicalized and loaded, and the entry is appended; the first project added to an empty registry becomes `selected`. Returns the same JSON as `fabricated projects add`. Unknown or invalid input is a tool error (s32) |
+| `remove_project` | `name` (required), `dry_run` (bool, default false) | removes a project from the registry by name; removing the selected project clears `selected`. An unknown name is a tool error (s32) |
+| `use_project` | `name` (required), `dry_run` (bool, default false) | selects a project in the registry by name. An unknown name is a tool error (s32) |
 | `pm_decide` | `ticket` string, `decision` one of `approve`, `revise`, `respec`, `note?` string, `by?` string (default `mcp`) | the control reply for the plant manager's decision (`ok`, `event_id`, `kind`, `revision`, `decision`, `posted`, `post_error?`) |
 | `resolve_gate` | `ticket` string, `decision` one of `pass`, `fail`, `reason?` string, `by?` string (default `mcp`) | the control reply for `gate.resolve`; refused unless the ticket's gate is held |
 
@@ -207,8 +210,8 @@ than `--modules` is a usage error.
 
 ## Projects
 
-Added 2026-12-14 (s31): one Fabricate install can manage several repos through a user-level project registry (eighteen
-tools, eight resources). The registry file is `FABRICATE_PROJECTS` when set, else `$XDG_CONFIG_HOME/fabricate/projects.toml`,
+Added 2026-12-14 (s31): one Fabricate install can manage several repos through a user-level project registry (twenty-one
+tools, eight resources since s32). The registry file is `FABRICATE_PROJECTS` when set, else `$XDG_CONFIG_HOME/fabricate/projects.toml`,
 else `$HOME/.config/fabricate/projects.toml`. It holds an optional `selected = "<name>"` and `[[projects]]` entries with
 `name` (unique, 1-64 chars of `[a-z0-9._-]`, starting with a letter or digit) and `config` (an absolute path to that
 project's `fabricate.toml`). A missing file is an empty registry. A `selected` that names no project is rejected.
@@ -216,13 +219,19 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
 - `fabricated projects [list]` prints `{"registry", "selected", "projects": [{name, config, selected, exists}], "counts": {"total"}}`.
   The MCP tool `list_projects` returns the same JSON.
 - `fabricated projects add <name> <config> [--dry-run]` stores a relative config path made absolute against the current
-  directory. The config must be absolute and load as a valid fabricate config. A duplicate name fails with
+  directory, then canonicalizes it (s32: `..` segments and symlinks are resolved) before storing it. The config must be absolute and load as a valid fabricate config. A duplicate name fails with
   `project <name> already exists`. The first project added to an empty registry becomes `selected`.
 - `fabricated projects remove <name> [--dry-run]` removes exactly that entry (comments elsewhere are kept) and clears
   `selected` when it named that project. `fabricated projects use <name> [--dry-run]` sets `selected`. An unknown name
   fails with `unknown project <name>`.
-- Edits keep comments, re-validate the whole file, write atomically, and `--dry-run` writes nothing. No audit event is
-  recorded, because the registry is not a project config.
+- Edits keep comments, re-validate the whole file, write atomically, and `--dry-run` writes nothing.
+- Since s32 every registry edit that really writes, from the CLI or MCP, records one `projects.changed` event (source
+  `projects`) in the affected project's own inbox, through the same audit helper as the `config.changed` events of config
+  edits. Payload: `{"action": "added"|"removed"|"selected", "name", "config", "selected", "previous_selected"}`.
+  `dry_run` and a no-op edit (for example `use` of the already-selected project) record nothing. If the event cannot be
+  written, the edit still succeeds and the result has `audit_error`.
+- The MCP tools `add_project`, `remove_project` and `use_project` call the same registry edit functions as the CLI, with a
+  `dry_run` argument; an unknown name or an invalid config is a tool error (`isError` true).
 - Global `--project <name>` is an alternative to `--config`: it resolves to that project's config. Giving both is an error
   (`use either --config or --project`), and so is `--project` together with the `projects` command. With neither flag, a
   `./fabricate.toml` in the current directory is used as before; only when it does not exist is the selected project's
