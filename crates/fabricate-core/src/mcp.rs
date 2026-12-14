@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
@@ -322,6 +323,25 @@ static TOOLS: &[Tool] = &[
         name: "list_projects",
         description: "The registered projects of this install with their config paths and the selected one.",
         args: &[],
+    },
+    Tool {
+        name: "add_project",
+        description: "Add a project to the user-level project registry: the name is validated, the config (an absolute path to a fabricate.toml) is canonicalized and loaded, and the entry is appended, re-validating the registry, writing atomically and auditing a projects.changed event in the project's own inbox. The first project added to an empty registry becomes the selected one. dry_run validates without writing.",
+        args: &[
+            Arg::str("name", true),
+            Arg::str("config", true),
+            Arg::bool_default("dry_run", false),
+        ],
+    },
+    Tool {
+        name: "remove_project",
+        description: "Remove a project from the user-level project registry by name, re-validating the registry, writing atomically and auditing a projects.changed event in the project's own inbox. Removing the selected project clears the selection. dry_run validates without writing.",
+        args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
+    },
+    Tool {
+        name: "use_project",
+        description: "Select a project in the user-level project registry, re-validating the registry, writing atomically and auditing a projects.changed event in the project's own inbox. dry_run validates without writing.",
+        args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
     },
 ];
 
@@ -650,6 +670,17 @@ fn project_config<'a>(cfg: &'a Config, project: Option<&str>) -> Result<Cow<'a, 
     Ok(Cow::Owned(cfg))
 }
 
+/// The user-level project registry path and the `dry_run` flag, shared by
+/// the project-editing tools.
+fn registry_and_dry_run(args: &Value) -> Result<(PathBuf, bool), String> {
+    Ok((
+        projects::registry_path_from_env()?,
+        args.get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    ))
+}
+
 /// Run one validated tool. A runtime failure is a tool error (`isError`
 /// true), not a JSON-RPC error.
 fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, String> {
@@ -711,6 +742,23 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
             }
         }
         "list_projects" => projects::list_projects(&projects::registry_path_from_env()?),
+        "add_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::add_project(
+                &path,
+                args["name"].as_str().unwrap(),
+                Path::new(args["config"].as_str().unwrap()),
+                dry_run,
+            )
+        }
+        "remove_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::remove_project(&path, args["name"].as_str().unwrap(), dry_run)
+        }
+        "use_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::use_project(&path, args["name"].as_str().unwrap(), dry_run)
+        }
         "set_config" => {
             let path = cfg
                 .source_path

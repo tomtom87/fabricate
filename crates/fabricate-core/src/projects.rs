@@ -13,6 +13,8 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::atomic;
 use crate::config::Config;
+use crate::config_edit;
+use crate::event::Event;
 
 /// One listed project: its name and the absolute path of its
 /// `fabricate.toml`.
@@ -234,11 +236,63 @@ pub fn list_projects(path: &Path) -> Result<Value, String> {
     }))
 }
 
+/// Emit the `projects.changed` audit event for the project whose config
+/// is at `config_path`, into that project's own inbox: its config is
+/// loaded with `Config::load_resolved` and the event goes through the
+/// shared `config_edit::emit_audit`. A load or emit failure never fails
+/// the edit; it is returned so the caller can report it as `audit_error`.
+fn audit_project_change(
+    config_path: &Path,
+    action: &str,
+    name: &str,
+    selected: Option<&str>,
+    previous_selected: Option<&str>,
+) -> Result<(), String> {
+    let cfg = Config::load_resolved(config_path).map_err(|e| e.to_string())?;
+    let event = Event::new(
+        "projects.changed",
+        "projects",
+        json!({
+            "action": action,
+            "name": name,
+            "config": config_path.to_string_lossy(),
+            "selected": selected,
+            "previous_selected": previous_selected,
+        }),
+    )
+    .expect("the static kind is valid");
+    config_edit::emit_audit(config_path, &cfg, &event)
+}
+
+/// The shared tail of `add_project`, `remove_project` and `use_project`:
+/// when a real write happened, emit the `projects.changed` audit event
+/// into the project's own inbox, reporting any failure as `audit_error`
+/// on `result`, and return `result`.
+fn finish_edit(
+    mut result: Value,
+    written: bool,
+    config: &Path,
+    action: &str,
+    name: &str,
+    selected: Option<&str>,
+    previous_selected: Option<&str>,
+) -> Value {
+    if written {
+        if let Err(e) = audit_project_change(config, action, name, selected, previous_selected) {
+            result["audit_error"] = json!(e);
+        }
+    }
+    result
+}
+
 /// Add a project to the registry at `path`: the name goes through
 /// `validate_name`, the config must be absolute and load through
 /// `Config::load_resolved`, and the name must not be listed yet. The
-/// entry is appended through the shared edit pipeline; the first project
-/// added to an empty registry also becomes the selected one.
+/// stored config path is canonicalized (`..` segments and symlinks
+/// resolved). The entry is appended through the shared edit pipeline;
+/// the first project added to an empty registry also becomes the
+/// selected one. A real write is audited as a `projects.changed` event
+/// in the project's own inbox.
 pub fn add_project(path: &Path, name: &str, config: &Path, dry_run: bool) -> Result<Value, String> {
     validate_name(name).map_err(|e| format!("project `{name}` has an invalid name: {e}"))?;
     if !config.is_absolute() {
@@ -246,10 +300,12 @@ pub fn add_project(path: &Path, name: &str, config: &Path, dry_run: bool) -> Res
             "project {name}: config cannot be loaded: must be an absolute path"
         ));
     }
-    Config::load_resolved(config)
+    let config = std::fs::canonicalize(config)
+        .map_err(|e| format!("project {name}: config cannot be loaded: {e}"))?;
+    Config::load_resolved(&config)
         .map_err(|e| format!("project {name}: config cannot be loaded: {e}"))?;
     let config_str = config.to_string_lossy().into_owned();
-    let (_, after, _) = edit_registry(path, dry_run, |doc, reg| {
+    let (before, after, written) = edit_registry(path, dry_run, |doc, reg| {
         if reg.projects.iter().any(|p| p.name == name) {
             return Err(format!("project {name} already exists"));
         }
@@ -271,13 +327,22 @@ pub fn add_project(path: &Path, name: &str, config: &Path, dry_run: bool) -> Res
         aot.push(table);
         Ok(())
     })?;
-    Ok(json!({
+    let result = json!({
         "ok": true,
         "action": "added",
         "project": { "name": name, "config": config_str },
         "selected": after.selected,
         "dry_run": dry_run,
-    }))
+    });
+    Ok(finish_edit(
+        result,
+        written,
+        &config,
+        "added",
+        name,
+        after.selected.as_deref(),
+        before.selected.as_deref(),
+    ))
 }
 
 /// Remove the project named `name` from the registry at `path`, through
@@ -285,7 +350,7 @@ pub fn add_project(path: &Path, name: &str, config: &Path, dry_run: bool) -> Res
 /// and comment stays, and removing the selected project clears
 /// `selected`.
 pub fn remove_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, String> {
-    let (before, after, _) = edit_registry(path, dry_run, |doc, reg| {
+    let (before, after, written) = edit_registry(path, dry_run, |doc, reg| {
         let pos = reg
             .projects
             .iter()
@@ -308,19 +373,28 @@ pub fn remove_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, S
         .iter()
         .find(|p| p.name == name)
         .expect("the edit found the project");
-    Ok(json!({
+    let result = json!({
         "ok": true,
         "action": "removed",
         "project": { "name": removed.name, "config": removed.config.to_string_lossy() },
         "selected": after.selected,
         "dry_run": dry_run,
-    }))
+    });
+    Ok(finish_edit(
+        result,
+        written,
+        &removed.config,
+        "removed",
+        &removed.name,
+        after.selected.as_deref(),
+        before.selected.as_deref(),
+    ))
 }
 
 /// Select the project named `name` in the registry at `path`, through
 /// the shared edit pipeline.
 pub fn use_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, String> {
-    let (before, _, _) = edit_registry(path, dry_run, |doc, reg| {
+    let (before, _, written) = edit_registry(path, dry_run, |doc, reg| {
         if !reg.projects.iter().any(|p| p.name == name) {
             return Err(format!("unknown project {name}"));
         }
@@ -332,11 +406,20 @@ pub fn use_project(path: &Path, name: &str, dry_run: bool) -> Result<Value, Stri
         .iter()
         .find(|p| p.name == name)
         .expect("the edit found the project");
-    Ok(json!({
+    let result = json!({
         "ok": true,
         "action": "selected",
         "project": { "name": entry.name, "config": entry.config.to_string_lossy() },
         "selected": name,
         "dry_run": dry_run,
-    }))
+    });
+    Ok(finish_edit(
+        result,
+        written,
+        &entry.config,
+        "selected",
+        &entry.name,
+        Some(name),
+        before.selected.as_deref(),
+    ))
 }

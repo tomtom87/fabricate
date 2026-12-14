@@ -576,3 +576,210 @@ fn list_projects_reflects_add_use_and_remove() {
     assert_eq!(v["projects"][0]["selected"], json!(true));
     assert_eq!(v["projects"][0]["exists"], json!(true));
 }
+
+// ---- registry audit events + config canonicalization (s32a) ----
+
+/// The events currently in the project's own inbox (state_root = "state"
+/// next to its fabricate.toml), read without creating anything.
+fn project_events(cfg: &std::path::Path) -> Vec<fabricate_core::event::Event> {
+    let events_dir = cfg
+        .parent()
+        .unwrap()
+        .join("state")
+        .join("inbox")
+        .join("events");
+    let Ok(rd) = std::fs::read_dir(&events_dir) else {
+        return Vec::new();
+    };
+    let mut events: Vec<fabricate_core::event::Event> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            serde_json::from_str(&text).ok()
+        })
+        .collect();
+    events.sort_by(|a, b| a.id.cmp(&b.id));
+    events
+}
+
+fn canonical(p: &std::path::Path) -> String {
+    std::fs::canonicalize(p)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn add_canonicalizes_a_dotdot_config_path() {
+    let dir = tempdir().unwrap();
+    let real = project_config(dir.path(), "alpha");
+    let dotted = real.parent().unwrap().join("../alpha/fabricate.toml");
+    let v = projects::add_project(&registry_file(dir.path()), "alpha", &dotted, false).unwrap();
+    assert_eq!(v["project"]["config"], canonical(&real));
+    let loaded = projects::load(&registry_file(dir.path())).unwrap();
+    assert_eq!(
+        loaded.projects[0].config,
+        std::fs::canonicalize(&real).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_via_a_symlink_stores_the_real_target() {
+    let dir = tempdir().unwrap();
+    let real = project_config(dir.path(), "alpha");
+    let link = dir.path().join("alpha-link.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let v = projects::add_project(&registry_file(dir.path()), "alpha", &link, false).unwrap();
+    assert_eq!(v["project"]["config"], canonical(&real));
+    let loaded = projects::load(&registry_file(dir.path())).unwrap();
+    assert_eq!(
+        loaded.projects[0].config,
+        std::fs::canonicalize(&real).unwrap()
+    );
+}
+
+/// Assert that `events` (id order) ends with one `projects.changed`
+/// event of the expected shape; `count` is the exact inbox size.
+fn assert_last_projects_changed(
+    events: &[fabricate_core::event::Event],
+    count: usize,
+    action: &str,
+    name: &str,
+    config: &str,
+    selected: serde_json::Value,
+    previous_selected: serde_json::Value,
+) {
+    assert_eq!(events.len(), count, "exactly {count} events");
+    for e in events {
+        assert_eq!(e.kind, "projects.changed");
+        assert_eq!(e.source, "projects");
+    }
+    let last = &events[count - 1];
+    assert_eq!(last.payload["action"], json!(action));
+    assert_eq!(last.payload["name"], json!(name));
+    assert_eq!(last.payload["config"], json!(config));
+    assert_eq!(last.payload["selected"], selected);
+    assert_eq!(last.payload["previous_selected"], previous_selected);
+}
+
+#[test]
+fn add_use_and_remove_each_emit_one_projects_changed_event() {
+    let dir = tempdir().unwrap();
+    let reg = registry_file(dir.path());
+    let a = project_config(dir.path(), "alpha");
+    let b = project_config(dir.path(), "beta");
+
+    let v = projects::add_project(&reg, "alpha", &a, false).unwrap();
+    assert!(v.get("audit_error").is_none(), "{v}");
+    assert_last_projects_changed(
+        &project_events(&a),
+        1,
+        "added",
+        "alpha",
+        &canonical(&a),
+        json!("alpha"),
+        json!(null),
+    );
+
+    projects::add_project(&reg, "beta", &b, false).unwrap();
+    assert_last_projects_changed(
+        &project_events(&b),
+        1,
+        "added",
+        "beta",
+        &canonical(&b),
+        json!("alpha"),
+        json!("alpha"),
+    );
+    assert_eq!(
+        project_events(&a).len(),
+        1,
+        "adding beta leaves alpha's inbox alone"
+    );
+
+    let v = projects::use_project(&reg, "beta", false).unwrap();
+    assert!(v.get("audit_error").is_none(), "{v}");
+    assert_last_projects_changed(
+        &project_events(&b),
+        2,
+        "selected",
+        "beta",
+        &canonical(&b),
+        json!("beta"),
+        json!("alpha"),
+    );
+    assert_eq!(
+        project_events(&a).len(),
+        1,
+        "the other project is untouched"
+    );
+
+    let v = projects::remove_project(&reg, "beta", false).unwrap();
+    assert!(v.get("audit_error").is_none(), "{v}");
+    assert_last_projects_changed(
+        &project_events(&b),
+        3,
+        "removed",
+        "beta",
+        &canonical(&b),
+        json!(null),
+        json!("beta"),
+    );
+    assert_eq!(
+        project_events(&a).len(),
+        1,
+        "the other project is untouched"
+    );
+}
+
+#[test]
+fn dry_run_and_a_noop_use_emit_no_events() {
+    let dir = tempdir().unwrap();
+    let reg = registry_file(dir.path());
+    let a = project_config(dir.path(), "alpha");
+
+    let v = projects::add_project(&reg, "alpha", &a, true).unwrap();
+    assert!(v.get("audit_error").is_none(), "{v}");
+    assert!(project_events(&a).is_empty(), "dry run emits nothing");
+    assert!(!a.parent().unwrap().join("state").exists());
+
+    projects::add_project(&reg, "alpha", &a, false).unwrap();
+    let before = project_events(&a);
+    assert_eq!(before.len(), 1);
+    let v = projects::use_project(&reg, "alpha", false).unwrap();
+    assert!(v.get("audit_error").is_none(), "{v}");
+    assert_eq!(
+        project_events(&a),
+        before,
+        "using the already-selected project emits nothing"
+    );
+}
+
+#[test]
+fn remove_with_a_deleted_config_succeeds_with_an_audit_error() {
+    let dir = tempdir().unwrap();
+    let reg = registry_file(dir.path());
+    let a = project_config(dir.path(), "alpha");
+    projects::add_project(&reg, "alpha", &a, false).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    let v = projects::remove_project(&reg, "alpha", false).unwrap();
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["action"], json!("removed"));
+    assert!(v.get("audit_error").is_some(), "audit_error: {v}");
+    let loaded = projects::load(&reg).unwrap();
+    assert!(loaded.projects.is_empty());
+}
+
+#[test]
+fn a_refused_add_emits_no_event() {
+    let dir = tempdir().unwrap();
+    let reg = registry_file(dir.path());
+    let a = project_config(dir.path(), "alpha");
+    let err = projects::add_project(&reg, "Alpha", &a, false).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(!a.parent().unwrap().join("state").exists());
+    assert!(project_events(&a).is_empty());
+}

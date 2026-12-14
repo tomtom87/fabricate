@@ -170,6 +170,7 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     .expect("answered");
     let tools = r["result"]["tools"].as_array().expect("a tools array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 21);
     assert_eq!(
         names,
         [
@@ -190,7 +191,10 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "list_plugins",
             "add_plugin",
             "remove_plugin",
-            "list_projects"
+            "list_projects",
+            "add_project",
+            "remove_project",
+            "use_project"
         ]
     );
     for t in tools {
@@ -306,6 +310,34 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     );
     assert_eq!(
         by_name("remove_plugin")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        by_name("add_project")["inputSchema"]["required"],
+        json!(["name", "config"])
+    );
+    assert_eq!(
+        by_name("add_project")["inputSchema"]["properties"]["config"]["type"],
+        "string"
+    );
+    assert_eq!(
+        by_name("add_project")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        by_name("remove_project")["inputSchema"]["required"],
+        json!(["name"])
+    );
+    assert_eq!(
+        by_name("remove_project")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        by_name("use_project")["inputSchema"]["required"],
+        json!(["name"])
+    );
+    assert_eq!(
+        by_name("use_project")["inputSchema"]["properties"]["dry_run"]["type"],
         "boolean"
     );
 }

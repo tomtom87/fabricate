@@ -179,3 +179,291 @@ fn f_mcp_project_must_be_a_string() {
         assert!(l["error"]["message"].as_str().unwrap().contains("project"));
     }
 }
+
+/// A tempdir holding config A (no repo) and config B, with no registry
+/// file at `registry` yet: the project-editing tools start from an empty
+/// registry.
+fn empty_rig() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("A");
+    let b = dir.path().join("B");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let cfg_a = a.join("fabricate.toml");
+    let cfg_b = b.join("fabricate.toml");
+    std::fs::write(&cfg_a, CONFIG_A).unwrap();
+    std::fs::write(&cfg_b, CONFIG_B).unwrap();
+    rust_workspace(&b);
+    let registry = dir.path().join("projects.toml");
+    (dir, cfg_a, cfg_b, registry)
+}
+
+/// One `tools/call` line for a project-editing tool, with the arguments
+/// JSON interpolated.
+fn edit_call(id: u32, tool: &str, args: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{args}}}}}"#
+    )
+}
+
+#[test]
+fn f_mcp_add_project_dry_run_leaves_the_registry() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add = edit_call(
+        1,
+        "add_project",
+        &format!(
+            r#"{{"name":"beta","config":"{}","dry_run":true}}"#,
+            cfg_b.display()
+        ),
+    );
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[add.as_str()],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let v = text(&lines, 0);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "added");
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["selected"], "beta", "the first project would be selected");
+    assert!(!registry.exists(), "dry_run must not create the registry");
+}
+
+#[test]
+fn f_mcp_add_project_real_shows_in_list_and_selects_first() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, cfg_b.display()),
+    );
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            add.as_str(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 2);
+
+    // The add: ok, and the first project added becomes the selected one.
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let v = text(&lines, 0);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "added");
+    assert_eq!(v["selected"], "beta");
+    assert_eq!(v["project"]["name"], "beta");
+    assert_eq!(v["project"]["config"], cfg_b.to_string_lossy().to_string());
+
+    // The list shows it, selected and existing.
+    assert_eq!(lines[1]["result"]["isError"], false);
+    let v = text(&lines, 1);
+    assert_eq!(v["selected"], "beta");
+    assert_eq!(v["counts"]["total"], 1);
+    assert_eq!(v["projects"][0]["name"], "beta");
+    assert_eq!(v["projects"][0]["selected"], true);
+    assert_eq!(v["projects"][0]["exists"], true);
+}
+
+#[test]
+fn f_mcp_use_project_switches_the_selected() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add_alpha = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"alpha","config":"{}"}}"#, cfg_a.display()),
+    );
+    let add_beta = edit_call(
+        2,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, cfg_b.display()),
+    );
+    let use_beta = edit_call(3, "use_project", r#"{"name":"beta"}"#);
+    let use_alpha = edit_call(5, "use_project", r#"{"name":"alpha"}"#);
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            add_alpha.as_str(),
+            add_beta.as_str(),
+            use_beta.as_str(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_projects"}}"#,
+            use_alpha.as_str(),
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_projects"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 6);
+    for l in &lines {
+        assert_eq!(l["result"]["isError"], false, "{l:?}");
+    }
+    assert_eq!(text(&lines, 0)["selected"], "alpha", "first add selects");
+    assert_eq!(text(&lines, 1)["selected"], "alpha", "second add keeps it");
+    assert_eq!(text(&lines, 2)["action"], "selected");
+    assert_eq!(text(&lines, 2)["selected"], "beta");
+    assert_eq!(text(&lines, 3)["selected"], "beta");
+    assert_eq!(text(&lines, 4)["selected"], "alpha");
+    assert_eq!(text(&lines, 5)["selected"], "alpha");
+}
+
+#[test]
+fn f_mcp_remove_project_removes_the_entry() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add_alpha = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"alpha","config":"{}"}}"#, cfg_a.display()),
+    );
+    let add_beta = edit_call(
+        2,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, cfg_b.display()),
+    );
+    let use_beta = edit_call(3, "use_project", r#"{"name":"beta"}"#);
+    let remove_alpha = edit_call(4, "remove_project", r#"{"name":"alpha"}"#);
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[
+            add_alpha.as_str(),
+            add_beta.as_str(),
+            use_beta.as_str(),
+            remove_alpha.as_str(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_projects"}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 5);
+    for l in &lines {
+        assert_eq!(l["result"]["isError"], false, "{l:?}");
+    }
+    assert_eq!(text(&lines, 3)["action"], "removed");
+    assert_eq!(text(&lines, 3)["project"]["name"], "alpha");
+    assert_eq!(text(&lines, 3)["selected"], "beta");
+    assert_eq!(text(&lines, 4)["counts"]["total"], 1);
+    assert_eq!(text(&lines, 4)["projects"][0]["name"], "beta");
+    assert_eq!(text(&lines, 4)["selected"], "beta");
+}
+
+#[test]
+fn f_mcp_use_and_remove_unknown_project_are_tool_errors() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add_beta = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, cfg_b.display()),
+    );
+    let use_nope = edit_call(2, "use_project", r#"{"name":"nope"}"#);
+    let remove_nope = edit_call(3, "remove_project", r#"{"name":"nope"}"#);
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[add_beta.as_str(), use_nope.as_str(), remove_nope.as_str()],
+    );
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    for l in &lines[1..] {
+        assert_eq!(l["result"]["isError"], true, "{l:?}");
+        assert!(
+            l["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown project nope"),
+            "{l:?}"
+        );
+    }
+}
+
+#[test]
+fn f_mcp_add_project_missing_or_invalid_config_is_a_tool_error() {
+    let (dir, cfg_a, _cfg_b, registry) = empty_rig();
+    let missing = dir.path().join("nope/fabricate.toml");
+    let bad = dir.path().join("bad/fabricate.toml");
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    std::fs::write(&bad, "this is [ not toml").unwrap();
+
+    let add_missing = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"a","config":"{}"}}"#, missing.display()),
+    );
+    let add_bad = edit_call(
+        2,
+        "add_project",
+        &format!(r#"{{"name":"b","config":"{}"}}"#, bad.display()),
+    );
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[add_missing.as_str(), add_bad.as_str()],
+    );
+    assert_eq!(lines.len(), 2);
+    for l in &lines {
+        assert_eq!(l["result"]["isError"], true, "{l:?}");
+    }
+    assert!(!registry.exists(), "the registry must stay untouched");
+}
+
+#[test]
+fn f_mcp_add_project_canonicalizes_a_dot_dot_path() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    // The same file, addressed through a `..` segment.
+    let dotted = cfg_b
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("B/../B/fabricate.toml");
+    let add = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, dotted.display()),
+    );
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[add.as_str()],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let v = text(&lines, 0);
+    assert_eq!(
+        v["project"]["config"],
+        cfg_b.to_string_lossy().to_string(),
+        "the stored config is canonicalized"
+    );
+}
+
+#[test]
+fn f_mcp_add_project_audits_projects_changed_in_the_project_inbox() {
+    let (_dir, cfg_a, cfg_b, registry) = empty_rig();
+    let add = edit_call(
+        1,
+        "add_project",
+        &format!(r#"{{"name":"beta","config":"{}"}}"#, cfg_b.display()),
+    );
+    let lines = mcp(
+        &cfg_a,
+        &[("FABRICATE_PROJECTS", &registry)],
+        &[add.as_str()],
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let v = text(&lines, 0);
+    assert!(v.get("audit_error").is_none(), "{v:?}");
+
+    // The added project's own inbox holds exactly one projects.changed.
+    let inbox = fabricate_core::inbox::Inbox::open(&cfg_b.parent().unwrap().join("state"))
+        .expect("the project's inbox opens");
+    let events = inbox.history().expect("the history loads");
+    let changed: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "projects.changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "exactly one projects.changed event");
+    assert_eq!(changed[0].payload["action"], "added");
+    assert_eq!(changed[0].payload["name"], "beta");
+    assert_eq!(changed[0].payload["selected"], "beta");
+}

@@ -63,7 +63,10 @@ fn f_mcp_initialize_list_and_status() {
             "list_plugins",
             "add_plugin",
             "remove_plugin",
-            "list_projects"
+            "list_projects",
+            "add_project",
+            "remove_project",
+            "use_project"
         ]
     );
 

@@ -563,18 +563,27 @@ pub(crate) fn apply_edit(
         json!({ "key": key, "old": old, "new": new }),
     )
     .expect("the static kind is valid");
-    // The state root as the config file sees it: relative to the config
-    // file's directory when the config gives a relative path.
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let state_root = if before.factory.state_root.is_relative() {
-        base.join(&before.factory.state_root)
-    } else {
-        before.factory.state_root.clone()
-    };
-    if let Err(e) = Inbox::open(&state_root).and_then(|inbox| inbox.emit(&event)) {
-        result["audit_error"] = json!(e.to_string());
+    if let Err(e) = emit_audit(path, &before, &event) {
+        result["audit_error"] = json!(e);
     }
     Ok(result)
+}
+
+/// Emit `event` to the inbox of the state root the config at
+/// `config_path` names: the state root as the config file sees it,
+/// relative to the config file's directory when the config gives a
+/// relative path.
+pub(crate) fn emit_audit(config_path: &Path, cfg: &Config, event: &Event) -> Result<(), String> {
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let state_root = if cfg.factory.state_root.is_relative() {
+        base.join(&cfg.factory.state_root)
+    } else {
+        cfg.factory.state_root.clone()
+    };
+    Inbox::open(&state_root)
+        .and_then(|inbox| inbox.emit(event))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Set the key in the document: create missing intermediate tables, edit
