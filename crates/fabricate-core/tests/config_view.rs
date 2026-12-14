@@ -381,6 +381,49 @@ file = "/run/secrets/whsec"
 }
 
 #[test]
+fn the_view_has_a_plugins_array() {
+    // Empty when no plugins are configured.
+    let v = view("[factory]\nname = \"f\"\nstate_root = \"state\"\n");
+    assert_eq!(v["plugins"], json!([]));
+
+    // Populated: the same item shape list_plugins uses.
+    let toml = "[factory]\nname = \"f\"\nstate_root = \"state\"\n\n\
+                [[plugins]]\nname = \"a\"\nkind = \"npm\"\nsource = \"x\"\nversion = \"1.0\"\nenabled = false\n\
+                [[plugins]]\nname = \"b\"\nkind = \"github\"\nsource = \"owner/repo\"\n";
+    let v = view(toml);
+    assert_eq!(
+        v["plugins"],
+        json!([
+            {
+                "name": "a", "kind": "npm", "source": "x",
+                "version": "1.0", "enabled": false
+            },
+            {
+                "name": "b", "kind": "github", "source": "owner/repo",
+                "version": null, "enabled": true
+            }
+        ])
+    );
+
+    // No other top-level key changed: every one is still there.
+    for k in [
+        "factory",
+        "repo",
+        "paths",
+        "workers",
+        "coders",
+        "ci",
+        "system1",
+        "specs",
+        "webhook",
+        "plant_manager",
+        "secrets",
+    ] {
+        assert!(v.get(k).is_some(), "missing top-level key `{k}`");
+    }
+}
+
+#[test]
 fn config_view_never_leaks_secret_values() {
     let toml = r#"
 [factory]

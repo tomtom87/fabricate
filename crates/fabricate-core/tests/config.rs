@@ -128,3 +128,36 @@ fn webhook_rejects_unknown_keys() {
         Err(ConfigError::Parse(_))
     ));
 }
+
+#[test]
+fn plugins_default_to_empty() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(cfg.plugins.is_empty());
+}
+
+#[test]
+fn plugin_errors_name_the_plugin_and_the_problem() {
+    let bad = format!("{SAMPLE}\n[[plugins]]\nname = \"a\"\nkind = \"nope\"\nsource = \"x\"\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Plugin(msg)) => {
+            assert!(msg.contains("a"), "{msg}");
+            assert!(msg.contains("nope"), "{msg}");
+        }
+        other => panic!("expected Plugin, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_valid_plugin_round_trips_through_the_loader() {
+    let s = format!(
+        "{SAMPLE}\n\
+         [[plugins]]\nname = \"gh\"\nkind = \"github\"\nsource = \"owner/repo\"\nversion = \"1.2.0\"\n"
+    );
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(cfg.plugins.len(), 1);
+    assert_eq!(cfg.plugins[0].name, "gh");
+    assert_eq!(cfg.plugins[0].kind, "github");
+    assert_eq!(cfg.plugins[0].source, "owner/repo");
+    assert_eq!(cfg.plugins[0].version.as_deref(), Some("1.2.0"));
+    assert!(cfg.plugins[0].enabled);
+}

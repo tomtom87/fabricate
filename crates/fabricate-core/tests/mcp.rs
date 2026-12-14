@@ -186,7 +186,10 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "get_config",
             "project_status",
             "code_graph",
-            "set_config"
+            "set_config",
+            "list_plugins",
+            "add_plugin",
+            "remove_plugin"
         ]
     );
     for t in tools {
@@ -240,6 +243,40 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     );
     assert_eq!(
         by_name("set_config")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert!(
+        by_name("list_plugins")["inputSchema"]
+            .get("required")
+            .is_none(),
+        "list_plugins"
+    );
+    assert_eq!(
+        by_name("list_plugins")["inputSchema"]["properties"]["kind"]["type"],
+        "string"
+    );
+    assert_eq!(
+        by_name("add_plugin")["inputSchema"]["required"],
+        json!(["name", "kind", "source"])
+    );
+    assert_eq!(
+        by_name("add_plugin")["inputSchema"]["properties"]["version"]["type"],
+        "string"
+    );
+    assert_eq!(
+        by_name("add_plugin")["inputSchema"]["properties"]["enabled"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        by_name("add_plugin")["inputSchema"]["properties"]["dry_run"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        by_name("remove_plugin")["inputSchema"]["required"],
+        json!(["name"])
+    );
+    assert_eq!(
+        by_name("remove_plugin")["inputSchema"]["properties"]["dry_run"]["type"],
         "boolean"
     );
 }
@@ -748,7 +785,7 @@ fn resources_list_and_read() {
     let (_dir, cfg) = factory();
     let status = ok_status();
 
-    // The seven resources, in table order.
+    // The eight resources, in table order.
     let r = rpc(
         &cfg,
         &status,
@@ -771,7 +808,8 @@ fn resources_list_and_read() {
             "fabricate://tickets",
             "fabricate://config",
             "fabricate://project",
-            "fabricate://graph"
+            "fabricate://graph",
+            "fabricate://plugins"
         ]
     );
     for x in resources {
@@ -833,6 +871,19 @@ fn resources_list_and_read() {
     )
     .expect("answered");
     let tool = call(&cfg, &status, "8", "get_metrics", r#"{}"#);
+    assert_eq!(
+        r["result"]["contents"][0]["text"],
+        tool["result"]["content"][0]["text"]
+    );
+
+    // The plugins resource is the list_plugins tool.
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"fabricate://plugins"}}"#,
+    )
+    .expect("answered");
+    let tool = call(&cfg, &status, "13", "list_plugins", r#"{}"#);
     assert_eq!(
         r["result"]["contents"][0]["text"],
         tool["result"]["content"][0]["text"]
@@ -1042,6 +1093,137 @@ fn set_config_tool_changes_the_file_and_refuses_secrets() {
     assert_eq!(r["result"]["isError"], true);
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("unknown config key nope.nope"), "{text}");
+}
+
+/// Reload a file-loaded config the way the daemon loads it, so the
+/// in-memory registry tracks the file after an edit.
+fn reload(cfg_path: &std::path::Path, base: &std::path::Path) -> Config {
+    let mut cfg = Config::load(cfg_path).unwrap();
+    cfg.resolve_paths(base);
+    cfg
+}
+
+#[test]
+fn plugin_tools_round_trip_on_a_file_loaded_config() {
+    let (dir, cfg) = factory();
+    let status = ok_status();
+    let cfg_path = dir.path().join("fabricate.toml");
+
+    // add_plugin writes the [[plugins]] entry to the file.
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "add_plugin",
+        r#"{"name":"my-plugin","kind":"github","source":"owner/repo","version":"1.2.3"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "added");
+    assert_eq!(
+        v["plugin"],
+        json!({
+            "name": "my-plugin",
+            "kind": "github",
+            "source": "owner/repo",
+            "version": "1.2.3",
+            "enabled": true
+        })
+    );
+    assert_eq!(v["dry_run"], false);
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("my-plugin"), "{text}");
+
+    // list_plugins on the reloaded config shows the entry, with the
+    // counts and the kinds table; a kind filter narrows it.
+    let cfg = reload(&cfg_path, dir.path());
+    let r = call(&cfg, &status, "2", "list_plugins", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["counts"], json!({ "total": 1, "enabled": 1 }));
+    assert_eq!(v["plugins"][0]["name"], "my-plugin");
+    assert_eq!(v["plugins"][0]["version"], "1.2.3");
+    assert!(v["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k["name"] == "github"));
+
+    let r = call(&cfg, &status, "3", "list_plugins", r#"{"kind":"npm"}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["counts"], json!({ "total": 0, "enabled": 0 }));
+
+    // remove_plugin takes the entry out of the file.
+    let r = call(
+        &cfg,
+        &status,
+        "4",
+        "remove_plugin",
+        r#"{"name":"my-plugin"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "removed");
+    assert_eq!(v["plugin"]["name"], "my-plugin");
+
+    let cfg = reload(&cfg_path, dir.path());
+    let r = call(&cfg, &status, "5", "list_plugins", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["counts"]["total"], 0);
+}
+
+#[test]
+fn plugin_tools_refuse_an_unknown_kind() {
+    let (_dir, cfg) = factory();
+    let status = ok_status();
+
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "add_plugin",
+        r#"{"name":"my-plugin","kind":"docker","source":"x"}"#,
+    );
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown kind"), "{text}");
+
+    let r = call(&cfg, &status, "2", "list_plugins", r#"{"kind":"docker"}"#);
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown plugin kind"), "{text}");
+}
+
+#[test]
+fn add_plugin_dry_run_leaves_the_file() {
+    let (dir, cfg) = factory();
+    let status = ok_status();
+    let cfg_path = dir.path().join("fabricate.toml");
+    let before = std::fs::read_to_string(&cfg_path).unwrap();
+
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "add_plugin",
+        r#"{"name":"my-plugin","kind":"github","source":"owner/repo","dry_run":true}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "added");
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
 }
 
 #[test]

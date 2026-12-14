@@ -294,6 +294,28 @@ static TOOLS: &[Tool] = &[
             Arg::bool_default("dry_run", false),
         ],
     },
+    Tool {
+        name: "list_plugins",
+        description: "The plugin/source registry in fabricate.toml: every entry with its kind, source, version and enabled state, optionally filtered by kind, with the counts of the list and the kinds table.",
+        args: &[Arg::str("kind", false)],
+    },
+    Tool {
+        name: "add_plugin",
+        description: "Add one plugin or source to the registry in fabricate.toml: validate the name, kind, version and source, append a [[plugins]] entry, re-validate the file, write atomically and audit it as a config.changed event. dry_run validates without writing.",
+        args: &[
+            Arg::str("name", true),
+            Arg::str("kind", true),
+            Arg::str("source", true),
+            Arg::str("version", false),
+            Arg::bool_default("enabled", true),
+            Arg::bool_default("dry_run", false),
+        ],
+    },
+    Tool {
+        name: "remove_plugin",
+        description: "Remove one plugin or source from the registry in fabricate.toml by name, re-validating the file, writing atomically and auditing it as a config.changed event. dry_run validates without writing.",
+        args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
+    },
 ];
 
 /// One MCP resource: a fixed read of one tool. The one table drives both
@@ -358,6 +380,13 @@ static RESOURCES: &[Resource] = &[
         name: "code graph",
         description: "The managed repo's crate dependency graph (the code_graph tool).",
         tool: "code_graph",
+        args: &[],
+    },
+    Resource {
+        uri: "fabricate://plugins",
+        name: "plugins",
+        description: "The plugin/source registry in fabricate.toml (the list_plugins tool).",
+        tool: "list_plugins",
         args: &[],
     },
 ];
@@ -655,6 +684,39 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
                 path,
                 args["key"].as_str().unwrap(),
                 &args["value"],
+                args.get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
+        "list_plugins" => {
+            crate::plugins::list_plugins(cfg, args.get("kind").and_then(Value::as_str))
+        }
+        "add_plugin" => {
+            let path = cfg
+                .source_path
+                .as_ref()
+                .ok_or_else(|| "config file path unknown".to_owned())?;
+            crate::plugins::add_plugin(
+                path,
+                args["name"].as_str().unwrap(),
+                args["kind"].as_str().unwrap(),
+                args["source"].as_str().unwrap(),
+                args.get("version").and_then(Value::as_str),
+                args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                args.get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
+        "remove_plugin" => {
+            let path = cfg
+                .source_path
+                .as_ref()
+                .ok_or_else(|| "config file path unknown".to_owned())?;
+            crate::plugins::remove_plugin(
+                path,
+                args["name"].as_str().unwrap(),
                 args.get("dry_run")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),

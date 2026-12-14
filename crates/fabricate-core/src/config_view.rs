@@ -69,6 +69,19 @@ pub fn config_view(cfg: &Config) -> Value {
         .iter()
         .map(|r| json!({ "kind": r.kind, "lane": r.lane }))
         .collect();
+    let plugins: Vec<Value> = cfg
+        .plugins
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "kind": p.kind,
+                "source": p.source,
+                "version": opt(p.version.as_deref()),
+                "enabled": p.enabled,
+            })
+        })
+        .collect();
     let checks: Vec<Value> = cfg
         .gates
         .checks()
@@ -104,6 +117,7 @@ pub fn config_view(cfg: &Config) -> Value {
                 "pending_grace_secs": cfg.watchdog.pending_grace_secs(),
             },
         },
+        "plugins": plugins,
         "coders": {
             "coder": {
                 "command": cfg.coder.command,

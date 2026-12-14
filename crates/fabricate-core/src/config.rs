@@ -26,6 +26,8 @@ pub enum ConfigError {
     UnknownLane { route: String, lane: String },
     #[error("`{field}` names secret `{name}`, which is not declared under [secrets]")]
     UnknownSecret { field: String, name: String },
+    #[error("{0}")]
+    Plugin(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -42,6 +44,8 @@ pub struct Config {
     pub lanes: Vec<LaneConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+    #[serde(default)]
+    pub plugins: Vec<PluginConfig>,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretRef>,
     #[serde(default)]
@@ -347,6 +351,25 @@ pub struct RouteConfig {
     pub lane: String,
 }
 
+/// One plugin or source in the registry (s27): where it comes from and
+/// what it is. Recorded in `fabricate.toml` only: nothing is installed,
+/// downloaded, executed or contacted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfig {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Config {
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
         let cfg: Config = toml::from_str(s)?;
@@ -434,6 +457,7 @@ impl Config {
                 });
             }
         }
+        crate::plugins::validate_plugins(&self.plugins).map_err(ConfigError::Plugin)?;
         Ok(())
     }
 }

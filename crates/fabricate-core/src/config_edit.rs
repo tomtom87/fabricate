@@ -497,6 +497,26 @@ pub fn set_config(path: &Path, key: &str, value: &Value, dry_run: bool) -> Resul
         ));
     }
     let (target, name) = resolve_key(key)?;
+    apply_edit(path, key, dry_run, |doc| {
+        let toml_value = to_toml_value(key, value, target)?;
+        apply(doc, target, name.as_deref(), toml_value)
+    })
+}
+
+/// The one edit pipeline for `fabricate.toml`: read the file, validate it
+/// through the loader, apply `edit` to the toml_edit document, validate
+/// the whole result through the loader again, and — unless `dry_run` or
+/// nothing changed — write atomically and emit the `config.changed` audit
+/// event. `old` and `new` are the value of `key` in the config view
+/// before and after the edit. Returns
+/// `{"ok": true, "key", "old", "new", "restart_required", "dry_run"}`,
+/// plus `audit_error` when the audit event could not be emitted.
+pub(crate) fn apply_edit(
+    path: &Path,
+    key: &str,
+    dry_run: bool,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
     let before =
@@ -504,9 +524,7 @@ pub fn set_config(path: &Path, key: &str, value: &Value, dry_run: bool) -> Resul
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|e| format!("config would no longer load: {e}"))?;
-
-    let toml_value = to_toml_value(key, value, target)?;
-    apply(&mut doc, target, name.as_deref(), toml_value)?;
+    edit(&mut doc)?;
 
     let new_text = doc.to_string();
     let after = Config::from_toml_str(&new_text)
@@ -693,15 +711,15 @@ fn nested_strings_array(items: Vec<Vec<String>>) -> TomlValue {
 }
 
 /// The value of `key` in the config view: plain segments index objects,
-/// and a `lanes` or `checks` segment picks the entry named by the next
-/// segment. Null when the key is not there.
+/// and a `lanes`, `checks` or `plugins` segment picks the entry named by
+/// the next segment. Null when the key is not there.
 fn view_value(view: &Value, key: &str) -> Value {
     let segs: Vec<&str> = key.split('.').collect();
     let mut cur = view;
     let mut i = 0;
     while i < segs.len() {
         let seg = segs[i];
-        cur = if (seg == "lanes" || seg == "checks") && i + 2 < segs.len() {
+        cur = if (seg == "lanes" || seg == "checks" || seg == "plugins") && i + 2 <= segs.len() {
             let name = segs[i + 1];
             match cur.get(seg).and_then(Value::as_array).and_then(|arr| {
                 arr.iter()

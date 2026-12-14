@@ -26,6 +26,7 @@ pub mod merge;
 pub mod metrics;
 pub mod planner;
 pub mod planwriter;
+pub mod plugins;
 pub mod pm;
 pub mod probe;
 pub mod procinfo;

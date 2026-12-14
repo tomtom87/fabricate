@@ -10,6 +10,9 @@
 //! fabricated --config fabricate.toml state
 //! fabricated --config fabricate.toml config
 //! fabricated --config fabricate.toml config set <key> <json-value> [--dry-run]
+//! fabricated --config fabricate.toml plugins [list [--kind K]]
+//! fabricated --config fabricate.toml plugins add <name> <kind> <source> [--version V] [--disabled] [--dry-run]
+//! fabricated --config fabricate.toml plugins remove <name> [--dry-run]
 //! fabricated --config fabricate.toml metrics [--since-ms MS]
 //! fabricated --config fabricate.toml project-status
 //! fabricated --config fabricate.toml graph
@@ -153,7 +156,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | metrics [--since-ms MS] | project-status | graph | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated --config <fabricate.toml> <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -200,6 +203,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "drain" => drain(&cfg),
         "state" => state(&cfg),
         "config" => config_cmd(&cfg, tail),
+        "plugins" => plugins_cmd(&cfg, &config, tail),
         "metrics" => metrics(&cfg, tail),
         "project-status" => project_status_cmd(&cfg, tail),
         "graph" => graph_cmd(&cfg, tail),
@@ -512,6 +516,65 @@ fn config_cmd(cfg: &Config, args: &[String]) -> Res<()> {
         .ok_or_else(|| "config file path unknown".to_owned())?;
     let v = fabricate_core::config_edit::set_config(&path, key, &value, dry_run)?;
     print(&v)
+}
+
+/// The plugin/source registry (s27): `plugins [list [--kind K]]` lists the
+/// `[[plugins]]` entries, `plugins add <name> <kind> <source> [--version V]
+/// [--disabled] [--dry-run]` appends one, and `plugins remove <name>
+/// [--dry-run]` removes one. The config file is edited the way `config set`
+/// edits it: re-validated, written atomically, audited as a config.changed
+/// event. `path` is the config path as given.
+fn plugins_cmd(cfg: &Config, path: &Path, args: &[String]) -> Res<()> {
+    let (sub, rest) = match args.split_first() {
+        None => return print(&fabricate_core::plugins::list_plugins(cfg, None)?),
+        Some((sub, rest)) => (sub, rest),
+    };
+    match sub.as_str() {
+        "list" => {
+            let kind = match rest {
+                [] => None,
+                [flag, k] if flag == "--kind" => Some(k.as_str()),
+                _ => return Err(USAGE.into()),
+            };
+            print(&fabricate_core::plugins::list_plugins(cfg, kind)?)
+        }
+        "add" => {
+            let [name, kind, source, flags @ ..] = rest else {
+                return Err(USAGE.into());
+            };
+            let mut version: Option<&str> = None;
+            let mut enabled = true;
+            let mut dry_run = false;
+            let mut it = flags.iter();
+            while let Some(f) = it.next() {
+                match f.as_str() {
+                    "--version" => version = Some(it.next().ok_or(USAGE)?.as_str()),
+                    "--disabled" => enabled = false,
+                    "--dry-run" => dry_run = true,
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            let v = fabricate_core::plugins::add_plugin(
+                path, name, kind, source, version, enabled, dry_run,
+            )?;
+            print(&v)
+        }
+        "remove" => {
+            let [name, flags @ ..] = rest else {
+                return Err(USAGE.into());
+            };
+            let mut dry_run = false;
+            for f in flags {
+                if f != "--dry-run" {
+                    return Err(USAGE.into());
+                }
+                dry_run = true;
+            }
+            let v = fabricate_core::plugins::remove_plugin(path, name, dry_run)?;
+            print(&v)
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 /// The MCP server: the Model Context Protocol over stdio —
