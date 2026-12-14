@@ -52,6 +52,17 @@ fn two_plugins() -> String {
     )
 }
 
+/// Like `two_plugins`, but `b` starts disabled.
+fn two_plugins_mixed() -> String {
+    format!(
+        "{BASE}\n\
+         # first plugin\n\
+         [[plugins]]\nname = \"a\"\nkind = \"npm\"\nsource = \"x\"\n\n\
+         # second plugin\n\
+         [[plugins]]\nname = \"b\"\nkind = \"apt\"\nsource = \"y\"\nenabled = false\n"
+    )
+}
+
 // ---- the loader ----
 
 #[test]
@@ -499,4 +510,129 @@ fn remove_is_audited_with_old_plugin_and_null_new() {
     assert_eq!(changed[0].payload["old"]["name"], "a");
     assert_eq!(changed[0].payload["old"]["kind"], "npm");
     assert!(changed[0].payload["new"].is_null());
+}
+
+// ---- toggle ----
+
+#[test]
+fn disable_sets_enabled_false_and_keeps_comments_and_others() {
+    let (_dir, path) = config_file(&two_plugins());
+
+    let v = plugins::set_plugin_enabled(&path, "a", false, false).expect("the toggle succeeds");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "disabled");
+    assert_eq!(v["plugin"]["name"], "a");
+    assert_eq!(v["plugin"]["enabled"], false);
+    assert_eq!(v["restart_required"], false);
+    assert_eq!(v["dry_run"], false);
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("name = \"b\""),
+        "the other plugin is intact:\n{text}"
+    );
+    assert!(
+        text.contains("# first plugin"),
+        "the entry's comment survives:\n{text}"
+    );
+    assert!(
+        text.contains("# second plugin"),
+        "the other comment survives:\n{text}"
+    );
+    assert!(
+        text.contains("enabled = false"),
+        "the entry is disabled:\n{text}"
+    );
+
+    let cfg = Config::load(&path).expect("the file still loads");
+    let v = plugins::list_plugins(&cfg, None).unwrap();
+    let a = v["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "a")
+        .unwrap();
+    assert_eq!(a["enabled"], false);
+    assert_eq!(v["counts"], json!({ "total": 2, "enabled": 1 }));
+}
+
+#[test]
+fn enable_sets_enabled_true() {
+    let (_dir, path) = config_file(&two_plugins_mixed());
+
+    let v = plugins::set_plugin_enabled(&path, "b", true, false).unwrap();
+    assert_eq!(v["action"], "enabled");
+    assert_eq!(v["plugin"]["name"], "b");
+    assert_eq!(v["plugin"]["enabled"], true);
+
+    let cfg = Config::load(&path).unwrap();
+    let v = plugins::list_plugins(&cfg, None).unwrap();
+    let b = v["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "b")
+        .unwrap();
+    assert_eq!(b["enabled"], true);
+    assert_eq!(v["counts"], json!({ "total": 2, "enabled": 2 }));
+}
+
+#[test]
+fn toggle_to_same_state_is_a_noop() {
+    let (dir, path) = config_file(&two_plugins());
+    let before = std::fs::read(&path).unwrap();
+
+    let v = plugins::set_plugin_enabled(&path, "a", true, false).unwrap();
+    assert_eq!(v["action"], "unchanged");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "no write when the state already matches"
+    );
+
+    let inbox = Inbox::open(&dir.path().join("state")).unwrap();
+    assert!(inbox.history().unwrap().is_empty(), "no audit event");
+}
+
+#[test]
+fn toggle_unknown_is_an_error() {
+    let (_dir, path) = config_file(BASE);
+    let e = plugins::set_plugin_enabled(&path, "nope", false, false).unwrap_err();
+    assert!(e.contains("unknown plugin nope"), "{e}");
+}
+
+#[test]
+fn toggle_dry_run_leaves_file_and_emits_no_event() {
+    let (dir, path) = config_file(&two_plugins());
+    let before = std::fs::read(&path).unwrap();
+
+    let v = plugins::set_plugin_enabled(&path, "a", false, true).unwrap();
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["action"], "disabled");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "dry_run must not write"
+    );
+
+    let inbox = Inbox::open(&dir.path().join("state")).unwrap();
+    assert!(inbox.history().unwrap().is_empty(), "no audit event");
+}
+
+#[test]
+fn toggle_is_audited() {
+    let (dir, path) = config_file(&two_plugins());
+    plugins::set_plugin_enabled(&path, "a", false, false).unwrap();
+
+    let inbox = Inbox::open(&dir.path().join("state")).unwrap();
+    let events = inbox.history().unwrap();
+    let changed: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "config.changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "exactly one config.changed event");
+    assert_eq!(changed[0].source, "config");
+    assert_eq!(changed[0].payload["key"], "plugins.a");
+    assert_eq!(changed[0].payload["old"]["enabled"], true);
+    assert_eq!(changed[0].payload["new"]["enabled"], false);
 }

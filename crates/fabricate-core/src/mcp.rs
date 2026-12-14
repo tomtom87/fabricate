@@ -321,6 +321,16 @@ static TOOLS: &[Tool] = &[
         args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
     },
     Tool {
+        name: "enable_plugin",
+        description: "Enable one plugin or source in the registry in fabricate.toml by name, re-validating the file, writing atomically and auditing it as a config.changed event. A no-op when the plugin is already enabled. dry_run validates without writing.",
+        args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
+    },
+    Tool {
+        name: "disable_plugin",
+        description: "Disable one plugin or source in the registry in fabricate.toml by name, re-validating the file, writing atomically and auditing it as a config.changed event. A no-op when the plugin is already disabled. dry_run validates without writing.",
+        args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
+    },
+    Tool {
         name: "list_projects",
         description: "The registered projects of this install with their config paths and the selected one.",
         args: &[],
@@ -882,8 +892,27 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
                     .unwrap_or(false),
             )
         }
+        "enable_plugin" => toggle_plugin(cfg, args, true),
+        "disable_plugin" => toggle_plugin(cfg, args, false),
         _ => unreachable!("the tool table is the only definition"),
     }
+}
+
+/// The enable/disable tools share one path: the config file path check of
+/// the other plugin tools, then `set_plugin_enabled` with the fixed state.
+fn toggle_plugin(cfg: &Config, args: &Value, enabled: bool) -> Result<Value, String> {
+    let path = cfg
+        .source_path
+        .as_ref()
+        .ok_or_else(|| "config file path unknown".to_owned())?;
+    crate::plugins::set_plugin_enabled(
+        path,
+        args["name"].as_str().unwrap(),
+        enabled,
+        args.get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
 }
 
 /// The control line for the decision tools: the fixed fields plus the

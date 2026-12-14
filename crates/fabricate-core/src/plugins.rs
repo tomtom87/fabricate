@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use toml_edit::{ArrayOfTables, Item, Table, Value as TomlValue};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::config::{Config, PluginConfig};
 
@@ -350,21 +350,61 @@ pub fn add_plugin(
     Ok(plugin_result("added", &base["new"], &base))
 }
 
+/// The `[[plugins]]` array and the index of the entry named `name`, or
+/// the unknown-plugin error.
+fn plugin_entry<'d>(
+    doc: &'d mut DocumentMut,
+    name: &str,
+) -> Result<(&'d mut ArrayOfTables, usize), String> {
+    let aot = doc
+        .get_mut("plugins")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(|| format!("unknown plugin {name}"))?;
+    let pos = aot
+        .iter()
+        .position(|t| t.get("name").and_then(Item::as_str) == Some(name))
+        .ok_or_else(|| format!("unknown plugin {name}"))?;
+    Ok((aot, pos))
+}
+
 /// Remove the plugin named `name` from the `fabricate.toml` at `path`,
 /// through the shared edit pipeline.
 pub fn remove_plugin(path: &Path, name: &str, dry_run: bool) -> Result<Value, String> {
     let key = format!("plugins.{name}");
     let base = crate::config_edit::apply_edit(path, &key, dry_run, |doc| {
-        let aot = doc
-            .get_mut("plugins")
-            .and_then(Item::as_array_of_tables_mut)
-            .ok_or_else(|| format!("unknown plugin {name}"))?;
-        let pos = aot
-            .iter()
-            .position(|t| t.get("name").and_then(Item::as_str) == Some(name))
-            .ok_or_else(|| format!("unknown plugin {name}"))?;
+        let (aot, pos) = plugin_entry(doc, name)?;
         aot.remove(pos);
         Ok(())
     })?;
     Ok(plugin_result("removed", &base["old"], &base))
+}
+
+/// Set `enabled` on the plugin named `name` in the `fabricate.toml` at
+/// `path`, through the shared edit pipeline. A toggle to the state the
+/// plugin already has is a no-op: nothing is written, no event is
+/// emitted, and the action is `unchanged`.
+pub fn set_plugin_enabled(
+    path: &Path,
+    name: &str,
+    enabled: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let key = format!("plugins.{name}");
+    let base = crate::config_edit::apply_edit(path, &key, dry_run, |doc| {
+        let (aot, pos) = plugin_entry(doc, name)?;
+        let table = aot
+            .iter_mut()
+            .nth(pos)
+            .expect("the position was just found");
+        table.insert("enabled", Item::Value(TomlValue::from(enabled)));
+        Ok(())
+    })?;
+    let action = if base["old"]["enabled"] == json!(enabled) {
+        "unchanged"
+    } else if enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    Ok(plugin_result(action, &base["new"], &base))
 }

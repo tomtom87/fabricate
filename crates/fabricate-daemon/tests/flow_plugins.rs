@@ -1,6 +1,7 @@
 //! Flow scenario S27: the plugin registry CLI — `fabricated plugins
-//! [list | add | remove]` reads and edits the `[[plugins]]` entries in
-//! fabricate.toml. `config` and `config set` are unchanged.
+//! [list | add | remove | enable | disable]` reads and edits the
+//! `[[plugins]]` entries in fabricate.toml. `config` and `config set`
+//! are unchanged.
 
 mod common;
 
@@ -128,6 +129,78 @@ fn f_plugins_bad_args_print_usage_and_fail() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unknown plugin"), "{stderr}");
+}
+
+#[test]
+fn f_plugins_enable_disable_round_trip() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    plugins(&cfg, &["add", "my-plugin", "github", "owner/repo"]);
+
+    // disable flips the entry and reports it.
+    let v = plugins(&cfg, &["disable", "my-plugin"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "disabled");
+    assert_eq!(v["plugin"]["enabled"], false);
+    let v = plugins(&cfg, &["list"]);
+    assert_eq!(v["plugins"][0]["enabled"], false);
+
+    // A second disable is a no-op: action `unchanged`, file bytes identical.
+    let before = std::fs::read_to_string(&cfg).unwrap();
+    let v = plugins(&cfg, &["disable", "my-plugin"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "unchanged");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+
+    // enable flips it back.
+    let v = plugins(&cfg, &["enable", "my-plugin"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "enabled");
+    assert_eq!(v["plugin"]["enabled"], true);
+    let v = plugins(&cfg, &["list"]);
+    assert_eq!(v["plugins"][0]["enabled"], true);
+}
+
+#[test]
+fn f_plugins_enable_disable_dry_run_leaves_the_file() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    plugins(&cfg, &["add", "my-plugin", "github", "owner/repo"]);
+    let before = std::fs::read_to_string(&cfg).unwrap();
+
+    let v = plugins(&cfg, &["disable", "my-plugin", "--dry-run"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "disabled");
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+
+    // The entry is still enabled on disk.
+    let v = plugins(&cfg, &["list"]);
+    assert_eq!(v["plugins"][0]["enabled"], true);
+}
+
+#[test]
+fn f_plugins_enable_disable_bad_args_and_unknown() {
+    let (_dir, cfg) = common::factory(CONFIG);
+    plugins(&cfg, &["add", "my-plugin", "github", "owner/repo"]);
+
+    // `enable`/`disable` with no name is a usage error.
+    for args in [&["plugins", "enable"], &["plugins", "disable"]] {
+        let out = run_raw(&cfg, args);
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
+
+    // An unknown flag is a usage error.
+    let out = run_raw(&cfg, &["plugins", "enable", "my-plugin", "--bogus"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usage:"), "{stderr}");
+
+    // An unknown plugin is a runtime error: non-zero exit, on stderr.
+    let out = run_raw(&cfg, &["plugins", "enable", "nope"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown plugin nope"), "{stderr}");
 }
 
 #[test]

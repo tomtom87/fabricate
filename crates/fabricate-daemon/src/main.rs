@@ -13,6 +13,8 @@
 //! fabricated --config fabricate.toml plugins [list [--kind K]]
 //! fabricated --config fabricate.toml plugins add <name> <kind> <source> [--version V] [--disabled] [--dry-run]
 //! fabricated --config fabricate.toml plugins remove <name> [--dry-run]
+//! fabricated --config fabricate.toml plugins enable <name> [--dry-run]
+//! fabricated --config fabricate.toml plugins disable <name> [--dry-run]
 //! fabricated --config fabricate.toml metrics [--since-ms MS]
 //! fabricated --config fabricate.toml project-status
 //! fabricated --config fabricate.toml graph
@@ -156,7 +158,7 @@ use serde_json::{json, Value};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -629,10 +631,11 @@ fn config_cmd(cfg: &Config, args: &[String]) -> Res<()> {
 
 /// The plugin/source registry (s27): `plugins [list [--kind K]]` lists the
 /// `[[plugins]]` entries, `plugins add <name> <kind> <source> [--version V]
-/// [--disabled] [--dry-run]` appends one, and `plugins remove <name>
-/// [--dry-run]` removes one. The config file is edited the way `config set`
-/// edits it: re-validated, written atomically, audited as a config.changed
-/// event. `path` is the config path as given.
+/// [--disabled] [--dry-run]` appends one, `plugins remove <name>
+/// [--dry-run]` removes one, and `plugins enable|disable <name>
+/// [--dry-run]` flips its `enabled` flag. The config file is edited the
+/// way `config set` edits it: re-validated, written atomically, audited as
+/// a config.changed event. `path` is the config path as given.
 fn plugins_cmd(cfg: &Config, path: &Path, args: &[String]) -> Res<()> {
     let (sub, rest) = match args.split_first() {
         None => return print(&fabricate_core::plugins::list_plugins(cfg, None)?),
@@ -669,21 +672,34 @@ fn plugins_cmd(cfg: &Config, path: &Path, args: &[String]) -> Res<()> {
             print(&v)
         }
         "remove" => {
-            let [name, flags @ ..] = rest else {
-                return Err(USAGE.into());
-            };
-            let mut dry_run = false;
-            for f in flags {
-                if f != "--dry-run" {
-                    return Err(USAGE.into());
-                }
-                dry_run = true;
-            }
+            let (name, dry_run) = plugin_name_and_dry_run(rest)?;
             let v = fabricate_core::plugins::remove_plugin(path, name, dry_run)?;
+            print(&v)
+        }
+        "enable" | "disable" => {
+            let (name, dry_run) = plugin_name_and_dry_run(rest)?;
+            let v =
+                fabricate_core::plugins::set_plugin_enabled(path, name, sub == "enable", dry_run)?;
             print(&v)
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// `<name> [--dry-run]`: the only flag the `plugins remove`, `enable` and
+/// `disable` subcommands take.
+fn plugin_name_and_dry_run(rest: &[String]) -> Res<(&str, bool)> {
+    let [name, flags @ ..] = rest else {
+        return Err(USAGE.into());
+    };
+    let mut dry_run = false;
+    for f in flags {
+        if f != "--dry-run" {
+            return Err(USAGE.into());
+        }
+        dry_run = true;
+    }
+    Ok((name.as_str(), dry_run))
 }
 
 /// The MCP server: the Model Context Protocol over stdio —

@@ -170,7 +170,7 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     .expect("answered");
     let tools = r["result"]["tools"].as_array().expect("a tools array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 23);
     assert_eq!(
         names,
         [
@@ -191,6 +191,8 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "list_plugins",
             "add_plugin",
             "remove_plugin",
+            "enable_plugin",
+            "disable_plugin",
             "list_projects",
             "add_project",
             "remove_project",
@@ -312,6 +314,18 @@ fn tools_list_names_exact_and_schemas_are_objects() {
         by_name("remove_plugin")["inputSchema"]["properties"]["dry_run"]["type"],
         "boolean"
     );
+    for n in ["enable_plugin", "disable_plugin"] {
+        assert_eq!(
+            by_name(n)["inputSchema"]["required"],
+            json!(["name"]),
+            "{n}"
+        );
+        assert_eq!(
+            by_name(n)["inputSchema"]["properties"]["dry_run"]["type"],
+            "boolean",
+            "{n}"
+        );
+    }
     assert_eq!(
         by_name("add_project")["inputSchema"]["required"],
         json!(["name", "config"])
@@ -1427,6 +1441,95 @@ fn plugin_tools_round_trip_on_a_file_loaded_config() {
     let v: Value =
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(v["counts"]["total"], 0);
+}
+
+#[test]
+fn plugin_enable_disable_round_trip_on_a_file_loaded_config() {
+    let (dir, cfg) = factory();
+    let status = ok_status();
+    let cfg_path = dir.path().join("fabricate.toml");
+
+    // add_plugin writes the [[plugins]] entry to the file.
+    let r = call(
+        &cfg,
+        &status,
+        "1",
+        "add_plugin",
+        r#"{"name":"my-plugin","kind":"github","source":"owner/repo"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let cfg = reload(&cfg_path, dir.path());
+
+    // disable_plugin turns the entry off in the file.
+    let r = call(
+        &cfg,
+        &status,
+        "2",
+        "disable_plugin",
+        r#"{"name":"my-plugin"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "disabled");
+    assert_eq!(v["plugin"]["enabled"], false);
+
+    // The reloaded file shows the entry disabled, and the count follows.
+    let cfg = reload(&cfg_path, dir.path());
+    let r = call(&cfg, &status, "3", "list_plugins", r#"{}"#);
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["counts"], json!({ "total": 1, "enabled": 0 }));
+    assert_eq!(v["plugins"][0]["enabled"], false);
+
+    // A toggle to the state the plugin already has is a no-op.
+    let r = call(
+        &cfg,
+        &status,
+        "4",
+        "disable_plugin",
+        r#"{"name":"my-plugin"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["action"], "unchanged");
+
+    // enable_plugin turns the entry back on.
+    let r = call(
+        &cfg,
+        &status,
+        "5",
+        "enable_plugin",
+        r#"{"name":"my-plugin"}"#,
+    );
+    assert_eq!(r["result"]["isError"], false);
+    let v: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "enabled");
+    assert_eq!(v["plugin"]["enabled"], true);
+
+    // An unknown name is a tool error naming it.
+    let r = call(&cfg, &status, "6", "enable_plugin", r#"{"name":"nope"}"#);
+    assert_eq!(r["result"]["isError"], true);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("unknown plugin nope"), "{text}");
+
+    // The fabricate://plugins resource reflects the reloaded file.
+    let cfg = reload(&cfg_path, dir.path());
+    let r = rpc(
+        &cfg,
+        &status,
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"fabricate://plugins"}}"#,
+    )
+    .expect("answered");
+    let v: Value =
+        serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(v["counts"], json!({ "total": 1, "enabled": 1 }));
+    assert_eq!(v["plugins"][0]["enabled"], true);
 }
 
 #[test]
