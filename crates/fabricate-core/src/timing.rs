@@ -7,8 +7,11 @@
 //! ignored. A stage's duration is from its first event for a ticket to
 //! the first later event of a later stage, or the ticket's
 //! `ticket.closed`. Durations come from the most recently closed
-//! tickets; an open ticket's ETA is the sum of the medians of its
-//! remaining stages. No I/O, no clock: `now_ms` is passed in.
+//! tickets; an open ticket's ETA is the remaining time in its current
+//! stage (the stage median minus the time already spent, floored at
+//! zero) plus the sum of the medians of the later stages, and the
+//! ticket is overdue when it has spent strictly more than the current
+//! stage median. No I/O, no clock: `now_ms` is passed in.
 
 use std::collections::BTreeMap;
 
@@ -48,6 +51,20 @@ fn median(durations: &[u64]) -> Option<u64> {
         Some(s[n / 2])
     } else {
         Some((s[n / 2 - 1] + s[n / 2]) / 2)
+    }
+}
+
+/// The remaining time in the current stage and the overdue flag for a
+/// ticket whose current-stage median is `m` and which has spent `spent`
+/// ms in the stage: the remaining time is `m` minus `spent` floored at
+/// zero when both are known (just `m` when `spent` is not), and the
+/// ticket is overdue exactly when both are known and `spent` is
+/// strictly greater than `m`.
+fn stage_remaining(m: Option<u64>, spent: Option<u64>) -> (Option<u64>, bool) {
+    match (m, spent) {
+        (Some(m), Some(spent)) => (Some(m.saturating_sub(spent)), spent > m),
+        (Some(m), None) => (Some(m), false),
+        (None, _) => (None, false),
     }
 }
 
@@ -128,33 +145,39 @@ pub fn timing(events: &[Event], open: &[Value], now_ms: u64) -> Value {
         .collect::<Vec<_>>();
 
     // One entry per open ticket, in open-list order: its current stage
-    // (the stage of its last event), how long it has been in it, and the
-    // ETA, the sum of the medians of its remaining stages.
+    // (the stage of its last event), how long it has been in it, and
+    // the ETA, the remaining time in the current stage (its median
+    // minus the time already spent, floored at zero) plus the sum of
+    // the medians of the later stages. The ticket is overdue when it
+    // has spent strictly more than the current-stage median.
     let mut tickets = Vec::with_capacity(open.len());
     for t in open {
         let evs = per_ticket.get(t["ticket"].as_str().unwrap_or(""));
         let current = evs
             .and_then(|evs| evs.last())
             .and_then(|e| stage_idx(&e.kind));
-        let (stage, in_stage, remaining, eta) = match (current, evs) {
+        let (stage, in_stage, remaining, eta, overdue) = match (current, evs) {
             (Some(idx), Some(evs)) => {
                 let start = evs
                     .iter()
                     .find(|e| stage_idx(&e.kind) == Some(idx))
                     .map(|e| e.emitted_at_ms);
-                let remaining = STAGES[idx..].to_vec();
-                let eta = medians[idx..]
+                let in_stage = start.map(|s| now_ms.saturating_sub(s));
+                let (current_remaining, overdue) = stage_remaining(medians[idx], in_stage);
+                let later = medians[idx + 1..]
                     .iter()
                     .copied()
                     .try_fold(0u64, |sum, m| m.map(|m| sum + m));
+                let eta = current_remaining.zip(later).map(|(r, l)| r + l);
                 (
                     Some(STAGES[idx]),
-                    start.map(|s| now_ms.saturating_sub(s)),
-                    remaining,
+                    in_stage,
+                    STAGES[idx..].to_vec(),
                     eta,
+                    overdue,
                 )
             }
-            _ => (None, None, Vec::new(), None),
+            _ => (None, None, Vec::new(), None, false),
         };
         tickets.push(json!({
             "ticket": t["ticket"],
@@ -163,6 +186,7 @@ pub fn timing(events: &[Event], open: &[Value], now_ms: u64) -> Value {
             "in_stage_ms": in_stage,
             "remaining_stages": remaining,
             "eta_ms": eta,
+            "overdue": overdue,
         }));
     }
 

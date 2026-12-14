@@ -143,7 +143,11 @@ fn open_ticket_eta_sums_the_remaining_stage_medians() {
     assert_eq!(o["stage"], "code");
     assert_eq!(o["in_stage_ms"], 800, "now_ms minus the code start");
     assert_eq!(o["remaining_stages"], json!(["code", "pr", "gate", "pm"]));
-    assert_eq!(o["eta_ms"], 400, "the four medians of 100");
+    assert_eq!(
+        o["eta_ms"], 300,
+        "the 800 spent beats the 100 code median, so only the three later medians"
+    );
+    assert_eq!(o["overdue"], true, "800 spent beats the 100 code median");
 
     let n = &tickets[1];
     assert_eq!(n["ticket"], "T-N");
@@ -152,6 +156,115 @@ fn open_ticket_eta_sums_the_remaining_stage_medians() {
     assert!(n["in_stage_ms"].is_null());
     assert_eq!(n["remaining_stages"], json!([]));
     assert!(n["eta_ms"].is_null());
+    assert_eq!(n["overdue"], false, "no known stage");
+}
+
+#[test]
+fn eta_subtracts_time_spent_when_within_the_median() {
+    let events = vec![
+        // A completed ticket giving code a median of 500 and pr, gate
+        // and pm one sample of 100 each.
+        ev("ticket.opened", "T-D", 100),
+        ev("code.done", "T-D", 600),
+        ev("pr.opened", "T-D", 1100),
+        ev("gate.passed", "T-D", 1200),
+        ev("pm.decided", "T-D", 1300),
+        ev("ticket.closed", "T-D", 1400),
+        // An open ticket in the code stage, 200 ms into it.
+        ev("ticket.opened", "T-O", 100),
+        ev("code.done", "T-O", 800),
+    ];
+    let open = vec![open_ticket("T-O", "Open work")];
+    let v = timing::timing(&events, &open, 1000);
+    let o = &v["tickets"][0];
+    assert_eq!(o["stage"], "code");
+    assert_eq!(o["in_stage_ms"], 200);
+    assert_eq!(
+        o["eta_ms"], 600,
+        "the 500 code median minus the 200 spent, plus the three later medians of 100"
+    );
+    assert_eq!(o["overdue"], false, "200 spent is within the 500 median");
+}
+
+#[test]
+fn in_stage_equal_to_the_median_is_not_overdue() {
+    let events = vec![
+        // A completed ticket giving code a median of 500 and pr, gate
+        // and pm one sample of 100 each.
+        ev("ticket.opened", "T-D", 100),
+        ev("code.done", "T-D", 600),
+        ev("pr.opened", "T-D", 1100),
+        ev("gate.passed", "T-D", 1200),
+        ev("pm.decided", "T-D", 1300),
+        ev("ticket.closed", "T-D", 1400),
+        // An open ticket that has spent exactly the code median in code.
+        ev("ticket.opened", "T-O", 100),
+        ev("code.done", "T-O", 500),
+    ];
+    let open = vec![open_ticket("T-O", "Open work")];
+    let v = timing::timing(&events, &open, 1000);
+    let o = &v["tickets"][0];
+    assert_eq!(o["in_stage_ms"], 500);
+    assert_eq!(
+        o["eta_ms"], 300,
+        "no time left in code, plus the three later medians of 100"
+    );
+    assert_eq!(
+        o["overdue"], false,
+        "500 spent equals the 500 median, not strictly greater"
+    );
+}
+
+#[test]
+fn overdue_ticket_counts_only_the_later_medians() {
+    let events = vec![
+        // A completed ticket giving code a median of 500 and pr, gate
+        // and pm one sample of 100 each.
+        ev("ticket.opened", "T-D", 100),
+        ev("code.done", "T-D", 600),
+        ev("pr.opened", "T-D", 1100),
+        ev("gate.passed", "T-D", 1200),
+        ev("pm.decided", "T-D", 1300),
+        ev("ticket.closed", "T-D", 1400),
+        // An open ticket 700 ms into the code stage, past the 500 median.
+        ev("ticket.opened", "T-O", 100),
+        ev("code.done", "T-O", 300),
+    ];
+    let open = vec![open_ticket("T-O", "Open work")];
+    let v = timing::timing(&events, &open, 1000);
+    let o = &v["tickets"][0];
+    assert_eq!(o["in_stage_ms"], 700);
+    assert_eq!(
+        o["eta_ms"], 300,
+        "the 700 spent beats the 500 median, so only the later medians"
+    );
+    assert_eq!(o["overdue"], true, "700 spent beats the 500 code median");
+}
+
+#[test]
+fn overdue_last_stage_ticket_has_zero_eta() {
+    let events = vec![
+        // A completed ticket giving pm a sample of 100.
+        ev("ticket.opened", "T-D", 100),
+        ev("code.done", "T-D", 600),
+        ev("pr.opened", "T-D", 1100),
+        ev("gate.passed", "T-D", 1200),
+        ev("pm.decided", "T-D", 1300),
+        ev("ticket.closed", "T-D", 1400),
+        // An open ticket 500 ms into the pm stage, past the 100 median.
+        ev("ticket.opened", "T-O", 100),
+        ev("code.done", "T-O", 200),
+        ev("pr.opened", "T-O", 300),
+        ev("gate.passed", "T-O", 400),
+        ev("pm.decided", "T-O", 500),
+    ];
+    let open = vec![open_ticket("T-O", "Open work")];
+    let v = timing::timing(&events, &open, 1000);
+    let o = &v["tickets"][0];
+    assert_eq!(o["stage"], "pm");
+    assert_eq!(o["in_stage_ms"], 500);
+    assert_eq!(o["eta_ms"], 0, "no later stages");
+    assert_eq!(o["overdue"], true, "500 spent beats the 100 pm median");
 }
 
 #[test]
