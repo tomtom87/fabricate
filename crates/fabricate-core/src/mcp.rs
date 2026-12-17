@@ -286,7 +286,7 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "code_graph",
-        description: "The managed repo's dependency graph at a chosen level: \"crate\" (the default) is the workspace crates as nodes with the dependencies between them as edges; \"module\" adds the crates' modules as nodes with their contains and uses edges (the same JSON as `fabricated graph [--modules]`); with `project`, the named registered project's repo instead.",
+        description: "The managed repo's code dependency graph across Rust, Python, JavaScript/TypeScript and Go in one graph, at a chosen level: \"crate\" (the default) is the Rust crates and the other languages' packages as nodes with the dependency/import edges between them as edges; \"module\" adds the modules as nodes with their contains and imports/uses edges (the same JSON as `fabricated graph [--modules]`); with `project`, the named registered project's repo instead.",
         args: &[Arg::str("level", false), Arg::str("project", false)],
     },
     Tool {
@@ -416,7 +416,7 @@ static RESOURCES: &[Resource] = &[
     Resource {
         uri: "fabricate://graph",
         name: "code graph",
-        description: "The managed repo's crate dependency graph (the code_graph tool).",
+        description: "The managed repo's code dependency graph across Rust, Python, JavaScript/TypeScript and Go (the code_graph tool).",
         tool: "code_graph",
         args: &[],
     },

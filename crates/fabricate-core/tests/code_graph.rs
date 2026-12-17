@@ -341,10 +341,14 @@ fn code_graph_without_cargo_toml_is_a_structured_error() {
 
     assert_eq!(v["ok"], false);
     assert!(
-        v["error"].as_str().unwrap().starts_with("not a Rust repo"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no supported source files"),
         "{}",
         v["error"]
     );
+    assert_eq!(v["languages"], json!([]));
     assert_eq!(v["nodes"], json!([]));
     assert_eq!(v["edges"], json!([]));
 }

@@ -21,6 +21,7 @@ pub mod hmac;
 pub mod inbox;
 pub mod issue_source;
 pub mod lanes;
+pub mod lang_graph;
 pub mod lock;
 pub mod mcp;
 pub mod merge;

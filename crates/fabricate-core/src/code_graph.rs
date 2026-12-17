@@ -1,18 +1,24 @@
-//! The managed repo's crate dependency graph as one read-only JSON object
-//! (s23): workspace crates as nodes, dependencies between them as edges.
+//! The managed repo's code dependency graph as one read-only JSON object
+//! (s23, s44): the Rust workspace crates as nodes with the dependencies
+//! between them as edges, merged in polyglot repos with the Python,
+//! JavaScript/TypeScript and Go packages and modules that `lang_graph`
+//! extracts from the checkout's source files.
 //!
-//! Built from `cargo metadata --format-version 1 --no-deps` run in the
-//! configured checkout. The checkout is only read; nothing is written, no
-//! lock is taken, no timer is used (docs/RULES.md §1). Top-level modules
-//! are out of scope; only the crate-level graph is reported.
+//! The Rust part is built from `cargo metadata --format-version 1
+//! --no-deps` run in the checkout root (when it holds a Cargo.toml) or
+//! in each topmost nested dir that does; the other languages come from
+//! the files `lang_graph::walk_files` lists. The checkout is only read;
+//! nothing is written, no lock is taken, no timer is used
+//! (docs/RULES.md §1).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::lang_graph;
 
 /// The crate dependency graph of the parsed `cargo metadata` output:
 /// workspace crates as nodes, dependencies between them as edges. Pure:
@@ -743,53 +749,305 @@ fn workspace_packages(meta: &Value) -> Result<Vec<&Value>, String> {
         .collect())
 }
 
-/// The managed repo's crate dependency graph: one JSON object, never an
-/// error and never a panic. The error cases carry `ok: false` and an
-/// `error` string with empty nodes/edges; the success case carries the
-/// graph. The checkout is only read.
+/// The managed repo's code dependency graph (s44): one JSON object,
+/// never an error and never a panic. The nodes are the Rust crate nodes
+/// (sorted by name) followed, per language in the order python,
+/// javascript, go, the language's package nodes; the edges are the Rust
+/// crate edges plus the package-level import edges, sorted by
+/// (from, to, kind) with duplicates removed. The error cases carry
+/// `ok: false` and an `error` string with empty nodes/edges and no
+/// languages. The checkout is only read.
 pub fn code_graph(cfg: &Config) -> Value {
-    let meta = match metadata(cfg) {
-        Ok(m) => m,
-        Err(e) => return view(cfg, false, Some(&e), &[], &[]),
+    let checkout = match checkout_dir(cfg) {
+        Some(c) => c,
+        None => {
+            return view(
+                cfg,
+                false,
+                Some("no repo checkout is configured"),
+                &[],
+                &[],
+                &[],
+            )
+        }
     };
-    match graph_from_metadata(&meta) {
-        Ok((nodes, edges)) => view(cfg, true, None, &nodes, &edges),
-        Err(e) => view(cfg, false, Some(&e), &[], &[]),
+    let (rust, py, js, go, languages) = match graph_parts(&checkout) {
+        Ok(p) => p,
+        Err(e) => return view(cfg, false, Some(&e), &[], &[], &[]),
+    };
+    if languages.is_empty() {
+        return view(
+            cfg,
+            false,
+            Some(&no_sources_error(&checkout)),
+            &[],
+            &[],
+            &[],
+        );
     }
+    let mut nodes = rust.crate_nodes;
+    let mut edges = rust.crate_edges;
+    for g in [&py, &js, &go] {
+        if g.modules.is_empty() {
+            continue;
+        }
+        let (packages, pkg_edges) = lang_graph::package_level(g);
+        nodes.extend(packages);
+        edges.extend(pkg_edges);
+    }
+    sort_edges(&mut edges);
+    view(cfg, true, None, &languages, &nodes, &edges)
 }
 
-/// The managed repo's crate and module graph (s30a4): one JSON object,
-/// never an error and never a panic, the same shape as `code_graph`.
-/// The nodes are the crate nodes (sorted by name, as in `code_graph`)
-/// followed by the module nodes (sorted by id); the edges are the
-/// crate edges plus the "contains" and "uses" edges of
-/// `module_graph` over the sources `read_sources` collected,
-/// duplicates removed, sorted by (from, to, kind). The error cases
-/// are the same as `code_graph`'s: `ok: false` with an `error`
-/// string and empty nodes/edges. The checkout is only read.
+/// The managed repo's code and module graph (s30a4, s44): one JSON
+/// object, never an error and never a panic, the same shape as
+/// `code_graph`. The nodes are the Rust crate nodes (sorted by name)
+/// followed by the Rust module nodes (sorted by id) and, per language
+/// in the order python, javascript, go, the language's package and
+/// module nodes; the edges are the Rust crate, "contains" and "uses"
+/// edges plus the module-level edges of the other languages, sorted by
+/// (from, to, kind) with duplicates removed. The error cases are the
+/// same as `code_graph`'s. The checkout is only read.
 pub fn code_graph_modules(cfg: &Config) -> Value {
-    let meta = match metadata(cfg) {
-        Ok(m) => m,
-        Err(e) => return view(cfg, false, Some(&e), &[], &[]),
+    let checkout = match checkout_dir(cfg) {
+        Some(c) => c,
+        None => {
+            return view(
+                cfg,
+                false,
+                Some("no repo checkout is configured"),
+                &[],
+                &[],
+                &[],
+            )
+        }
     };
-    let (crate_nodes, crate_edges) = match graph_from_metadata(&meta) {
-        Ok(g) => g,
-        Err(e) => return view(cfg, false, Some(&e), &[], &[]),
+    let (rust, py, js, go, languages) = match graph_parts(&checkout) {
+        Ok(p) => p,
+        Err(e) => return view(cfg, false, Some(&e), &[], &[], &[]),
     };
-    let roots = match crate_roots(&meta) {
-        Ok(r) => r,
-        Err(e) => return view(cfg, false, Some(&e), &[], &[]),
-    };
-    let files = read_sources(&roots);
-    let (module_nodes, module_edges) = module_graph(&roots, &files);
+    if languages.is_empty() {
+        return view(
+            cfg,
+            false,
+            Some(&no_sources_error(&checkout)),
+            &[],
+            &[],
+            &[],
+        );
+    }
+    let mut nodes = rust.crate_nodes;
+    nodes.extend(rust.module_nodes);
+    let mut edges = rust.crate_edges;
+    edges.extend(rust.module_edges);
+    for g in [&py, &js, &go] {
+        if g.modules.is_empty() {
+            continue;
+        }
+        let (lang_nodes, lang_edges) = lang_graph::module_level(g);
+        nodes.extend(lang_nodes);
+        edges.extend(lang_edges);
+    }
+    sort_edges(&mut edges);
+    view(cfg, true, None, &languages, &nodes, &edges)
+}
 
-    let mut nodes = crate_nodes;
-    nodes.extend(module_nodes);
-    let mut edges = crate_edges;
-    edges.extend(module_edges);
-    edges.sort_by(|a, b| edge_key(a).cmp(&edge_key(b)));
-    edges.dedup();
-    view(cfg, true, None, &nodes, &edges)
+/// The Rust part of the graph of one checkout (s44): the crate nodes
+/// and edges plus the module nodes and edges, every node's `path`
+/// relative to the checkout.
+#[derive(Debug, Default)]
+struct RustGraph {
+    crate_nodes: Vec<Value>,
+    crate_edges: Vec<Value>,
+    module_nodes: Vec<Value>,
+    module_edges: Vec<Value>,
+}
+
+/// The whole graph of the checkout (s44): the Rust part (when the
+/// checkout holds a Cargo.toml anywhere), the Python,
+/// JavaScript/TypeScript and Go graphs of the checkout's files, and
+/// the present languages in the fixed order ["rust", "python",
+/// "javascript", "go"]. The error is the `cargo metadata` failure of
+/// one of the Rust roots.
+fn graph_parts(
+    checkout: &Path,
+) -> Result<
+    (
+        RustGraph,
+        lang_graph::LangGraph,
+        lang_graph::LangGraph,
+        lang_graph::LangGraph,
+        Vec<String>,
+    ),
+    String,
+> {
+    let walked = lang_graph::walk_files(checkout);
+    let rust = rust_graph(checkout, &walked)?;
+    let rust_present = rust.is_some();
+    let rust = rust.unwrap_or_default();
+    let files = read_lang_files(checkout, &walked);
+    let py = lang_graph::python_graph(&files);
+    let js = lang_graph::js_graph(&files);
+    let go = lang_graph::go_graph(&files);
+    let languages = present_languages(rust_present, &py, &js, &go);
+    Ok((rust, py, js, go, languages))
+}
+
+/// The present languages in the fixed order ["rust", "python",
+/// "javascript", "go"]: Rust when at least one Rust root ran, a
+/// language when its graph has at least one module node.
+fn present_languages(
+    rust: bool,
+    py: &lang_graph::LangGraph,
+    js: &lang_graph::LangGraph,
+    go: &lang_graph::LangGraph,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if rust {
+        out.push("rust".to_owned());
+    }
+    if !py.modules.is_empty() {
+        out.push("python".to_owned());
+    }
+    if !js.modules.is_empty() {
+        out.push("javascript".to_owned());
+    }
+    if !go.modules.is_empty() {
+        out.push("go".to_owned());
+    }
+    out
+}
+
+/// The error of a checkout with no supported source files at all.
+fn no_sources_error(checkout: &Path) -> String {
+    format!(
+        "no supported source files in {} (Rust, Python, JavaScript/TypeScript, Go)",
+        checkout.display()
+    )
+}
+
+/// The Rust graph of the checkout (s44): the checkout root's graph
+/// when it holds a Cargo.toml, else the graphs of the topmost nested
+/// Cargo.toml dirs (sorted), each node's `path` prefixed with its
+/// subdir; the roots' nodes merged first-id-wins. `None` when the
+/// checkout holds no Cargo.toml at all.
+fn rust_graph(checkout: &Path, walked: &[String]) -> Result<Option<RustGraph>, String> {
+    let roots = rust_roots(checkout, walked);
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let mut graph = RustGraph::default();
+    for root in &roots {
+        let meta = metadata(&checkout.join(root))?;
+        let (mut crate_nodes, crate_edges) = graph_from_metadata(&meta)?;
+        let crate_roots = crate_roots(&meta)?;
+        let files = read_sources(&crate_roots);
+        let (mut module_nodes, module_edges) = module_graph(&crate_roots, &files);
+        // The node paths are relative to the crate's workspace root
+        // (the subdir for a nested root); prefix them with the subdir.
+        if !root.is_empty() {
+            for n in crate_nodes.iter_mut().chain(module_nodes.iter_mut()) {
+                prefix_path(n, root);
+            }
+        }
+        merge_first_wins(&mut graph.crate_nodes, crate_nodes);
+        merge_first_wins(&mut graph.module_nodes, module_nodes);
+        graph.crate_edges.extend(crate_edges);
+        graph.module_edges.extend(module_edges);
+    }
+    Ok(Some(graph))
+}
+
+/// The Rust roots of the checkout (s44): "" (the checkout itself) when
+/// it holds a Cargo.toml, else the dirs of the `walked` Cargo.toml
+/// files that are not below another such dir, sorted.
+fn rust_roots(checkout: &Path, walked: &[String]) -> Vec<String> {
+    if checkout.join("Cargo.toml").is_file() {
+        return vec![String::new()];
+    }
+    let all: Vec<String> = walked
+        .iter()
+        .filter(|p| p.as_str() == "Cargo.toml" || p.ends_with("/Cargo.toml"))
+        .filter_map(|p| p.strip_suffix("/Cargo.toml").map(str::to_string))
+        .collect();
+    let mut roots: Vec<String> = Vec::new();
+    for d in &all {
+        if !all
+            .iter()
+            .any(|o| o != d && d.starts_with(&format!("{o}/")))
+        {
+            roots.push(d.clone());
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// A Rust node's `path` relative to the checkout: the subdir itself
+/// for the workspace-root path ".", else the subdir prefixed.
+fn prefix_path(node: &mut Value, subdir: &str) {
+    let Some(p) = node.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    node["path"] = Value::String(if p == "." {
+        subdir.to_owned()
+    } else {
+        format!("{subdir}/{p}")
+    });
+}
+
+/// The nodes of `new` appended to `existing`, skipping the ids
+/// `existing` already has (the first root's node wins a duplicate id).
+fn merge_first_wins(existing: &mut Vec<Value>, new: Vec<Value>) {
+    let known: BTreeSet<String> = existing
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    existing.extend(new.into_iter().filter(|n| {
+        n.get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| !known.contains(id))
+    }));
+}
+
+/// The checkout's files relevant to a non-Rust extractor (s44): the
+/// `.py`, JS/TS source and `.go` files and the `package.json` /
+/// `go.mod` manifests, keyed by root-relative path. Files over 1 MiB
+/// and unreadable files are skipped.
+fn read_lang_files(checkout: &Path, walked: &[String]) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for rel in walked {
+        if !is_lang_file(rel) {
+            continue;
+        }
+        let abs = checkout.join(rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        files.insert(rel.clone(), String::from_utf8_lossy(&bytes).into_owned());
+    }
+    files
+}
+
+/// Whether `rel` is a file one of the non-Rust extractors reads: a
+/// `.py`, `.go` or JS/TS source file, or a `package.json` / `go.mod`
+/// manifest.
+fn is_lang_file(rel: &str) -> bool {
+    rel == "package.json"
+        || rel.ends_with("/package.json")
+        || rel == "go.mod"
+        || rel.ends_with("/go.mod")
+        || rel.ends_with(".py")
+        || rel.ends_with(".go")
+        || [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|e| rel.ends_with(e))
 }
 
 /// A JSON edge's (from, to, kind) sort key.
@@ -801,23 +1059,24 @@ fn edge_key(e: &Value) -> (&str, &str, &str) {
     )
 }
 
+/// The edges sorted by (from, to, kind) with duplicates removed.
+fn sort_edges(edges: &mut Vec<Value>) {
+    edges.sort_by(|a, b| edge_key(a).cmp(&edge_key(b)));
+    edges.dedup();
+}
+
+/// `repo.checkout` as a PathBuf, None when absent.
+fn checkout_dir(cfg: &Config) -> Option<PathBuf> {
+    cfg.repo.as_ref().and_then(|r| r.checkout.clone())
+}
+
 /// The parsed `cargo metadata --format-version 1 --no-deps` output of
-/// the configured checkout, or the error string for the cases
-/// `code_graph` and `code_graph_modules` report as `ok: false`.
-fn metadata(cfg: &Config) -> Result<Value, String> {
-    let checkout = match cfg.repo.as_ref().and_then(|r| r.checkout.clone()) {
-        Some(c) => c,
-        None => return Err("no repo checkout is configured".to_owned()),
-    };
-    if !checkout.join("Cargo.toml").is_file() {
-        return Err(format!(
-            "not a Rust repo: no Cargo.toml in {}",
-            checkout.display()
-        ));
-    }
+/// the dir, or the error string the graph functions report as
+/// `ok: false`.
+fn metadata(dir: &Path) -> Result<Value, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(&checkout)
+        .current_dir(dir)
         .output()
         .map_err(|e| format!("cargo metadata failed: {e}"))?;
     if !out.status.success() {
@@ -829,13 +1088,22 @@ fn metadata(cfg: &Config) -> Result<Value, String> {
 }
 
 /// The one object shape, written once: the repo (reusing the config view's
-/// helper), the checkout, the ok/error pair and the graph with its counts.
-fn view(cfg: &Config, ok: bool, error: Option<&str>, nodes: &[Value], edges: &[Value]) -> Value {
+/// helper), the checkout, the ok/error pair, the present languages and
+/// the graph with its counts.
+fn view(
+    cfg: &Config,
+    ok: bool,
+    error: Option<&str>,
+    languages: &[String],
+    nodes: &[Value],
+    edges: &[Value],
+) -> Value {
     json!({
         "repo": crate::config_view::repo_value(&cfg.repo),
         "checkout": checkout_value(cfg),
         "ok": ok,
         "error": error,
+        "languages": languages,
         "nodes": nodes,
         "edges": edges,
         "counts": { "nodes": nodes.len(), "edges": edges.len() },
