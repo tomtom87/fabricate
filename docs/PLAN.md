@@ -303,15 +303,15 @@ is on [proven.md](proven.md).
 |---|---|---|---|---|
 | M0 | Plan and skeleton | Done | | |
 | M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, a crash between the event and its dedupe record can still duplicate one; a stalled connection is closed after a read timeout since 2026-12-13) |
-| M2 | Desktop shell | **Not started** | | the GUI stack (open decision) |
+| M2 | Desktop shell | Built (Tauri v2, s45, [gui.md](gui.md)) | Linux x86_64 binary built & verified live | macOS/Windows packaging; remote daemon connection |
 | M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
 | M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
 | M5 | Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md); one issue end to end with real Qwen ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)) | one issue only (#4, 2026-12-11): real Qwen as planner, plan writer and grill reviewer, and real `gh` read the issue, but the pull request was answered by a fake `gh` and the remote was a local bare repository; spec and plan each needed two attempts; the webhook source is built ([F18](flow/F18-webhook.md)), and an `issue-source` stage now turns its `forge.issue.opened` into the issue file, `ticket.opened` and `issue.fetched` for the planner ([F20](flow/F20-issue-webhook.md)), shown with signed POSTs from the test and a fake `gh`; a half-done fetch (file without `issue.fetched`) is completed by the next job, shown with hand-written leftovers, not a real crash; still no real GitHub delivery |
 | M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
 | M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
-| M8 | Floor view | **Not started** | | M2 |
-| M9 | Plant Manager | Built (no GUI) | [F13](flow/F13-plant-manager.md) | the review screen (M2); a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
-| M10 | Gates and System 1 | Built (no GUI), adapter only | [F11](flow/F11-gates.md) | resolving from the GUI (M2); an engine (none is bundled) |
+| M8 | Floor view | Built (s45, [gui.md](gui.md)) | Verified in Tauri desktop app | live push updates (currently manual refresh) |
+| M9 | Plant Manager | Built (CLI + GUI review screen in s45, [gui.md](gui.md)) | [F13](flow/F13-plant-manager.md) | a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
+| M10 | Gates and System 1 | Built (CLI + GUI gate resolution in s45, [gui.md](gui.md)), adapter only | [F11](flow/F11-gates.md) | an engine (none is bundled) |
 | M11 | Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
 | M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | the app (M2, M8) |
 | | Outside watchdog (RULES §1) | Built | [F14](flow/F14-watchdog.md) | Windows |
@@ -389,6 +389,14 @@ operator can sign in or unlock the local factory and see a placeholder
 floor and daemon health.
 **Exit:** the app starts on a documented platform set and shows live health
 from the daemon.
+**Status (2026-12-18, s45):** built as a Tauri v2 desktop app
+(`apps/desktop/`, [gui.md](gui.md)) over a headless Rust command layer
+(`crates/fabricate-core/src/gui_api.rs`) with zero duplicated business logic
+and zero timers. Includes Portfolio sidebar, Factory Floor, Review & Gates
+(Plant Manager briefings + Approve/Revise/Respec + Gate Pass/Fail),
+multi-language Code Graph (SVG), and Config & Plugins (with dry-run diff
+preview). Excluded from the root Cargo workspace so headless machines without
+WebKit/GTK stay green; built and verified live on Linux x86_64.
 
 **M3. Hardware wizard.** Benchmarks CPU, RAM, disk, and GPU; detects git
 version and copy-on-write filesystem support; writes a machine profile;
