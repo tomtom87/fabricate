@@ -138,14 +138,28 @@ pub fn load_checked(path: &Path) -> Result<Registry, ResolveError> {
 /// is empty text), validate it with `parse`, apply `edit` to the
 /// toml_edit document (comments kept), re-validate the whole new text
 /// with `parse`, and — unless `dry_run` or nothing changed — create the
-/// parent directory and write atomically. Returns the registry before
-/// and after the edit and whether a write happened. Nothing is written
-/// when the new text would no longer load.
+/// parent directory and write atomically. Unless `dry_run`, the whole
+/// read -> modify -> validate -> write cycle runs under the shared
+/// `atomic::lock_for_edit` lock, so concurrent edits serialize. Returns
+/// the registry before and after the edit and whether a write happened.
+/// Nothing is written when the new text would no longer load.
 fn edit_registry(
     path: &Path,
     dry_run: bool,
     edit: impl FnOnce(&mut DocumentMut, &Registry) -> Result<(), String>,
 ) -> Result<(Registry, Registry, bool), String> {
+    let _lock = if dry_run {
+        None
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        Some(
+            atomic::lock_for_edit(path)
+                .map_err(|e| format!("cannot lock registry {}: {e}", path.display()))?,
+        )
+    };
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

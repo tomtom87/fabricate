@@ -507,8 +507,10 @@ pub fn set_config(path: &Path, key: &str, value: &Value, dry_run: bool) -> Resul
 /// through the loader, apply `edit` to the toml_edit document, validate
 /// the whole result through the loader again, and — unless `dry_run` or
 /// nothing changed — write atomically and emit the `config.changed` audit
-/// event. `old` and `new` are the value of `key` in the config view
-/// before and after the edit. Returns
+/// event. Unless `dry_run`, the whole read -> modify -> validate -> write
+/// cycle runs under the shared `atomic::lock_for_edit` lock, so
+/// concurrent edits serialize. `old` and `new` are the value of `key` in
+/// the config view before and after the edit. Returns
 /// `{"ok": true, "key", "old", "new", "restart_required", "dry_run"}`,
 /// plus `audit_error` when the audit event could not be emitted.
 pub(crate) fn apply_edit(
@@ -517,6 +519,14 @@ pub(crate) fn apply_edit(
     dry_run: bool,
     edit: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<Value, String> {
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(
+            atomic::lock_for_edit(path)
+                .map_err(|e| format!("cannot lock config {}: {e}", path.display()))?,
+        )
+    };
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
     let before =

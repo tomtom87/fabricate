@@ -85,15 +85,23 @@ fn containing_dir(p: &Path) -> PathBuf {
     dir.canonicalize().unwrap_or(dir)
 }
 
-/// `p` is the registry file or its temp file `.<file_name>.tmp` in the
-/// same directory, compared by file name within the parent dir.
+/// `p` is the registry file or one of its temp files in the same
+/// directory, compared by file name within the parent dir. A temp file is
+/// any name that starts with `.<file_name>.` and ends with `.tmp` (the
+/// writers use `.<file>.<pid>.<n>.tmp`, unique per process and call); the
+/// lock file `.<file>.lock` is not a temp file.
 fn is_registry_path(p: &Path, registry: &Path) -> bool {
     let Some(file_name) = registry.file_name() else {
         return false;
     };
-    let temp = std::ffi::OsString::from(format!(".{}.tmp", file_name.to_string_lossy()));
+    let Some(name) = p.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let is_temp =
+        name.starts_with(&format!(".{}.", file_name.to_string_lossy())) && name.ends_with(".tmp");
     containing_dir(p) == containing_dir(registry)
-        && matches!(p.file_name(), Some(n) if n == file_name || n == temp.as_os_str())
+        && (name.as_ref() == file_name.to_string_lossy().as_ref() || is_temp)
 }
 
 /// A filesystem event that touches the registry: a Create, Modify or
