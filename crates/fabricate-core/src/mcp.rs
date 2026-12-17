@@ -755,8 +755,9 @@ fn split_resource_uri(uri: &str) -> Result<(&str, Option<String>), String> {
 /// becomes that byte, every other byte is copied, and `+` stays a
 /// literal plus. `None` when the encoding is malformed (a trailing `%`,
 /// one hex digit, a non-hex digit) or the decoded bytes are not valid
-/// UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+/// UTF-8. Shared with the multiplexed webhook router, which decodes the
+/// project segment of `/webhook/<project>`.
+pub fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

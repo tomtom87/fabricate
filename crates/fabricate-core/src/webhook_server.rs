@@ -17,8 +17,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use crate::inbox::Inbox;
@@ -46,6 +46,32 @@ pub const DEFAULT_SEEN_LIMIT: usize = 1000;
 /// record, so two concurrent deliveries with the same id make one event.
 static SEEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// The delivery context of one project: the signing secret, the inbox the
+/// event lands in, and the de-dup store.
+pub struct Target {
+    pub secret: String,
+    pub inbox: Inbox,
+    pub seen_dir: PathBuf,
+    pub seen_limit: usize,
+}
+
+/// A refusal the router sends without reading the body: status, optional
+/// `Allow` header, small JSON body.
+pub struct Reply {
+    pub status: u16,
+    pub allow: Option<&'static str>,
+    pub body: String,
+}
+
+/// A refusal reply with a JSON body.
+pub fn reply_error(status: u16, body: serde_json::Value) -> Reply {
+    Reply {
+        status,
+        allow: None,
+        body: body.to_string(),
+    }
+}
+
 /// Handle one connection: read one request, write one response, and return
 /// the status that was sent.
 pub fn handle_connection(
@@ -56,12 +82,25 @@ pub fn handle_connection(
     seen_dir: &Path,
     seen_limit: usize,
 ) -> std::io::Result<u16> {
+    respond_head(stream, |conn, head| {
+        route(conn, head, secret, path, inbox, seen_dir, seen_limit)
+    })
+}
+
+/// Read one request head, answer it with `handle`, write the response, and
+/// return the status that was sent. The one shared "head in, response out"
+/// flow of [`handle_connection`] and [`serve_routed`]: head errors answer
+/// 431/400, and a body the handler refused to read never is.
+fn respond_head(
+    stream: TcpStream,
+    handle: impl FnOnce(&mut BufReader<TcpStream>, Head) -> Result<Outcome, RequestError>,
+) -> std::io::Result<u16> {
     let mut conn = BufReader::new(stream);
     let outcome = match read_head(&mut conn) {
         Err(RequestError::TooLarge) => simple(431, None, "request header fields too large"),
         Err(RequestError::Bad) => simple(400, None, "bad request"),
         Err(RequestError::Io(e)) => return Err(e),
-        Ok(head) => match route(&mut conn, head, secret, path, inbox, seen_dir, seen_limit) {
+        Ok(head) => match handle(&mut conn, head) {
             Err(RequestError::Io(e)) => return Err(e),
             Err(RequestError::Bad) => simple(400, None, "bad content length"),
             // The body length is checked before the body is read, so this
@@ -80,12 +119,8 @@ pub fn handle_connection(
     Ok(outcome.status)
 }
 
-/// Block on `accept()` and handle each connection on its own thread.
-///
-/// Each accepted stream gets a read timeout of `read_timeout`: a client
-/// that stalls without finishing its request is closed instead of holding
-/// its handler thread forever — the one exception to the no-timers rule,
-/// at the listener boundary only (docs/RULES.md §1).
+/// Block on `accept()` and handle each connection on its own thread
+/// ([`accept_loop`]).
 ///
 /// `seen_dir` is the de-dup store (`<state_root>/webhook/seen`), created on
 /// start; when it cannot be created, deliveries are simply not
@@ -102,6 +137,25 @@ pub fn serve(
     if let Err(e) = std::fs::create_dir_all(seen_dir) {
         eprintln!("fabricated: cannot create the webhook seen dir {seen_dir:?}: {e}");
     }
+    let seen_dir = seen_dir.to_path_buf();
+    accept_loop(listener, read_timeout, move |stream| {
+        let _ = handle_connection(stream, &secret, &path, &inbox, &seen_dir, seen_limit);
+    });
+}
+
+/// The one accept loop of [`serve`] and [`serve_routed`]: block on
+/// `accept()` and hand each connection to `handler` on its own thread.
+///
+/// Each accepted stream gets a read timeout of `read_timeout`: a client
+/// that stalls without finishing its request is closed instead of holding
+/// its handler thread forever — the one exception to the no-timers rule,
+/// at the listener boundary only (docs/RULES.md §1).
+fn accept_loop(
+    listener: TcpListener,
+    read_timeout: Duration,
+    handler: impl Fn(TcpStream) + Send + Sync + 'static,
+) {
+    let handler = Arc::new(handler);
     for stream in listener.incoming().flatten() {
         // A stalled client must not hold its handler thread forever: a
         // read that times out is an I/O error, the thread ends and drops
@@ -109,14 +163,52 @@ pub fn serve(
         if let Err(e) = stream.set_read_timeout(Some(read_timeout)) {
             eprintln!("fabricated: cannot set the webhook read timeout: {e}");
         }
-        let secret = secret.clone();
-        let path = path.clone();
-        let inbox = inbox.clone();
-        let seen_dir = seen_dir.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = handle_connection(stream, &secret, &path, &inbox, &seen_dir, seen_limit);
-        });
+        let handler = Arc::clone(&handler);
+        std::thread::spawn(move || handler(stream));
     }
+}
+
+/// Block on `accept()` and route each connection on its own thread
+/// ([`accept_loop`]), the multiplexed listener: `route(method, target)`
+/// decides which project a request is for on every well-formed head.
+///
+/// A non-POST is answered 405 with `Allow: POST` before `route` is
+/// consulted, so an unknown or broken project cannot change the answer.
+/// When `route` refuses, its [`Reply`] is sent without reading the body;
+/// when it names a [`Target`], a POST is handed to the shared [`deliver`].
+/// Each target's `seen_dir` is created on demand; when it cannot be
+/// created, deliveries are simply not de-duplicated (none is lost), as
+/// [`serve`] does at start.
+pub fn serve_routed<F>(listener: TcpListener, read_timeout: Duration, route: F)
+where
+    F: Fn(&str, &str) -> Result<Target, Reply> + Send + Sync + 'static,
+{
+    let route = Arc::new(route);
+    accept_loop(listener, read_timeout, move |stream| {
+        let _ = respond_head(stream, |conn, head| {
+            if head.method != "POST" {
+                return Ok(simple(405, Some("POST"), "method not allowed"));
+            }
+            match route(&head.method, &head.target) {
+                Err(reply) => Ok(Outcome {
+                    status: reply.status,
+                    allow: reply.allow,
+                    body: reply.body,
+                }),
+                Ok(target) => {
+                    let _ = std::fs::create_dir_all(&target.seen_dir);
+                    deliver(
+                        conn,
+                        &head,
+                        &target.secret,
+                        &target.inbox,
+                        &target.seen_dir,
+                        target.seen_limit,
+                    )
+                }
+            }
+        });
+    });
 }
 
 /// The request line and the headers, before the body.
@@ -228,9 +320,8 @@ fn read_line(conn: &mut BufReader<TcpStream>, max: usize) -> Result<String, Requ
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
-/// Method, path, length and signature checks, then the translate,
-/// de-duplicate and emit step. The body is read only after every check
-/// that can refuse it has passed.
+/// Method and path checks for the single-project listener, then the
+/// shared [`deliver`].
 fn route(
     conn: &mut BufReader<TcpStream>,
     head: Head,
@@ -246,6 +337,21 @@ fn route(
     if head.target != path {
         return Ok(simple(404, None, "not found"));
     }
+    deliver(conn, &head, secret, inbox, seen_dir, seen_limit)
+}
+
+/// Length and signature checks, then the translate, de-duplicate and emit
+/// step — the one shared per-delivery handling of the single-project and
+/// the multiplexed listener. The body is read only after every check that
+/// can refuse it has passed.
+fn deliver(
+    conn: &mut BufReader<TcpStream>,
+    head: &Head,
+    secret: &str,
+    inbox: &Inbox,
+    seen_dir: &Path,
+    seen_limit: usize,
+) -> Result<Outcome, RequestError> {
     let raw = head.get("content-length");
     if raw.is_empty() {
         return Ok(simple(411, None, "length required"));
@@ -433,6 +539,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

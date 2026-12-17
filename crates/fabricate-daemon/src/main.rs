@@ -29,6 +29,7 @@
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
 //! fabricated --all-projects run
+//! fabricated --all-projects webhook [--listen <addr>]
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
 //! fabricated --config fabricate.toml pm brief <ticket> [--shareable]
 //! fabricated pm template
@@ -75,6 +76,14 @@
 //! verifies each delivery with the `[webhook] secret` and lands it in the
 //! inbox; the running daemon (or the next `drain`) routes it like any
 //! other event. It takes no lock.
+//!
+//! `--all-projects webhook [--listen <addr>]` is the multiplexed listener:
+//! one server for every registered project, routing each delivery to the
+//! project named in the URL path (`/webhook/<project>`, default address
+//! `127.0.0.1:8787`). It re-reads the registry on every request, so
+//! additions and removals in the registry take effect immediately; a
+//! project without a usable `[webhook] secret` answers 503 for its path.
+//! It listens on loopback only and takes no lock.
 //!
 //! `control` is the local control socket (Unix only): it listens on
 //! `<state_root>/control/control.sock` and answers each line with
@@ -161,7 +170,7 @@ mod multiplex;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -193,15 +202,18 @@ fn real_main(args: &[String]) -> Res<()> {
         }
     }
     if all_projects {
-        // Every registered project in one daemon: `run` only, no other
-        // global flag.
+        // Every registered project in one process: `run` or the
+        // multiplexed `webhook` listener, no other global flag.
         if config.is_some() || project.is_some() {
             return Err("--all-projects cannot be combined with --config or --project".into());
         }
-        if rest.as_slice() != ["run"] {
-            return Err(USAGE.into());
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        match rest.as_slice() {
+            ["run"] => return run_all_projects(),
+            ["webhook"] => return webhook_all_projects(None),
+            ["webhook", "--listen", addr] => return webhook_all_projects(Some(addr)),
+            _ => return Err(USAGE.into()),
         }
-        return run_all_projects();
     }
     let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
     if cmd == "pm" && tail.first().map(String::as_str) == Some("template") {
@@ -912,6 +924,22 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
     Ok(())
 }
 
+/// The project's webhook secret: the `[webhook] secret` name, looked up
+/// under `[secrets]`, resolved and exposed — the one resolution of the
+/// single-project and the multiplexed listener.
+fn webhook_secret(cfg: &Config) -> Result<String, String> {
+    let name = cfg
+        .webhook
+        .secret
+        .as_deref()
+        .ok_or("no [webhook] secret is configured".to_owned())?;
+    let ref_ = cfg.secrets.get(name).ok_or_else(|| {
+        format!("`[webhook] secret` names secret `{name}`, which is not declared under [secrets]")
+    })?;
+    let secret = ref_.resolve().map_err(|e| e.to_string())?;
+    Ok(secret.expose().to_owned())
+}
+
 /// The forge webhook listener: verify each signed delivery with the
 /// `[webhook] secret` and land it in the inbox. It listens on loopback
 /// only, prints one JSON line with the actual address, then blocks until
@@ -919,15 +947,7 @@ fn work(cfg: &Config, args: &[String]) -> Res<()> {
 /// Accepted delivery ids are remembered under `<state_root>/webhook/seen`,
 /// so a redelivered id makes no second event.
 fn webhook(cfg: &Config) -> Res<()> {
-    let name = cfg
-        .webhook
-        .secret
-        .as_deref()
-        .ok_or("no [webhook] secret is configured")?;
-    let ref_ = cfg.secrets.get(name).ok_or_else(|| {
-        format!("`[webhook] secret` names secret `{name}`, which is not declared under [secrets]")
-    })?;
-    let secret = ref_.resolve()?;
+    let secret = webhook_secret(cfg)?;
     let listen = cfg.webhook.listen();
     let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
         format!("the [webhook] listen address `{listen}` is not a socket address: {e}")
@@ -951,7 +971,7 @@ fn webhook(cfg: &Config) -> Res<()> {
     }))?;
     fabricate_core::webhook_server::serve(
         listener,
-        secret.expose().to_owned(),
+        secret,
         cfg.webhook.path().to_owned(),
         inbox,
         &seen_dir,
@@ -959,6 +979,113 @@ fn webhook(cfg: &Config) -> Res<()> {
         cfg.webhook.read_timeout(),
     );
     Ok(())
+}
+
+/// `--all-projects webhook [--listen <addr>]`: the multiplexed webhook
+/// listener. It routes each delivery to the project named in the URL path
+/// (`/webhook/<project>`), re-reading the registry on every request, so
+/// additions and removals in the registry take effect immediately. It
+/// listens on loopback only, prints one JSON line with the actual
+/// address, then blocks until killed. It takes no lock, so it is safe
+/// next to a running daemon. An unreadable or empty registry is not a
+/// startup failure: its requests answer 503/404.
+fn webhook_all_projects(listen: Option<&str>) -> Res<()> {
+    let listen = listen.unwrap_or("127.0.0.1:8787");
+    let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
+        format!("the [webhook] listen address `{listen}` is not a socket address: {e}")
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err("the webhook listens on loopback only; put a reverse proxy in front".into());
+    }
+    let registry = fabricate_core::projects::registry_path_from_env()?;
+    let listener = std::net::TcpListener::bind(listen)?;
+    print(&json!({
+        "status": "listening",
+        "addr": listener.local_addr()?,
+        "path": "/webhook/<project>",
+        "projects": registry,
+    }))?;
+    fabricate_core::webhook_server::serve_routed(
+        listener,
+        fabricate_core::webhook_server::DEFAULT_READ_TIMEOUT,
+        move |_method, target| webhook_target(&registry, target),
+    );
+    Ok(())
+}
+
+/// The router of the multiplexed listener: parse `/webhook/<project>`
+/// (percent-decoded, any query string ignored), re-read the registry, and
+/// build the delivery target for the project — or a refusal reply. The
+/// project's own `[webhook] path` and `[webhook] listen` are ignored: the
+/// route is always `/webhook/<project>`.
+fn webhook_target(
+    registry: &Path,
+    target: &str,
+) -> Result<fabricate_core::webhook_server::Target, fabricate_core::webhook_server::Reply> {
+    use fabricate_core::projects::{self, ResolveError};
+    use fabricate_core::webhook_server::{reply_error, Target};
+
+    // The query string is not part of the route; the segment must be the
+    // whole rest of the path (no empty segment, no extra `/`).
+    let segment = target
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .strip_prefix("/webhook/")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .ok_or_else(|| reply_error(404, json!({ "error": "not found" })))?;
+    let name = fabricate_core::mcp::percent_decode(segment)
+        .ok_or_else(|| reply_error(404, json!({ "error": "not found" })))?;
+
+    let reg = projects::load_checked(registry).map_err(|e| {
+        reply_error(
+            503,
+            json!({ "error": e.to_string(), "reason": "registry_unreadable" }),
+        )
+    })?;
+    let config = match projects::resolve_checked(&reg, Some(&name)) {
+        Ok(config) => config,
+        Err(ResolveError::Unknown(_)) => {
+            return Err(reply_error(
+                404,
+                json!({ "error": "not found", "reason": "unknown_project", "project": name }),
+            ))
+        }
+        Err(e) => {
+            return Err(reply_error(
+                503,
+                json!({ "error": e.to_string(), "reason": "registry_unreadable" }),
+            ))
+        }
+    };
+    let cfg = Config::load_resolved(&config).map_err(|e| {
+        reply_error(
+            503,
+            json!({ "error": e.to_string(), "reason": "config_unloadable", "project": name }),
+        )
+    })?;
+    // The project's webhook secret: the same resolution `webhook` does.
+    let secret = webhook_secret(&cfg).map_err(|e| {
+        reply_error(
+            503,
+            json!({ "error": e, "reason": "webhook_unconfigured", "project": name }),
+        )
+    })?;
+    if cfg.webhook.seen_limit() == 0 {
+        return Err(reply_error(
+            503,
+            json!({ "error": "[webhook] seen_limit must be at least 1", "reason": "webhook_unconfigured", "project": name }),
+        ));
+    }
+    let inbox = Inbox::open(&cfg.factory.state_root)
+        .map_err(|_| reply_error(500, json!({ "error": "internal server error" })))?;
+    let seen_dir = cfg.factory.state_root.join("webhook").join("seen");
+    Ok(Target {
+        secret,
+        inbox,
+        seen_dir,
+        seen_limit: cfg.webhook.seen_limit(),
+    })
 }
 
 /// The local control socket (Unix only): listen on
