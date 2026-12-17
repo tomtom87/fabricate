@@ -211,6 +211,39 @@ forever: a file already read or scanned is not followed again, and the module re
 naming the allowed values. The resource `fabricate://graph` stays crate level. `fabricated graph` with any argument other
 than `--modules` is a usage error.
 
+Added 2026-12-18 (s44): multi-language code graph. `code_graph` and `fabricated graph [--modules]` now cover Rust,
+Python, JavaScript/TypeScript and Go, and polyglot repos get one merged graph. The result gains a `languages` array:
+the languages found, in the fixed order `rust`, `python`, `javascript`, `go` (empty on every error). Rust keeps its
+crate and module output exactly as before. When the checkout root has no `Cargo.toml`, the topmost nested
+`Cargo.toml` directories (for example `src-tauri/` in a Tauri app) are read as the Rust roots, and their node paths
+are written relative to the checkout. One shared walker (`lang_graph::walk_files`) lists the files, skipping symlinks
+and the directories `.git`, `.venv`, `venv`, `__pycache__`, `node_modules`, `target`, `dist`, `build`, `.tox`, `.pytest_cache`, `vendor`
+and any other directory whose name starts with a dot. Each language has its own extractor over that file map, and one
+shared helper builds the package and module views:
+
+- Python (`.py`): a directory with `__init__.py` is a package. Packages and modules get ids `py:<dotted name>`, with
+  names relative to the first non-package directory above them. A top-level package's `__init__.py` is the package
+  node itself. `import`, `from ... import` (absolute, and relative `.`/`..`), parenthesized and backslash-continued
+  lists are read; `#` comments and triple-quoted strings are skipped. A target resolves to the deepest known module
+  or package; stdlib and external imports give no edge.
+- JavaScript/TypeScript (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`; `.d.ts` skipped): every `package.json` is a
+  package `js:<name>` (the directory name when it has no name, `root` at the checkout root). Each source file is a
+  module `js:<path>` owned by the nearest package. ES `import`/`export ... from`, bare `import '...'`, dynamic
+  `import('...')` and `require('...')` are read. Relative specifiers resolve with the extensions and `index.*`;
+  bare specifiers naming a workspace package resolve to it.
+- Go (`.go`; `_test.go` skipped): each `go.mod` gives a module path, including nested modules. Each directory of
+  `.go` files is a package `go:<import path>`, and each file is a module `go:<path>`. Single and grouped
+  `import ( ... )` specs resolve only to internal packages.
+
+Non-Rust package nodes are `id`, `name`, `kind` (`package`), `language` and `path`. Non-Rust module nodes are `id`,
+`name`, `kind` (`module`), `language`, `package` (the owning package id or null) and `path`. At crate level the nodes
+are the Rust crates followed by the Python, JavaScript and Go packages, and each internal import is lifted to a package
+edge `imports`. At module level the language's packages, then its modules, follow the Rust nodes, with `contains`
+edges from a package to its modules and `imports` edges between modules (or to a package). All edges are sorted by
+(from, to, kind) with duplicates removed. Only when the checkout has no supported source file at all is the result
+`ok` false with the error `no supported source files in <checkout> (Rust, Python, JavaScript/TypeScript, Go)`. A
+`cargo metadata` failure is still reported as before. The graph is still read-only and uses no timer.
+
 ## Projects
 
 Added 2026-12-14 (s31): one Fabricate install can manage several repos through a user-level project registry (twenty-one
