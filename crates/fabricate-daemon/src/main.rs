@@ -1511,8 +1511,9 @@ fn run(cfg: &Config) -> Res<()> {
 /// Every line a project produces carries `"project": <name>`; the final
 /// line carries `"projects": [names]`.
 fn run_all_projects() -> Res<()> {
-    let projects = multiplex::registered_projects()?;
+    let (registry, projects) = multiplex::registered_projects()?;
     multiplex::run_all(
+        &registry,
         projects,
         |cfg| Ok(Dispatcher::open(cfg)?),
         |name, d, path| handle_event(d, path, Some(name)),
