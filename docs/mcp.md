@@ -229,7 +229,7 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
 - `fabricated projects remove <name> [--dry-run]` removes exactly that entry (comments elsewhere are kept) and clears
   `selected` when it named that project. `fabricated projects use <name> [--dry-run]` sets `selected`. An unknown name
   fails with `unknown project <name>`.
-- Edits keep comments, re-validate the whole file, write atomically, and `--dry-run` writes nothing.
+- Edits keep comments, re-validate the whole file, write atomically, and `--dry-run` writes nothing. Since s42 each real edit holds an exclusive lock on `.projects.toml.lock` (beside the registry) for its whole read-modify-write, so concurrent edits from several processes all succeed and none is lost; config edits do the same with `.fabricate.toml.lock`.
 - Since s32 every registry edit that really writes, from the CLI or MCP, records one `projects.changed` event (source
   `projects`) in the affected project's own inbox, through the same audit helper as the `config.changed` events of config
   edits. Payload: `{"action": "added"|"removed"|"selected", "name", "config", "selected", "previous_selected"}`.
@@ -315,3 +315,4 @@ printf '%s\n' \
 - s39: `fabricated --all-projects run` serves every registered project from one daemon process (see [PLAN.md](PLAN.md)). MCP itself is unchanged: `fabricated mcp` still serves one project per process (`--config`, `--project` or the selected project), and tools reach other projects through the `project` argument. Gap: no multiplexed MCP, control socket or webhook routing yet.
 - s40: `fabricated --all-projects run` re-reads the project registry when it changes and adds, removes or repoints projects without a restart (see [PLAN.md](PLAN.md)). MCP itself is unchanged. Gap: no multiplexed MCP, control socket or webhook routing yet.
 - s41: `fabricated --all-projects webhook [--listen <addr>]` routes `POST /webhook/<project>` to the registered project, re-reading the registry on every request (see [webhook.md](webhook.md) and [PLAN.md](PLAN.md)). MCP itself is unchanged. Gap: no multiplexed MCP or control socket yet.
+- s42: registry and config edits (CLI and MCP) are serialized by a per-file edit lock and atomic writes use unique temp names, so concurrent `add_project`, `set_config` or plugin edits no longer fail with ENOENT or silently lose updates (see [PLAN.md](PLAN.md)). Tool and resource counts unchanged.
