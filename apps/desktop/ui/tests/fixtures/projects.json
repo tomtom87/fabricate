@@ -1,0 +1,40 @@
+{
+  "registry": "/home/tom/.config/fabricate/projects.toml",
+  "selected": "alpha",
+  "projects": [
+    {
+      "name": "alpha",
+      "config": "/home/tom/factories/alpha/fabricate.toml",
+      "selected": true,
+      "exists": true,
+      "status": {
+        "factory": "alpha-factory",
+        "tickets": {
+          "total": 8,
+          "open": 5,
+          "closed": 3,
+          "in_progress": 2,
+          "held_gates": 1,
+          "escalated": 1,
+          "awaiting_pm": 1
+        },
+        "stages": { "code": 1, "gate": 1, "pm": 1, "spec": 1, "ticket": 1 },
+        "overdue": ["GH-101", "GH-105"],
+        "attention": 3,
+        "coverage_percent": 87
+      }
+    },
+    {
+      "name": "broken",
+      "config": "/home/tom/factories/broken/fabricate.toml",
+      "selected": false,
+      "exists": false,
+      "status": null,
+      "error": {
+        "reason": "config_unloadable",
+        "message": "cannot load config /home/tom/factories/broken/fabricate.toml: No such file or directory (os error 2)"
+      }
+    }
+  ],
+  "counts": { "total": 2 }
+}

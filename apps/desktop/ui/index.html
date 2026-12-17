@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'"
+    />
+    <title>Fabricate</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="fatal-banner" class="top-banner hidden">
+      Not running inside the Fabricate desktop app (Tauri invoke unavailable)
+    </div>
+    <div id="error-banner" class="top-banner hidden">
+      <span id="error-text"></span>
+      <button
+        id="error-dismiss"
+        class="banner-dismiss"
+        type="button"
+        aria-label="Dismiss error"
+      >
+        &times;
+      </button>
+    </div>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <h1 class="app-title">Fabricate</h1>
+        <h2 class="side-heading">Portfolio</h2>
+        <div id="project-list" class="project-list"></div>
+
+        <form id="add-project" class="add-project">
+          <label class="field">
+            <span>Name</span>
+            <input id="add-name" type="text" autocomplete="off" required />
+          </label>
+          <label class="field">
+            <span>Config path</span>
+            <input
+              id="add-config"
+              type="text"
+              placeholder="/abs/path/fabricate.toml"
+              autocomplete="off"
+              required
+            />
+          </label>
+          <button type="submit" class="btn">Add project</button>
+        </form>
+
+        <div class="registry">
+          Registry
+          <span id="registry-path" class="registry-path"></span>
+        </div>
+      </aside>
+
+      <main class="content">
+        <nav id="tabs" class="tabs">
+          <button data-view="floor" class="tab active" type="button">
+            Factory Floor
+          </button>
+          <button data-view="review" class="tab" type="button">
+            Review &amp; Gates
+          </button>
+          <button data-view="graph" class="tab" type="button">Code Graph</button>
+          <button data-view="config" class="tab" type="button">
+            Config &amp; Plugins
+          </button>
+          <span class="tabs-spacer"></span>
+          <button id="refresh" class="btn" type="button">Refresh</button>
+        </nav>
+        <div id="main" class="view"></div>
+      </main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

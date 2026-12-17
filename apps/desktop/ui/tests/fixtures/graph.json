@@ -1,0 +1,30 @@
+{
+  "repo": { "forge": "github", "owner": "tom", "name": "alpha", "full_name": "tom/alpha" },
+  "checkout": "/home/tom/checkouts/alpha",
+  "ok": true,
+  "error": null,
+  "languages": ["rust", "python"],
+  "nodes": [
+    { "id": "fabricate-core", "name": "fabricate-core", "kind": "crate", "version": "0.9.3", "path": "crates/fabricate-core" },
+    { "id": "fabricate-daemon", "name": "fabricate-daemon", "kind": "crate", "version": "0.9.3", "path": "crates/fabricate-daemon" },
+    { "id": "fabricate-watchdog", "name": "fabricate-watchdog", "kind": "crate", "version": "0.9.3", "path": "crates/fabricate-watchdog" },
+    { "id": "fabricate_core::project_view", "name": "project_view", "kind": "module", "crate": "fabricate-core", "path": "crates/fabricate-core/src/project_view.rs" },
+    { "id": "fabricate_core::ticket_view", "name": "ticket_view", "kind": "module", "crate": "fabricate-core", "path": "crates/fabricate-core/src/ticket_view.rs" },
+    { "id": "fabricate_daemon::main", "name": "main", "kind": "module", "crate": "fabricate-daemon", "path": "crates/fabricate-daemon/src/main.rs" },
+    { "id": "py:alpha", "name": "alpha", "kind": "package", "language": "python", "path": "scripts" },
+    { "id": "py:alpha.report", "name": "alpha.report", "kind": "module", "language": "python", "package": "py:alpha", "path": "scripts/report.py" },
+    { "id": "py:alpha.coverage", "name": "alpha.coverage", "kind": "module", "language": "python", "package": "py:alpha", "path": "scripts/coverage.py" }
+  ],
+  "edges": [
+    { "from": "fabricate-daemon", "to": "fabricate-core", "kind": "normal" },
+    { "from": "fabricate-watchdog", "to": "fabricate-core", "kind": "normal" },
+    { "from": "fabricate_core::project_view", "to": "fabricate_core::ticket_view", "kind": "uses" },
+    { "from": "fabricate-core", "to": "fabricate_core::project_view", "kind": "contains" },
+    { "from": "fabricate-core", "to": "fabricate_core::ticket_view", "kind": "contains" },
+    { "from": "fabricate-daemon", "to": "fabricate_daemon::main", "kind": "contains" },
+    { "from": "py:alpha", "to": "py:alpha.report", "kind": "contains" },
+    { "from": "py:alpha", "to": "py:alpha.coverage", "kind": "contains" },
+    { "from": "py:alpha.report", "to": "py:alpha.coverage", "kind": "imports" }
+  ],
+  "counts": { "nodes": 9, "edges": 9 }
+}

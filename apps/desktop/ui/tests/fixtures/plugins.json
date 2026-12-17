@@ -1,0 +1,14 @@
+{
+  "plugins": [
+    { "name": "graphify", "kind": "graphify", "source": "/opt/graphify", "version": "1.2.0", "enabled": true },
+    { "name": "gh-clone", "kind": "github", "source": "tom/gh-clone", "version": null, "enabled": false }
+  ],
+  "counts": { "total": 2, "enabled": 1 },
+  "kinds": [
+    { "name": "github", "summary": "A git repository, built from source.", "source_hint": "owner/repo or https://github.com/owner/repo" },
+    { "name": "npm", "summary": "An npm package.", "source_hint": "a package name, e.g. @scope/pkg" },
+    { "name": "homebrew", "summary": "A Homebrew formula.", "source_hint": "a formula, or user/tap/formula" },
+    { "name": "apt", "summary": "An apt package.", "source_hint": "a package name" },
+    { "name": "graphify", "summary": "A graphify build, from a path, a URL or owner/repo.", "source_hint": "an absolute path, a URL, or owner/repo" }
+  ]
+}

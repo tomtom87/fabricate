@@ -1,0 +1,62 @@
+{
+  "factory": { "name": "alpha-factory", "state_root": "/home/tom/factories/alpha/state" },
+  "repo": { "forge": "github", "owner": "tom", "name": "alpha", "full_name": "tom/alpha", "checkout": "/home/tom/checkouts/alpha" },
+  "paths": {
+    "state_root": "/home/tom/factories/alpha/state",
+    "worktrees_root": "/home/tom/factories/alpha/worktrees",
+    "specs_dir": "/home/tom/factories/alpha/specs",
+    "plans_dir": "/home/tom/factories/alpha/specs/plans"
+  },
+  "workers": {
+    "lanes": [
+      { "name": "spec", "slots": 1, "stage": "spec" },
+      { "name": "code", "slots": 2, "stage": "code" },
+      { "name": "gate", "slots": 1, "stage": "gate" }
+    ],
+    "routes": [
+      { "kind": "spec", "lane": "spec" },
+      { "kind": "code", "lane": "code" },
+      { "kind": "gate", "lane": "gate" }
+    ],
+    "watchdog": { "max_active_secs": 3600, "pending_grace_secs": 300 }
+  },
+  "plugins": [
+    { "name": "graphify", "kind": "graphify", "source": "/opt/graphify", "version": "1.2.0", "enabled": true },
+    { "name": "gh-clone", "kind": "github", "source": "tom/gh-clone", "version": null, "enabled": false }
+  ],
+  "coders": {
+    "coder": { "command": "qwen", "test": "cargo test", "max_attempts": 3 },
+    "planner": { "command": "qwen", "max_attempts": 2 },
+    "plan_writer": { "command": "qwen", "max_attempts": 2, "author": "fabricate" },
+    "grill": { "reviewer": "qwen", "reviewer_name": null, "max_rounds": 2, "max_prompt_tokens": 8000 }
+  },
+  "ci": {
+    "checks": [
+      { "name": "build", "kind": "build", "command": "cargo build", "report": null, "min_percent": null, "max_files": null, "max_code_files": null, "deny": [] },
+      { "name": "test", "kind": "test", "command": "cargo test", "report": null, "min_percent": null, "max_files": null, "max_code_files": null, "deny": [] },
+      { "name": "coverage", "kind": "coverage", "command": "cargo llvm-cov", "report": "lcov.info", "min_percent": 80, "max_files": null, "max_code_files": null, "deny": [] }
+    ],
+    "max_failures": 2,
+    "base": "origin/main",
+    "readiness": {
+      "require_ready": true,
+      "require_lint": true,
+      "language": "rust",
+      "build": "cargo build",
+      "test": "cargo test",
+      "lint": "cargo clippy",
+      "smoke": null,
+      "max_probes": 3,
+      "min_caught_percent": 50
+    },
+    "hooks": { "briefing": null, "end_of_task": null },
+    "merge": { "remote": "origin", "base": "main", "token_configured": true, "author_name": "fabricate", "author_email": null }
+  },
+  "system1": { "adapter": "qwen", "command": "qwen", "hold_paths": [], "hold_over_lines": 400, "on_error_fails": true },
+  "specs": {
+    "limits": { "max_code_files": 12, "max_listed_files": 40, "max_wiring_code_files": 4, "max_wiring_listed_files": 20 }
+  },
+  "webhook": { "listen": "127.0.0.1:8765", "path": "/hooks/forge", "read_timeout_ms": 5000, "seen_limit": 1000, "secret_configured": true },
+  "plant_manager": { "post_decisions": true, "template": null },
+  "secrets": { "count": 2 }
+}

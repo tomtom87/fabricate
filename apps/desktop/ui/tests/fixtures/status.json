@@ -1,0 +1,178 @@
+{
+  "project": "alpha",
+  "config": "/home/tom/factories/alpha/fabricate.toml",
+  "status": {
+    "version": "0.9.3",
+    "factory": "alpha-factory",
+    "repo": { "forge": "github", "owner": "tom", "name": "alpha", "full_name": "tom/alpha" },
+    "tickets": {
+      "total": 8,
+      "open": 5,
+      "closed": 3,
+      "in_progress": 2,
+      "held_gates": 1,
+      "escalated": 1,
+      "awaiting_pm": 1,
+      "items": [
+        {
+          "ticket": "GH-100",
+          "title": "Set up the factory",
+          "open": false,
+          "branch": "ticket/GH-100",
+          "stage": "ticket",
+          "status": "ticket.closed",
+          "last_event": { "id": "e-100", "kind": "ticket.closed", "source": "cli", "at_ms": 1765900000000 },
+          "plan": null,
+          "code": null,
+          "gate": null,
+          "pm": null,
+          "pr": null,
+          "active": []
+        },
+        {
+          "ticket": "GH-101",
+          "title": "Refactor the lane reader",
+          "open": true,
+          "branch": "ticket/GH-101",
+          "stage": "gate",
+          "status": "gate.escalated",
+          "last_event": { "id": "e-101", "kind": "gate.escalated", "source": "gate", "at_ms": 1765990000000 },
+          "plan": "approved",
+          "code": "done",
+          "gate": "escalated",
+          "pm": null,
+          "pr": "GH-41",
+          "active": []
+        },
+        {
+          "ticket": "GH-102",
+          "title": "Fix the flaky merge job",
+          "open": true,
+          "branch": "ticket/GH-102",
+          "stage": "code",
+          "status": "code.started",
+          "last_event": { "id": "e-102", "kind": "code.started", "source": "worker", "at_ms": 1765995000000 },
+          "plan": "approved",
+          "code": "running",
+          "gate": "held",
+          "pm": null,
+          "pr": null,
+          "active": [{ "lane": "code", "slot": 0, "kind": "code", "event_id": "e-102" }]
+        },
+        {
+          "ticket": "GH-103",
+          "title": "Add a watchdog probe",
+          "open": true,
+          "branch": "ticket/GH-103",
+          "stage": "ticket",
+          "status": "issue.fetched",
+          "last_event": { "id": "e-103", "kind": "issue.fetched", "source": "forge", "at_ms": 1765998000000 },
+          "plan": null,
+          "code": null,
+          "gate": null,
+          "pm": null,
+          "pr": null,
+          "active": []
+        },
+        {
+          "ticket": "GH-104",
+          "title": "Dark mode for the dashboard",
+          "open": true,
+          "branch": "ticket/GH-104",
+          "stage": "spec",
+          "status": "spec.written",
+          "last_event": { "id": "e-104", "kind": "spec.written", "source": "spec", "at_ms": 1765999000000 },
+          "plan": null,
+          "code": null,
+          "gate": null,
+          "pm": null,
+          "pr": null,
+          "active": [{ "lane": "spec", "slot": 0, "kind": "spec", "event_id": "e-104" }]
+        },
+        {
+          "ticket": "GH-105",
+          "title": "Add retry to the webhook",
+          "open": true,
+          "branch": "ticket/GH-105",
+          "stage": "pm",
+          "status": "pm.awaiting",
+          "last_event": { "id": "e-105", "kind": "pm.awaiting", "source": "pm", "at_ms": 1765999500000 },
+          "plan": "approved",
+          "code": "done",
+          "gate": "passed",
+          "pm": "awaiting",
+          "pr": "GH-45",
+          "active": []
+        }
+      ]
+    },
+    "gates": { "passed": 12, "failed": 2, "pass_rate_percent": 85 },
+    "code": { "done": 10, "failed": 1, "rejected": 0, "escalated": 1 },
+    "attention": [
+      { "ticket": "GH-101", "title": "Refactor the lane reader", "kind": "escalated", "reason": "escalated: gate.escalated" },
+      { "ticket": "GH-102", "title": "Fix the flaky merge job", "kind": "held_gate", "reason": "gate held, waiting for a pass/fail resolve" },
+      { "ticket": "GH-105", "title": "Add retry to the webhook", "kind": "awaiting_pm", "reason": "plant manager decision pending" }
+    ],
+    "timing": {
+      "stages": [
+        { "stage": "ticket", "samples": 3, "median_ms": 60000 },
+        { "stage": "spec", "samples": 3, "median_ms": 3600000 },
+        { "stage": "plan", "samples": 3, "median_ms": 7200000 },
+        { "stage": "code", "samples": 2, "median_ms": 5400000 },
+        { "stage": "pr", "samples": 2, "median_ms": 1800000 },
+        { "stage": "gate", "samples": 2, "median_ms": 900000 },
+        { "stage": "pm", "samples": 1, "median_ms": 3600000 }
+      ],
+      "tickets": [
+        { "ticket": "GH-101", "title": "Refactor the lane reader", "stage": "gate", "in_stage_ms": 1200000, "remaining_stages": ["gate", "pm"], "eta_ms": 4500000, "overdue": true },
+        { "ticket": "GH-102", "title": "Fix the flaky merge job", "stage": "code", "in_stage_ms": 6000000, "remaining_stages": ["code", "pr", "gate", "pm"], "eta_ms": 8100000, "overdue": false },
+        { "ticket": "GH-103", "title": "Add a watchdog probe", "stage": "ticket", "in_stage_ms": 30000, "remaining_stages": ["ticket", "spec", "plan", "code", "pr", "gate", "pm"], "eta_ms": 18630000, "overdue": false },
+        { "ticket": "GH-104", "title": "Dark mode for the dashboard", "stage": "spec", "in_stage_ms": 1000000, "remaining_stages": ["spec", "plan", "code", "pr", "gate", "pm"], "eta_ms": 17600000, "overdue": false },
+        { "ticket": "GH-105", "title": "Add retry to the webhook", "stage": "pm", "in_stage_ms": 7200000, "remaining_stages": ["pm"], "eta_ms": 0, "overdue": true }
+      ],
+      "now_ms": 1766000000000
+    },
+    "failing_checks": [
+      { "ticket": "GH-102", "title": "Fix the flaky merge job", "check": "test", "reason": "2 tests failed: merge::retry, merge::timeout" }
+    ],
+    "bugs": {
+      "open": 1,
+      "items": [{ "ticket": "GH-101", "title": "Refactor the lane reader", "labels": ["bug"] }]
+    },
+    "open_questions": [
+      { "ticket": "GH-102", "title": "Fix the flaky merge job", "kind": "held_gate", "reason": "gate held, waiting for a pass/fail resolve" },
+      { "ticket": "GH-105", "title": "Add retry to the webhook", "kind": "awaiting_pm", "reason": "plant manager decision pending" }
+    ],
+    "coverage": {
+      "configured": true,
+      "min_percent": 80,
+      "history_len": 10,
+      "project": {
+        "percent": 87,
+        "min_percent": 80,
+        "status": "pass",
+        "passed": true,
+        "event_id": "e-105",
+        "at_ms": 1765999500000,
+        "ticket": "GH-105",
+        "check": "coverage"
+      },
+      "tickets": [
+        { "ticket": "GH-101", "title": "Refactor the lane reader", "check": "coverage", "percent": 74, "min_percent": 80, "status": "fail", "passed": false, "event_id": "e-101", "at_ms": 1765990000000, "history": [62, 70, 74] },
+        { "ticket": "GH-102", "title": "Fix the flaky merge job", "check": null, "percent": null, "min_percent": null, "status": null, "passed": null, "event_id": null, "at_ms": null, "history": [] },
+        { "ticket": "GH-103", "title": "Add a watchdog probe", "check": null, "percent": null, "min_percent": null, "status": null, "passed": null, "event_id": null, "at_ms": null, "history": [] },
+        { "ticket": "GH-104", "title": "Dark mode for the dashboard", "check": null, "percent": null, "min_percent": null, "status": null, "passed": null, "event_id": null, "at_ms": null, "history": [] },
+        { "ticket": "GH-105", "title": "Add retry to the webhook", "check": "coverage", "percent": 87, "min_percent": 80, "status": "pass", "passed": true, "event_id": "e-105", "at_ms": 1765999500000, "history": [71, 80, 87] }
+      ],
+      "gap": "coverage is measured per gate run over the changed code files only; there is no whole-repo coverage"
+    }
+  },
+  "summary": {
+    "factory": "alpha-factory",
+    "tickets": { "total": 8, "open": 5, "closed": 3, "in_progress": 2, "held_gates": 1, "escalated": 1, "awaiting_pm": 1 },
+    "stages": { "code": 1, "gate": 1, "pm": 1, "spec": 1, "ticket": 1 },
+    "overdue": ["GH-101", "GH-105"],
+    "attention": 3,
+    "coverage_percent": 87
+  }
+}
