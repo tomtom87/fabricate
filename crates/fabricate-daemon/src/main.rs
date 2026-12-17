@@ -28,6 +28,7 @@
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
+//! fabricated --all-projects run
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
 //! fabricated --config fabricate.toml pm brief <ticket> [--shareable]
 //! fabricated pm template
@@ -156,9 +157,11 @@ use fabricate_core::tickets::TicketReader;
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 
+mod multiplex;
+
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -174,18 +177,31 @@ fn main() -> ExitCode {
 fn real_main(args: &[String]) -> Res<()> {
     let mut config: Option<PathBuf> = None;
     let mut project: Option<String> = None;
+    let mut all_projects = false;
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(it.next().ok_or(USAGE)?.into()),
             "--project" => project = Some(it.next().ok_or(USAGE)?.into()),
+            "--all-projects" => all_projects = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
             }
             _ => rest.push(a.clone()),
         }
+    }
+    if all_projects {
+        // Every registered project in one daemon: `run` only, no other
+        // global flag.
+        if config.is_some() || project.is_some() {
+            return Err("--all-projects cannot be combined with --config or --project".into());
+        }
+        if rest.as_slice() != ["run"] {
+            return Err(USAGE.into());
+        }
+        return run_all_projects();
     }
     let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
     if cmd == "pm" && tail.first().map(String::as_str) == Some("template") {
@@ -369,6 +385,20 @@ fn print(v: &Value) -> Res<()> {
     writeln!(out, "{v}")?;
     out.flush()?;
     Ok(())
+}
+
+/// `v` with `"project": name` inserted when `project` is `Some` (the
+/// `--all-projects` lines; single-project output is unchanged).
+fn tagged(v: Value, project: Option<&str>) -> Value {
+    match (v, project) {
+        (mut v, Some(name)) if v.is_object() => {
+            v.as_object_mut()
+                .unwrap()
+                .insert("project".to_owned(), json!(name));
+            v
+        }
+        (v, _) => v,
+    }
 }
 
 fn outcome_json(o: &Outcome) -> Option<Value> {
@@ -1397,16 +1427,19 @@ fn probe(cfg: &Config) -> Res<()> {
 /// the running dispatcher in place, everything else is dispatched as
 /// before. A file that cannot be read (already handled) falls through to
 /// the dispatcher, which reports it gone.
-fn handle_event(d: &mut Dispatcher, path: &Path) -> Res<()> {
+fn handle_event(d: &mut Dispatcher, path: &Path, project: Option<&str>) -> Res<()> {
     if d.inbox()
         .read(path)
         .is_ok_and(|e| e.kind == "config.changed")
     {
         return match d.apply_config_changed(path) {
-            Ok(Some(v)) => print(&v),
+            Ok(Some(v)) => print(&tagged(v, project)),
             Ok(None) => Ok(()),
             Err(e) => {
-                print(&json!({ "status": "reload_failed", "error": e }))?;
+                print(&tagged(
+                    json!({ "status": "reload_failed", "error": e }),
+                    project,
+                ))?;
                 eprintln!("fabricated: config reload failed: {e}");
                 Ok(())
             }
@@ -1415,7 +1448,7 @@ fn handle_event(d: &mut Dispatcher, path: &Path) -> Res<()> {
     match d.handle(path) {
         Ok(o) => {
             if let Some(v) = outcome_json(&o) {
-                print(&v)?;
+                print(&tagged(v, project))?;
             }
         }
         Err(e) => eprintln!("fabricated: {}: {e}", path.display()),
@@ -1468,10 +1501,29 @@ fn run(cfg: &Config) -> Res<()> {
             if !Inbox::is_event_file(path) {
                 continue;
             }
-            handle_event(&mut d, path)?;
+            handle_event(&mut d, path, None)?;
         }
     }
     Ok(())
+}
+
+/// `--all-projects run`: every registered project in one daemon process.
+/// Every line a project produces carries `"project": <name>`; the final
+/// line carries `"projects": [names]`.
+fn run_all_projects() -> Res<()> {
+    let projects = multiplex::registered_projects()?;
+    multiplex::run_all(
+        projects,
+        |cfg| Ok(Dispatcher::open(cfg)?),
+        |name, d, path| handle_event(d, path, Some(name)),
+        |v| print(&v),
+        |name, o| {
+            if let Some(v) = outcome_json(o) {
+                print(&tagged(v, Some(name)))?;
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
