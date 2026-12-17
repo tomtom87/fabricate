@@ -149,3 +149,23 @@ Flow: [F18](flow/F18-webhook.md). The issue-source stage is shown in
 listener, with a fake `gh` and a scripted planner, not a real GitHub delivery. One F20 test
 keeps a live `fabricated run` daemon and live `work` processes up, so the delivery
 reaches `spec.saved` with no drain by hand.
+
+## All projects in one listener
+
+`fabricated --all-projects webhook [--listen <addr>]` serves every project in the registry from one loopback listener (default `127.0.0.1:8787`; `--listen` must be loopback). It prints one JSON line `{"status":"listening","addr":...,"path":"/webhook/<project>","projects":<registry path>}` and then blocks until killed. It takes no lock.
+
+A delivery goes to `POST /webhook/<project>`, where `<project>` is the registered name (percent-encoding allowed, a query string ignored). Each project verifies the signature with its own `[webhook] secret`, and accepted deliveries land in that project's inbox and are de-duplicated in that project's `<state_root>/webhook/seen`, through the same delivery handling as `fabricated webhook`. The project's own `[webhook] path` and `[webhook] listen` are not used. The registry is read on every request, so projects added to or removed from it are served or refused on the next delivery without a restart.
+
+Errors are JSON and never stop the listener:
+
+| Case | Status | `reason` |
+|---|---|---|
+| project not registered | 404 | `unknown_project` |
+| path is not `/webhook/<project>` | 404 | (none) |
+| registry unreadable or invalid | 503 | `registry_unreadable` |
+| project config does not load | 503 | `config_unloadable` |
+| project has no usable `[webhook] secret`, or `seen_limit` 0 | 503 | `webhook_unconfigured` |
+| inbox cannot be opened | 500 | (none) |
+| method is not POST | 405, `Allow: POST` | (none) |
+
+`--all-projects` cannot be combined with `--config` or `--project`, and works only with `run` and `webhook`. A missing or invalid registry does not stop startup; its deliveries answer 404 or 503.
