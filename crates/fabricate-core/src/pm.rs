@@ -730,6 +730,22 @@ pub fn shareable(cfg: &Config, text: &str) -> String {
     redact_paths(&s)
 }
 
+/// The briefing for `ticket` (`pm brief`): the text of
+/// `state/plant-manager/<ticket>/briefing.md`, with the local paths
+/// taken out when `shareable`.
+pub fn briefing(cfg: &Config, ticket: &str, shareable: bool) -> Result<String, String> {
+    crate::worktree::ticket_branch(ticket).map_err(|e| e.to_string())?;
+    let p = ticket_dir(&cfg.factory.state_root, ticket).join("briefing.md");
+    let text = std::fs::read_to_string(&p).map_err(|_| {
+        format!("no briefing for {ticket}: no review has been requested for it yet")
+    })?;
+    Ok(if shareable {
+        crate::pm::shareable(cfg, &text)
+    } else {
+        text
+    })
+}
+
 fn redact_paths(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let is_path = |c: char| {
@@ -853,6 +869,33 @@ pub fn decide_and_post(
         Ok(None)
     };
     Ok((ev, posted))
+}
+
+/// [`decide_and_post`] as one JSON result: the event id, kind, ticket,
+/// revision and decision, the posted number as `"posted"` (null when
+/// nothing was posted or the comment failed), and `"post_error"` — null
+/// on success, the comment failure's message otherwise.
+pub fn decide_record(
+    cfg: &Config,
+    ticket: &str,
+    decision: Decision,
+    note: Option<&str>,
+    by: &str,
+) -> Result<Value, String> {
+    let (ev, posted) = decide_and_post(cfg, ticket, decision, note, by)?;
+    let (posted, post_error) = match posted {
+        Ok(n) => (json!(n), Value::Null),
+        Err(e) => (Value::Null, json!(e)),
+    };
+    Ok(json!({
+        "event_id": ev.id,
+        "kind": ev.kind,
+        "ticket": ticket,
+        "revision": ev.payload["revision"],
+        "decision": ev.payload["decision"],
+        "posted": posted,
+        "post_error": post_error,
+    }))
 }
 
 /// Post the decision `ev` announces as a comment on the ticket's pull

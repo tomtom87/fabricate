@@ -838,3 +838,25 @@ fn resolve(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
         ),
     ))
 }
+
+/// Emit the `gate.resolve` event for a held gate into the inbox and
+/// report where it landed: `{"event_id", "kind", "file"}` (the file
+/// path as a string). `decision` must be `pass` or `fail`.
+pub fn resolve_record(
+    cfg: &Config,
+    ticket: &str,
+    decision: &str,
+    reason: &str,
+    by: &str,
+    source: &str,
+) -> Result<Value, String> {
+    if decision != "pass" && decision != "fail" {
+        return Err(format!("decision must be pass or fail (got {decision})"));
+    }
+    let event = Event::gate_resolve(ticket, decision, reason, by, source);
+    let path = crate::inbox::Inbox::open(&cfg.factory.state_root)
+        .map_err(|e| e.to_string())?
+        .emit(&event)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+}

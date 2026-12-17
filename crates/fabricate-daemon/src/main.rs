@@ -1179,9 +1179,8 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     if !rest.is_empty() {
         return Err(USAGE.into());
     }
-    let event = Event::gate_resolve(ticket, decision, &reason, &by, "cli");
-    let path = Inbox::open(&cfg.factory.state_root)?.emit(&event)?;
-    print(&json!({ "event_id": event.id, "kind": event.kind, "file": path }))
+    let v = fabricate_core::gate::resolve_record(cfg, ticket, decision, &reason, &by, "cli")?;
+    print(&v)
 }
 
 /// The outside watchdog (docs/watchdog.md): one check, then exit.
@@ -1250,16 +1249,13 @@ fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
     let (ticket, rest) = rest.split_first().ok_or(usage)?;
     match sub.as_str() {
         "brief" => {
-            fabricate_core::worktree::ticket_branch(ticket)?;
-            let p = pm::ticket_dir(&cfg.factory.state_root, ticket).join("briefing.md");
-            let text = std::fs::read_to_string(&p).map_err(|_| {
-                format!("no briefing for {ticket}: no review has been requested for it yet")
-            })?;
-            match rest {
-                [] => print!("{text}"),
-                [f] if f == "--shareable" => print!("{}", pm::shareable(cfg, &text)),
+            let shareable = match rest {
+                [] => false,
+                [f] if f == "--shareable" => true,
                 _ => return Err(usage.into()),
-            }
+            };
+            let text = pm::briefing(cfg, ticket, shareable)?;
+            print!("{text}");
             Ok(())
         }
         "decide" => {
@@ -1278,23 +1274,16 @@ fn plant_manager(cfg: &Config, args: &[String]) -> Res<()> {
             if !rest.is_empty() {
                 return Err(usage.into());
             }
-            let (ev, posted) = pm::decide_and_post(cfg, ticket, decision, note.as_deref(), &by)?;
+            let mut v = pm::decide_record(cfg, ticket, decision, note.as_deref(), &by)?;
             // The decision is already recorded and announced; a comment that
             // cannot be posted is reported and the command still succeeds.
-            let posted = match posted {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!(
-                        "fabricated: the decision was recorded but the GitHub comment failed: {e}"
-                    );
-                    None
-                }
-            };
-            print(&json!({
-                "event_id": ev.id, "kind": ev.kind, "ticket": ticket,
-                "revision": ev.payload["revision"], "decision": ev.payload["decision"],
-                "posted": posted,
-            }))
+            if let Some(e) = v.get("post_error").and_then(Value::as_str) {
+                eprintln!(
+                    "fabricated: the decision was recorded but the GitHub comment failed: {e}"
+                );
+            }
+            v.as_object_mut().unwrap().remove("post_error");
+            print(&v)
         }
         _ => Err(usage.into()),
     }

@@ -16,6 +16,7 @@ pub mod event;
 pub mod forge;
 pub mod gate;
 pub mod grill;
+pub mod gui_api;
 pub mod hardware;
 pub mod hmac;
 pub mod inbox;

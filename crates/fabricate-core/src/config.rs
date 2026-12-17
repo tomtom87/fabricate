@@ -403,6 +403,14 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The path `load` was given, or an error when the config came from
+    /// text with no path.
+    pub fn source_file(&self) -> Result<&Path, String> {
+        self.source_path
+            .as_deref()
+            .ok_or_else(|| "config file path unknown".to_owned())
+    }
+
     /// Where ticket worktrees go: `worktrees.root`, or `<state_root>/worktrees`.
     pub fn worktrees_root(&self) -> PathBuf {
         self.worktrees

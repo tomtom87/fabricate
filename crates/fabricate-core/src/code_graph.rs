@@ -749,6 +749,17 @@ fn workspace_packages(meta: &Value) -> Result<Vec<&Value>, String> {
         .collect())
 }
 
+/// The graph at one level: `"crate"` (the default) is [`code_graph`],
+/// `"module"` is [`code_graph_modules`]; any other level is an error
+/// naming it.
+pub fn graph_at_level(cfg: &Config, level: &str) -> Result<Value, String> {
+    match level {
+        "crate" => Ok(code_graph(cfg)),
+        "module" => Ok(code_graph_modules(cfg)),
+        other => Err(format!("level must be one of crate, module (got {other})")),
+    }
+}
+
 /// The managed repo's code dependency graph (s44): one JSON object,
 /// never an error and never a panic. The nodes are the Rust crate nodes
 /// (sorted by name) followed, per language in the order python,

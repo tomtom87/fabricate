@@ -558,3 +558,29 @@ fn redaction_takes_paths_and_leaves_prose_urls_and_relative_paths() {
         "file names inside a local path go too"
     );
 }
+
+#[test]
+fn gui_pm_decide_records_a_decision() {
+    let r = rig("");
+    r.on_pr();
+
+    // The rig's config is a string; write `toml_of(&r)` to a file that
+    // loads to the same state root and register it in a temp registry.
+    let cfg_file = r.dir.path().join("fabricate.toml");
+    std::fs::write(&cfg_file, toml_of(&r)).unwrap();
+    let reg = r.dir.path().join("projects.toml");
+    fabricate_core::projects::add_project(&reg, "rig", &cfg_file, false).unwrap();
+
+    let v =
+        fabricate_core::gui_api::pm_decide(&reg, Some("rig"), "T-1", "approve", Some("ship it"))
+            .unwrap();
+    assert_eq!(v["ticket"], json!("T-1"));
+    assert_eq!(v["decision"], json!("approve"));
+    assert!(v.get("post_error").is_some(), "{v}");
+    assert!(v["post_error"].is_null(), "{v}");
+
+    let e =
+        fabricate_core::gui_api::pm_decide(&reg, Some("rig"), "T-1", "approve", Some("ship it"))
+            .unwrap_err();
+    assert!(e.contains("already decided"), "{e}");
+}

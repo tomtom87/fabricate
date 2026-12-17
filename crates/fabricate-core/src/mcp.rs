@@ -850,11 +850,50 @@ fn project_tool_error(e: ProjectError) -> ToolError {
     }
 }
 
+/// The named registered project's config (or the registry's selected
+/// project's when `project` is `None`), loaded and resolved the way the
+/// daemon loads it, with the resolved project name. An unreadable
+/// registry, an unknown project (or no selection) or an unloadable
+/// config is a [`ProjectError`].
+pub fn load_project_config(
+    registry: &Path,
+    project: Option<&str>,
+) -> Result<(String, Config), ProjectError> {
+    let name = project.map(str::to_owned);
+    let unreadable = |message: String| ProjectError {
+        message,
+        reason: Some("registry_unreadable"),
+        project: name.clone(),
+    };
+    let unloadable = |message: String| ProjectError {
+        message,
+        reason: Some(projects::REASON_CONFIG_UNLOADABLE),
+        project: name.clone(),
+    };
+    let reg = projects::load_checked(registry).map_err(|e| unreadable(e.to_string()))?;
+    let cfg_path = projects::resolve_checked(&reg, project).map_err(|e| match e {
+        projects::ResolveError::Unknown(m) => ProjectError {
+            message: m,
+            reason: Some("unknown_project"),
+            project: name.clone(),
+        },
+        projects::ResolveError::RegistryUnreadable(m) => unreadable(m),
+        projects::ResolveError::Other(m) => unloadable(m),
+    })?;
+    let resolved = reg
+        .projects
+        .iter()
+        .find(|p| p.config == cfg_path)
+        .expect("resolve_checked only returns listed configs")
+        .name
+        .clone();
+    let cfg = Config::load_resolved(&cfg_path).map_err(|e| unloadable(e.to_string()))?;
+    Ok((resolved, cfg))
+}
+
 /// The config a tool's optional `project` argument selects: absent, the
 /// server's own config (byte-for-byte unchanged); present, the named
-/// registered project's config, loaded and resolved the way the daemon
-/// loads it. An unreadable registry, an unknown project or an
-/// unloadable config is a tool error.
+/// registered project's config through [`load_project_config`].
 fn project_config<'a>(
     cfg: &'a Config,
     project: Option<&str>,
@@ -863,28 +902,12 @@ fn project_config<'a>(
         return Ok(Cow::Borrowed(cfg));
     };
     let name = name.to_owned();
-    let unreadable = |message: String| ProjectError {
+    let path = projects::registry_path_from_env().map_err(|message| ProjectError {
         message,
         reason: Some("registry_unreadable"),
         project: Some(name.clone()),
-    };
-    let unloadable = |message: String| ProjectError {
-        message,
-        reason: Some(projects::REASON_CONFIG_UNLOADABLE),
-        project: Some(name.clone()),
-    };
-    let path = projects::registry_path_from_env().map_err(unreadable)?;
-    let reg = projects::load_checked(&path).map_err(|e| unreadable(e.to_string()))?;
-    let cfg_path = projects::resolve_checked(&reg, Some(&name)).map_err(|e| match e {
-        projects::ResolveError::Unknown(m) => ProjectError {
-            message: m,
-            reason: Some("unknown_project"),
-            project: Some(name.clone()),
-        },
-        projects::ResolveError::RegistryUnreadable(m) => unreadable(m),
-        projects::ResolveError::Other(m) => unloadable(m),
     })?;
-    let cfg = Config::load_resolved(&cfg_path).map_err(|e| unloadable(e.to_string()))?;
+    let (_, cfg) = load_project_config(&path, Some(&name))?;
     Ok(Cow::Owned(cfg))
 }
 
@@ -964,11 +987,10 @@ fn run_tool_inner(
         "resolve_gate" => control_call(cfg, &decide_command("resolve", args, "reason")),
         "get_config" => Ok(crate::config_view::config_view(cfg)),
         "project_status" => crate::project_view::project_status(cfg),
-        "code_graph" => match args.get("level").and_then(Value::as_str).unwrap_or("crate") {
-            "crate" => Ok(crate::code_graph::code_graph(cfg)),
-            "module" => Ok(crate::code_graph::code_graph_modules(cfg)),
-            other => Err(format!("level must be one of crate, module (got {other})")),
-        },
+        "code_graph" => crate::code_graph::graph_at_level(
+            cfg,
+            args.get("level").and_then(Value::as_str).unwrap_or("crate"),
+        ),
         "list_projects" => {
             let path = projects::registry_path_from_env()?;
             if args
@@ -999,10 +1021,7 @@ fn run_tool_inner(
             projects::use_project(&path, args["name"].as_str().unwrap(), dry_run)
         }
         "set_config" => {
-            let path = cfg
-                .source_path
-                .as_ref()
-                .ok_or_else(|| "config file path unknown".to_owned())?;
+            let path = cfg.source_file()?;
             crate::config_edit::set_config(
                 path,
                 args["key"].as_str().unwrap(),
@@ -1016,10 +1035,7 @@ fn run_tool_inner(
             crate::plugins::list_plugins(cfg, args.get("kind").and_then(Value::as_str))
         }
         "add_plugin" => {
-            let path = cfg
-                .source_path
-                .as_ref()
-                .ok_or_else(|| "config file path unknown".to_owned())?;
+            let path = cfg.source_file()?;
             crate::plugins::add_plugin(
                 path,
                 args["name"].as_str().unwrap(),
@@ -1033,10 +1049,7 @@ fn run_tool_inner(
             )
         }
         "remove_plugin" => {
-            let path = cfg
-                .source_path
-                .as_ref()
-                .ok_or_else(|| "config file path unknown".to_owned())?;
+            let path = cfg.source_file()?;
             crate::plugins::remove_plugin(
                 path,
                 args["name"].as_str().unwrap(),
@@ -1054,10 +1067,7 @@ fn run_tool_inner(
 /// The enable/disable tools share one path: the config file path check of
 /// the other plugin tools, then `set_plugin_enabled` with the fixed state.
 fn toggle_plugin(cfg: &Config, args: &Value, enabled: bool) -> Result<Value, String> {
-    let path = cfg
-        .source_path
-        .as_ref()
-        .ok_or_else(|| "config file path unknown".to_owned())?;
+    let path = cfg.source_file()?;
     crate::plugins::set_plugin_enabled(
         path,
         args["name"].as_str().unwrap(),
