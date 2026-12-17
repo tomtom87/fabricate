@@ -312,3 +312,4 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
 | fabricated --config fabricate.toml mcp
 ```
+- s39: `fabricated --all-projects run` serves every registered project from one daemon process (see [PLAN.md](PLAN.md)). MCP itself is unchanged: `fabricated mcp` still serves one project per process (`--config`, `--project` or the selected project), and tools reach other projects through the `project` argument. Gap: no multiplexed MCP, control socket or webhook routing yet.
