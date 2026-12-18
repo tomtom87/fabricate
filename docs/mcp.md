@@ -57,6 +57,8 @@ a missing or wrongly typed argument, or an unknown argument is a JSON-RPC
 
 ## Ticket context
 
+The CLI equivalents are `fabricated --config fabricate.toml tickets` and `fabricated --config fabricate.toml ticket <id>`, which print the same JSON (s47).
+
 `list_tickets` and `get_ticket` answer in words, not bare ticket numbers. A ticket is tracked
 when it has a ticket record or appears in the inbox history. Each entry has `ticket`, `title`
 (the first heading of its spec, else the fetched issue's title), `open`, `branch`, `stage` and

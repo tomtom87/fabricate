@@ -17,7 +17,7 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
    Standalone crate (`fabricate-desktop`, excluded from the root workspace so
    headless servers without WebKit/GTK headers stay green). Resolves the
    project registry path once at startup (`projects::registry_path_from_env()`)
-   and exposes 17 `#[tauri::command]` handlers that forward one-for-one to
+   and exposes 21 `#[tauri::command]` handlers that forward one-for-one to
    `fabricate_core::gui_api`:
    - `gui_registry_path`
    - `gui_list_projects`, `gui_add_project`, `gui_remove_project`, `gui_use_project`
@@ -28,10 +28,11 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
    - `gui_pm_brief`, `gui_pm_decide`
    - `gui_gate_resolve`
    - `gui_probe_hardware`, `gui_wizard_check`, `gui_onboard_repo` (s46)
+   - `gui_list_tickets`, `gui_get_ticket`, `gui_open_ticket`, `gui_add_plugin` (s47)
 3. **Dependency-free UI (`apps/desktop/ui/`):**
-   Plain HTML, CSS (light & dark via `prefers-color-scheme`), and ES modules
+   Plain HTML, CSS (light & dark themes switched by `data-theme` on `<html>`, dark by default), and ES modules
    (`index.html`, `styles.css`, `app.js`, `lib.js`) with zero npm packages,
-   zero bundlers, zero network URLs, and **zero timers** (refreshes on user
+   zero bundlers, zero network requests (GitHub links are plain anchors the user clicks), and **zero timers** (refreshes on user
    action and after every mutating command, per [RULES.md](RULES.md) §1).
 
 ## Views
@@ -93,3 +94,12 @@ node --test apps/desktop/ui/tests/lib.test.mjs
 - Built and verified on Linux (x86_64) against a local project registry;
   macOS and Windows bundles (`bundle.active = false`) are not packaged yet;
   remote daemon connections are not built yet.
+
+## s47: GUI polish and CLI parity
+
+- **Dark mode (default):** the app starts in dark mode. The *Light*/*Dark* toggle in the tab bar switches themes and remembers the choice in `localStorage` (`fabricate.theme`); storage access is guarded so headless tests and locked-down webviews fall back to dark.
+- **One reusable modal:** every user-input flow goes through a single accessible dialog (`modalModel` / `validateModal` in `lib.js`, one overlay in `index.html`, one controller in `app.js`). It renders typed fields (text, path, select, checkbox, textarea), validates required fields, shows errors inside the dialog, and closes on Cancel, backdrop click or Escape. It is used by *Add project…* (sidebar), *Open ticket…* (Factory Floor header, `gui_open_ticket`) and *Add plugin…* (Plugins section, `gui_add_plugin`).
+- **GitHub links:** the Factory Floor and Review & Gates headers link the repository; ticket ids on floor cards and in the review list/detail link to the GitHub issue; floor cards show a *PR #n* link when a pull request exists. Links open in a new tab (`target="_blank" rel="noopener noreferrer"`). The data comes from `gui_project_status` (`repo_url`) and ticket summaries (`issue_number`, `github_url`).
+- **Structured Config form:** the Config & Plugins tab shows a form grouped by section, built from `gui_get_config`'s new `fields` metadata (`key`, `section`, `label`, `type`: string/number/boolean/enum/secret_ref, `value`, `editable`, `options`). Booleans are checkboxes, enums are selects, secret references are read-only badges. *Dry-run preview* runs `gui_set_config` with `dryRun` for each changed field and shows the diffs; *Save* writes them. Both are disabled until something changes.
+- **CLI parity for agents:** `fabricated --config fabricate.toml tickets` prints every tracked ticket (the same JSON as the MCP `list_tickets` tool, `ticket_view::list`) and `fabricated --config fabricate.toml ticket <id>` prints one ticket in full (same as MCP `get_ticket`, `ticket_view::detail`). Both are read-only and take no lock.
+- Headless additions in `gui_api`: `list_tickets`, `get_ticket`, `open_ticket` (emits `ticket.opened`, refuses an empty name) and `add_plugin` (dry-run supported); `get_config` adds `fields` from `config_edit::config_form_fields`.
