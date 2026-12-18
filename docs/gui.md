@@ -17,7 +17,7 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
    Standalone crate (`fabricate-desktop`, excluded from the root workspace so
    headless servers without WebKit/GTK headers stay green). Resolves the
    project registry path once at startup (`projects::registry_path_from_env()`)
-   and exposes 14 `#[tauri::command]` handlers that forward one-for-one to
+   and exposes 17 `#[tauri::command]` handlers that forward one-for-one to
    `fabricate_core::gui_api`:
    - `gui_registry_path`
    - `gui_list_projects`, `gui_add_project`, `gui_remove_project`, `gui_use_project`
@@ -27,6 +27,7 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
    - `gui_list_plugins`, `gui_set_plugin_enabled`
    - `gui_pm_brief`, `gui_pm_decide`
    - `gui_gate_resolve`
+   - `gui_probe_hardware`, `gui_wizard_check`, `gui_onboard_repo` (s46)
 3. **Dependency-free UI (`apps/desktop/ui/`):**
    Plain HTML, CSS (light & dark via `prefers-color-scheme`), and ES modules
    (`index.html`, `styles.css`, `app.js`, `lib.js`) with zero npm packages,
@@ -50,6 +51,21 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
   JavaScript/TypeScript, and Go.
 - **Config & Plugins:** sorted configuration table, config editor with
   dry-run diff preview before apply, and plugin enable/disable toggles.
+- **Wizard (s46):** three numbered steps.
+  1. *Hardware probe* calls gui_probe_hardware, which measures the machine in
+     a scratch temp dir (nothing is written to any project) and returns
+     hardware, tier, machine profile (git version, filesystem, backend), the
+     git/gh/cargo/node/python3 tool lookup, and a one-line summary.
+  2. *Onboard a repo* calls gui_onboard_repo with a project name, a local git
+     repo path and an optional state root. *Preview (dry run)* writes nothing;
+     *Onboard* writes a minimal fabricate.toml when the repo has none (an
+     existing one is validated and never overwritten) and registers the
+     project. A failed registration rolls the created config back.
+  3. *Readiness check* calls gui_wizard_check for the active project and shows
+     an overall pass/warn/fail verdict plus eight checks (configuration, git
+     repository, git tool, state root, inbox, hardware wizard report, repo
+     readiness, autonomy), each with a detail and hint. The check is
+     read-only.
 
 ## Building and testing
 
@@ -75,5 +91,5 @@ node --test apps/desktop/ui/tests/lib.test.mjs
 ## Current limitations
 
 - Built and verified on Linux (x86_64) against a local project registry;
-  macOS and Windows bundles (`bundle.active = false`) and hardware wizard
-  screens are not packaged yet.
+  macOS and Windows bundles (`bundle.active = false`) are not packaged yet;
+  remote daemon connections are not built yet.
