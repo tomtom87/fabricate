@@ -72,6 +72,7 @@ pub fn project_status(registry: &Path, project: Option<&str>) -> Result<Value, S
         "config": cfg.source_file()?.to_string_lossy(),
         "status": status,
         "summary": crate::project_view::summarize(&status),
+        "repo_url": crate::ticket_view::github_repo_url(&cfg),
     }))
 }
 
@@ -81,10 +82,12 @@ pub fn code_graph(registry: &Path, project: Option<&str>, level: &str) -> Result
     crate::code_graph::graph_at_level(&cfg, level)
 }
 
-/// Wraps `config_view::config_view`: the project's configuration, with no secret values.
+/// Wraps `config_view::config_view`: the project's configuration, with no secret values, plus `fields`, the structured form metadata.
 pub fn get_config(registry: &Path, project: Option<&str>) -> Result<Value, String> {
     let (_, cfg) = resolve(registry, project)?;
-    Ok(crate::config_view::config_view(&cfg))
+    let mut v = crate::config_view::config_view(&cfg);
+    v["fields"] = json!(crate::config_edit::config_form_fields(&cfg));
+    Ok(v)
 }
 
 /// Wraps `config_edit::set_config`: change one setting in the project's fabricate.toml by key; a dry run validates without writing.
@@ -97,6 +100,66 @@ pub fn set_config(
 ) -> Result<Value, String> {
     let (_, cfg) = resolve(registry, project)?;
     crate::config_edit::set_config(cfg.source_file()?, key, value, dry_run)
+}
+
+/// Wraps `ticket_view::list`: every tracked ticket with its context.
+pub fn list_tickets(registry: &Path, project: Option<&str>) -> Result<Value, String> {
+    let (_, cfg) = resolve(registry, project)?;
+    Ok(json!(crate::ticket_view::list(&cfg)?))
+}
+
+/// Wraps `ticket_view::detail`: the full view of one tracked ticket.
+pub fn get_ticket(registry: &Path, project: Option<&str>, ticket: &str) -> Result<Value, String> {
+    let (_, cfg) = resolve(registry, project)?;
+    crate::ticket_view::detail(&cfg, ticket)
+}
+
+/// Open a ticket: emit `ticket.opened` into the project's inbox. An
+/// empty or whitespace ticket name is refused before anything is written.
+pub fn open_ticket(
+    registry: &Path,
+    project: Option<&str>,
+    ticket: &str,
+    base: Option<&str>,
+) -> Result<Value, String> {
+    let (_, cfg) = resolve(registry, project)?;
+    let ticket = ticket.trim();
+    if ticket.is_empty() {
+        return Err("ticket name must not be empty or whitespace".to_owned());
+    }
+    let event = crate::event::Event::ticket_opened(ticket, base.filter(|s| !s.trim().is_empty()));
+    let inbox = crate::inbox::Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let path = inbox.emit(&event).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "event_id": event.id,
+        "kind": event.kind,
+        "ticket": ticket,
+        "file": path,
+    }))
+}
+
+/// Wraps `plugins::add_plugin`: add one plugin to the project's fabricate.toml.
+#[allow(clippy::too_many_arguments)]
+pub fn add_plugin(
+    registry: &Path,
+    project: Option<&str>,
+    name: &str,
+    kind: &str,
+    source: &str,
+    version: Option<&str>,
+    enabled: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let (_, cfg) = resolve(registry, project)?;
+    crate::plugins::add_plugin(
+        cfg.source_file()?,
+        name,
+        kind,
+        source,
+        version.filter(|s| !s.trim().is_empty()),
+        enabled,
+        dry_run,
+    )
 }
 
 /// Wraps `plugins::list_plugins`: the plugin/source registry in the project's fabricate.toml.

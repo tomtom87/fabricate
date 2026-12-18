@@ -16,6 +16,24 @@ import {
   probeModel,
   checkModel,
   onboardModel,
+  resolveTheme,
+  nextTheme,
+  readStoredTheme,
+  writeStoredTheme,
+  modalModel,
+  validateModal,
+  addProjectModal,
+  openTicketModal,
+  addPluginModal,
+  githubRepoUrl,
+  githubIssueUrl,
+  githubPrUrl,
+  ticketLinks,
+  statusRepoUrl,
+  prLabel,
+  configFormModel,
+  configFieldValue,
+  configFormChanges,
 } from "../lib.js";
 
 const fixture = (name) =>
@@ -87,6 +105,7 @@ test("floorModel: header, counts and coverage from the status fixture", () => {
   assert.equal(m.factory, "alpha-factory");
   assert.equal(m.version, "0.9.3");
   assert.equal(m.repo, "tom/alpha");
+  assert.equal(m.repoUrl, "https://github.com/tom/alpha");
   assert.deepEqual(m.counts, {
     open: 5,
     in_progress: 2,
@@ -191,6 +210,7 @@ test("floorModel: null input gives an empty floor, never a crash", () => {
   });
   assert.equal(m.coveragePercent, null);
   assert.equal(m.coverageMin, null);
+  assert.equal(m.repoUrl, null);
   assert.equal(m.lanes.length, 7);
   assert.ok(m.lanes.every((l) => l.tickets.length === 0));
   assert.deepEqual(m.attention, []);
@@ -240,9 +260,24 @@ test("floorModel: a ticket at an unknown stage goes to the other lane", () => {
     label: "Other",
     medianText: "—",
     tickets: [
-      { ticket: "GH-9", title: "Mystery", stage: "wiring", etaText: "—", overdue: false, flags: [] },
+      { ticket: "GH-9", title: "Mystery", stage: "wiring", etaText: "—", overdue: false, flags: [], issueUrl: null, prUrl: null, prText: null },
     ],
   });
+});
+
+test("floorModel: ticket cards carry issue and PR links from the fixture", () => {
+  const m = floorModel(status);
+  const card = (ticket) =>
+    m.lanes.flatMap((l) => l.tickets).find((t) => t.ticket === ticket);
+  assert.equal(card("GH-103").issueUrl, "https://github.com/tom/alpha/issues/103");
+  assert.equal(card("GH-103").prUrl, null);
+  assert.equal(card("GH-103").prText, null);
+  // A PR given as a URL string links and is labelled from the URL.
+  assert.equal(card("GH-101").prUrl, "https://github.com/tom/alpha/pull/41");
+  assert.equal(card("GH-101").prText, "PR #41");
+  // A PR given as an object {number, url} links to its url.
+  assert.equal(card("GH-105").prUrl, "https://github.com/tom/alpha/pull/45");
+  assert.equal(card("GH-105").prText, "PR #45");
 });
 
 test("reviewQueue: held gates and PM reviews, in ticket order", () => {
@@ -251,11 +286,13 @@ test("reviewQueue: held gates and PM reviews, in ticket order", () => {
       ticket: "GH-102",
       kind: "gate",
       text: "GH-102 (Fix the flaky merge job): gate held, waiting for a pass/fail resolve",
+      issueUrl: "https://github.com/tom/alpha/issues/102",
     },
     {
       ticket: "GH-105",
       kind: "pm",
       text: "GH-105 (Add retry to the webhook): plant manager decision pending",
+      issueUrl: "https://github.com/tom/alpha/issues/105",
     },
   ]);
 });
@@ -596,4 +633,377 @@ test("onboardModel: a real onboard and null input", () => {
     configText: "",
     dryRun: false,
   });
+});
+
+// ---------------------------------------------------------------------------
+// theme
+// ---------------------------------------------------------------------------
+
+function memoryStorage() {
+  const store = new Map();
+  return {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+  };
+}
+
+test("resolveTheme: only the exact string 'light' is light, default dark", () => {
+  assert.equal(resolveTheme("light"), "light");
+  assert.equal(resolveTheme("dark"), "dark");
+  assert.equal(resolveTheme(null), "dark");
+  assert.equal(resolveTheme(undefined), "dark");
+  assert.equal(resolveTheme("Light"), "dark");
+  assert.equal(resolveTheme("blue"), "dark");
+});
+
+test("nextTheme flips between light and dark", () => {
+  assert.equal(nextTheme("light"), "dark");
+  assert.equal(nextTheme("dark"), "light");
+});
+
+test("readStoredTheme: missing storage, empty storage and invalid values are dark", () => {
+  assert.equal(readStoredTheme(null), "dark");
+  assert.equal(readStoredTheme(undefined), "dark");
+  const storage = memoryStorage();
+  assert.equal(readStoredTheme(storage), "dark");
+  storage.setItem("fabricate.theme", "light");
+  assert.equal(readStoredTheme(storage), "light");
+  storage.setItem("fabricate.theme", "nonsense");
+  assert.equal(readStoredTheme(storage), "dark");
+});
+
+test("readStoredTheme: a throwing storage falls back to dark", () => {
+  const bad = { getItem: () => { throw new Error("denied"); } };
+  assert.equal(readStoredTheme(bad), "dark");
+});
+
+test("writeStoredTheme: stores the resolved theme and returns it", () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+  };
+  assert.equal(writeStoredTheme(storage, "light"), "light");
+  assert.equal(store.get("fabricate.theme"), "light");
+  assert.equal(writeStoredTheme(storage, "bogus"), "dark");
+  assert.equal(store.get("fabricate.theme"), "dark");
+  // Round trip.
+  assert.equal(readStoredTheme(storage), "dark");
+  writeStoredTheme(storage, "light");
+  assert.equal(readStoredTheme(storage), "light");
+});
+
+test("writeStoredTheme: missing or throwing storage is ignored", () => {
+  assert.equal(writeStoredTheme(null, "light"), "light");
+  assert.equal(writeStoredTheme(null, "bogus"), "dark");
+  assert.equal(writeStoredTheme(undefined, "dark"), "dark");
+  const bad = { setItem: () => { throw new Error("full"); } };
+  assert.equal(writeStoredTheme(bad, "light"), "light");
+});
+
+// ---------------------------------------------------------------------------
+// modal
+// ---------------------------------------------------------------------------
+
+test("modalModel: normalizes labels, defaults and field shapes", () => {
+  const m = modalModel({
+    title: "T",
+    fields: [
+      { name: "a", label: "A", type: "text", required: true, placeholder: "p", value: "v", hint: "h" },
+      { name: "b", label: "B", type: "select", options: ["x", { value: "y", label: "Why" }] },
+      { name: "c", label: "C", type: "weird" },
+      { name: "d", label: "D", type: "checkbox", value: true },
+    ],
+  });
+  assert.equal(m.title, "T");
+  assert.equal(m.submitLabel, "Save");
+  assert.equal(m.cancelLabel, "Cancel");
+  assert.deepEqual(m.fields[0], {
+    name: "a",
+    label: "A",
+    type: "text",
+    required: true,
+    placeholder: "p",
+    value: "v",
+    options: null,
+    hint: "h",
+  });
+  assert.deepEqual(m.fields[1].options, [
+    { value: "x", label: "x" },
+    { value: "y", label: "Why" },
+  ]);
+  // Unknown field types become "text".
+  assert.deepEqual(m.fields[2], { name: "c", label: "C", type: "text", required: false, placeholder: "", value: "", options: null, hint: "" });
+  assert.equal(m.fields[3].type, "checkbox");
+  assert.equal(m.fields[3].value, true);
+});
+
+test("modalModel: label defaults, missing fields, null input", () => {
+  const m = modalModel({ title: "t", fields: [], submitLabel: "Go", cancelLabel: "No" });
+  assert.equal(m.submitLabel, "Go");
+  assert.equal(m.cancelLabel, "No");
+  assert.deepEqual(m.fields, []);
+  assert.deepEqual(modalModel(null), { title: "", submitLabel: "Save", cancelLabel: "Cancel", fields: [] });
+});
+
+test("validateModal: required empty or whitespace fails, strings are trimmed", () => {
+  const m = addProjectModal();
+  const bad = validateModal(m, { name: "   ", config: "" });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.errors, { name: "Name is required", config: "Config path is required" });
+  const good = validateModal(m, { name: "  alpha ", config: "/x/fabricate.toml" });
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.errors, {});
+  assert.deepEqual(good.values, { name: "alpha", config: "/x/fabricate.toml" });
+});
+
+test("validateModal: optional fields may be empty; checkbox becomes a boolean", () => {
+  const m = addPluginModal();
+  const v = validateModal(m, { name: "p", kind: "npm", source: "s", version: "  ", enabled: false });
+  assert.equal(v.ok, true);
+  assert.deepEqual(v.values, { name: "p", kind: "npm", source: "s", version: "", enabled: false });
+  const v2 = validateModal(m, { name: "p", kind: "npm", source: "s", enabled: true });
+  assert.equal(v2.values.enabled, true);
+});
+
+test("validateModal: missing values and null model are safe", () => {
+  assert.deepEqual(validateModal(null, null), { ok: true, errors: {}, values: {} });
+  const v = validateModal(openTicketModal(), {});
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.errors, { ticket: "Ticket is required" });
+  assert.deepEqual(v.values, { ticket: "", base: "" });
+});
+
+test("preset builders return the documented fields", () => {
+  const ap = addProjectModal();
+  assert.deepEqual(ap.fields.map((f) => [f.name, f.type, f.required]), [
+    ["name", "text", true],
+    ["config", "path", true],
+  ]);
+  assert.equal(ap.fields[1].placeholder, "/abs/path/fabricate.toml");
+
+  const ot = openTicketModal();
+  assert.deepEqual(ot.fields.map((f) => [f.name, f.type, f.required]), [
+    ["ticket", "text", true],
+    ["base", "text", false],
+  ]);
+  assert.equal(ot.fields[0].placeholder, "GH-123");
+  assert.equal(ot.fields[1].placeholder, "origin/main");
+
+  const pl = addPluginModal();
+  assert.deepEqual(pl.fields.map((f) => [f.name, f.type, f.required]), [
+    ["name", "text", true],
+    ["kind", "select", true],
+    ["source", "text", true],
+    ["version", "text", false],
+    ["enabled", "checkbox", false],
+  ]);
+  assert.deepEqual(pl.fields[1].options, [
+    { value: "github", label: "github" },
+    { value: "npm", label: "npm" },
+    { value: "homebrew", label: "homebrew" },
+    { value: "apt", label: "apt" },
+    { value: "graphify", label: "graphify" },
+  ]);
+  assert.equal(pl.fields[4].value, true);
+});
+
+// ---------------------------------------------------------------------------
+// GitHub links
+// ---------------------------------------------------------------------------
+
+test("githubRepoUrl: object form, github forge only, safe segments", () => {
+  assert.equal(
+    githubRepoUrl({ forge: "github", owner: "tom", name: "alpha" }),
+    "https://github.com/tom/alpha",
+  );
+  // A missing forge counts as github.
+  assert.equal(githubRepoUrl({ owner: "tom", name: "alpha" }), "https://github.com/tom/alpha");
+  assert.equal(
+    githubRepoUrl({ forge: "GitHub", owner: "tom", name: "alpha" }),
+    "https://github.com/tom/alpha",
+  );
+  assert.equal(githubRepoUrl({ forge: "gitlab", owner: "tom", name: "alpha" }), null);
+  assert.equal(githubRepoUrl({ forge: "github", owner: "", name: "alpha" }), null);
+  assert.equal(githubRepoUrl({ forge: "github", owner: "tom", name: "" }), null);
+  assert.equal(githubRepoUrl({ forge: "github", owner: "to/m", name: "alpha" }), null);
+  assert.equal(githubRepoUrl({ forge: "github", owner: "to m", name: "alpha" }), null);
+  assert.equal(githubRepoUrl({ forge: "github", owner: "to_m-1.x", name: "a.b-c" }), "https://github.com/to_m-1.x/a.b-c");
+  assert.equal(githubRepoUrl(null), null);
+  assert.equal(githubRepoUrl("tom/alpha"), null);
+});
+
+test("githubRepoUrl: string form only accepts github.com URLs", () => {
+  assert.equal(githubRepoUrl("https://github.com/tom/alpha/"), "https://github.com/tom/alpha");
+  assert.equal(githubRepoUrl("https://github.com/tom/alpha"), "https://github.com/tom/alpha");
+  assert.equal(githubRepoUrl("https://gitlab.com/tom/alpha"), null);
+  assert.equal(githubRepoUrl("tom/alpha"), null);
+  assert.equal(githubRepoUrl(null), null);
+});
+
+test("githubIssueUrl: positive integers and numeric strings only", () => {
+  const repo = { forge: "github", owner: "tom", name: "alpha" };
+  assert.equal(githubIssueUrl(repo, 42), "https://github.com/tom/alpha/issues/42");
+  assert.equal(githubIssueUrl(repo, "42"), "https://github.com/tom/alpha/issues/42");
+  assert.equal(githubIssueUrl(repo, 0), null);
+  assert.equal(githubIssueUrl(repo, -3), null);
+  assert.equal(githubIssueUrl(repo, 4.5), null);
+  assert.equal(githubIssueUrl(repo, "x"), null);
+  assert.equal(githubIssueUrl(repo, null), null);
+  assert.equal(githubIssueUrl(null, 42), null);
+});
+
+test("githubPrUrl: prefers a github pull URL, else builds from the number", () => {
+  const repo = { forge: "github", owner: "tom", name: "alpha" };
+  assert.equal(
+    githubPrUrl(repo, { number: 7, url: "https://github.com/tom/alpha/pull/7" }),
+    "https://github.com/tom/alpha/pull/7",
+  );
+  assert.equal(githubPrUrl(repo, { number: 7 }), "https://github.com/tom/alpha/pull/7");
+  // A non-github pr url is ignored in favour of the built URL.
+  assert.equal(
+    githubPrUrl(repo, { number: 7, url: "https://gitlab.com/tom/alpha/pull/7" }),
+    "https://github.com/tom/alpha/pull/7",
+  );
+  assert.equal(githubPrUrl(repo, "https://github.com/tom/alpha/pull/9"), "https://github.com/tom/alpha/pull/9");
+  assert.equal(githubPrUrl(repo, "https://github.com/tom/alpha/issues/9"), null);
+  assert.equal(githubPrUrl(repo, 12), "https://github.com/tom/alpha/pull/12");
+  assert.equal(githubPrUrl(repo, 0), null);
+  assert.equal(githubPrUrl(repo, null), null);
+  assert.equal(githubPrUrl(null, { number: 7 }), null);
+});
+
+test("ticketLinks: github_url wins, issue_number falls back, pr handled", () => {
+  const repo = { forge: "github", owner: "tom", name: "alpha" };
+  assert.deepEqual(
+    ticketLinks(repo, {
+      github_url: "https://github.com/tom/alpha/issues/5",
+      issue_number: 5,
+      pr: "https://github.com/tom/alpha/pull/3",
+    }),
+    { issue: "https://github.com/tom/alpha/issues/5", pr: "https://github.com/tom/alpha/pull/3" },
+  );
+  assert.deepEqual(
+    ticketLinks(repo, { issue_number: 8, pr: { number: 4 } }),
+    { issue: "https://github.com/tom/alpha/issues/8", pr: "https://github.com/tom/alpha/pull/4" },
+  );
+  // An unsafe github_url is ignored in favour of the issue number.
+  assert.deepEqual(
+    ticketLinks(repo, { github_url: "https://gitlab.com/tom/alpha/issues/9", issue_number: 9 }),
+    { issue: "https://github.com/tom/alpha/issues/9", pr: null },
+  );
+  assert.deepEqual(ticketLinks(repo, {}), { issue: null, pr: null });
+  assert.deepEqual(ticketLinks(null, null), { issue: null, pr: null });
+});
+
+test("statusRepoUrl: top-level repo_url wins, then the repo object", () => {
+  assert.equal(
+    statusRepoUrl({
+      repo_url: "https://github.com/tom/alpha/",
+      status: { repo: { forge: "github", owner: "x", name: "y" } },
+    }),
+    "https://github.com/tom/alpha",
+  );
+  assert.equal(
+    statusRepoUrl({ status: { repo: { forge: "github", owner: "tom", name: "alpha" } } }),
+    "https://github.com/tom/alpha",
+  );
+  assert.equal(
+    statusRepoUrl({ repo_url: "https://gitlab.com/tom/alpha", status: { repo: { forge: "github", owner: "tom", name: "alpha" } } }),
+    "https://github.com/tom/alpha",
+  );
+  assert.equal(statusRepoUrl({ status: { repo: { forge: "gitlab", owner: "t", name: "a" } } }), null);
+  assert.equal(statusRepoUrl(null), null);
+});
+
+test("prLabel: object, URL string, number and legacy strings", () => {
+  assert.equal(prLabel({ number: 45, url: "u" }), "PR #45");
+  assert.equal(prLabel("https://github.com/t/a/pull/9"), "PR #9");
+  assert.equal(prLabel(12), "PR #12");
+  assert.equal(prLabel("GH-41"), "GH-41");
+  assert.equal(prLabel(null), null);
+  assert.equal(prLabel(""), null);
+});
+
+// ---------------------------------------------------------------------------
+// structured config form
+// ---------------------------------------------------------------------------
+
+const cfgFields = [
+  { key: "factory.name", section: "factory", label: "Factory name", type: "string", value: "alpha-factory", editable: true, options: null },
+  { key: "ci.max_failures", section: "ci", label: "Max failures", type: "number", value: 2, editable: true, options: null },
+  { key: "ci.readiness.require_ready", section: "ci", label: "Require ready", type: "boolean", value: true, editable: true, options: null },
+  { key: "system1.adapter", section: "system1", label: "Adapter", type: "enum", value: "qwen", editable: true, options: ["qwen", "claude"] },
+  { key: "webhook.secret", section: "webhook", label: "Webhook secret", type: "secret_ref", value: null, editable: false, options: null },
+  { key: "secrets.count", section: "secrets", label: "Secrets count", type: "secret_ref", value: 2, editable: false, options: null },
+];
+
+test("configFormModel: groups by section in first-appearance order with inputType mapping", () => {
+  const sections = configFormModel({ fields: cfgFields });
+  assert.deepEqual(
+    sections.map((s) => [s.section, s.label]),
+    [
+      ["factory", "Factory"],
+      ["ci", "Ci"],
+      ["system1", "System1"],
+      ["webhook", "Webhook"],
+      ["secrets", "Secrets"],
+    ],
+  );
+  assert.deepEqual(
+    sections[1].fields.map((f) => [f.key, f.inputType]),
+    [
+      ["ci.max_failures", "number"],
+      ["ci.readiness.require_ready", "checkbox"],
+    ],
+  );
+  const adapter = sections[2].fields[0];
+  assert.equal(adapter.inputType, "select");
+  assert.deepEqual(adapter.options, ["qwen", "claude"]);
+  assert.equal(sections[3].fields[0].inputType, "badge");
+  assert.equal(sections[3].fields[0].editable, false);
+  assert.equal(sections[4].fields[0].inputType, "badge");
+});
+
+test("configFormModel: missing or non-array fields give no sections", () => {
+  assert.deepEqual(configFormModel(null), []);
+  assert.deepEqual(configFormModel({}), []);
+  assert.deepEqual(configFormModel({ fields: "nope" }), []);
+});
+
+test("configFieldValue: type-aware conversion", () => {
+  assert.equal(configFieldValue({ type: "boolean" }, true), true);
+  assert.equal(configFieldValue({ type: "boolean" }, false), false);
+  assert.equal(configFieldValue({ type: "number" }, "3"), 3);
+  assert.equal(configFieldValue({ type: "number" }, "2.5"), 2.5);
+  // An invalid number stays a string so the backend rejects it.
+  assert.equal(configFieldValue({ type: "number" }, "abc"), "abc");
+  assert.equal(configFieldValue({ type: "number" }, ""), "");
+  assert.equal(configFieldValue({ type: "string" }, "x"), "x");
+  assert.equal(configFieldValue({ type: "enum" }, "qwen"), "qwen");
+  assert.equal(configFieldValue({ type: "string" }, null), "");
+});
+
+test("configFormChanges: only edited, editable, changed fields", () => {
+  const changes = configFormChanges(cfgFields, {
+    "factory.name": "alpha-factory", // unchanged
+    "ci.max_failures": "5", // number change
+    "ci.readiness.require_ready": false, // boolean toggle
+    "system1.adapter": "qwen", // unchanged
+    "webhook.secret": "x", // not editable
+    "secrets.count": 9, // not editable
+  });
+  assert.deepEqual(changes, [
+    { key: "ci.max_failures", value: 5 },
+    { key: "ci.readiness.require_ready", value: false },
+  ]);
+});
+
+test("configFormChanges: a null current value edited to '' is not a change", () => {
+  const fields = [
+    { key: "a.b", section: "a", label: "B", type: "string", value: null, editable: true, options: null },
+  ];
+  assert.deepEqual(configFormChanges(fields, { "a.b": "" }), []);
+  assert.deepEqual(configFormChanges(fields, { "a.b": "set" }), [{ key: "a.b", value: "set" }]);
+  assert.deepEqual(configFormChanges(fields, {}), []);
 });

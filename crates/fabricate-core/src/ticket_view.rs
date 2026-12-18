@@ -160,6 +160,49 @@ fn spec_path(cfg: &Config, spec_rel: Option<&str>) -> Option<(String, PathBuf)> 
     Some((rel.to_owned(), path))
 }
 
+/// The GitHub repo URL for the configured `[repo]`: `Some` when the forge
+/// is GitHub (case-insensitive) and both `owner` and `name` are non-empty.
+pub fn github_repo_url(cfg: &Config) -> Option<String> {
+    let repo = cfg.repo.as_ref()?;
+    if !repo.forge.eq_ignore_ascii_case("github") {
+        return None;
+    }
+    if repo.owner.is_empty() || repo.name.is_empty() {
+        return None;
+    }
+    Some(format!("https://github.com/{}/{}", repo.owner, repo.name))
+}
+
+/// The issue number a ticket names: the latest `issue.fetched` payload's
+/// `number` (or `issue`) as a whole number or a numeric string, else the
+/// digits of a `GH-<n>` or `#<n>` ticket name.
+fn issue_number(f: &Facts, ticket: &str) -> Option<u64> {
+    f.events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "issue.fetched")
+        .and_then(|e| {
+            e.payload
+                .get("number")
+                .or_else(|| e.payload.get("issue"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+        })
+        .or_else(|| {
+            for marker in ["GH-", "#"] {
+                if let Some(rest) = ticket.strip_prefix(marker) {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if !digits.is_empty() {
+                        return digits.parse().ok();
+                    }
+                }
+            }
+            None
+        })
+}
+
 /// The first markdown heading of a spec file, if it can be read.
 fn spec_heading(path: Option<&Path>) -> Option<String> {
     let text = fs::read_to_string(path?).ok()?;
@@ -222,6 +265,9 @@ fn summary(ctx: &Ctx, ticket: &str, f: &Facts, spec: Option<&(String, PathBuf)>)
             "id": e.id, "kind": e.kind, "source": e.source, "at_ms": e.emitted_at_ms,
         })
     });
+    let number = issue_number(f, ticket);
+    let github_url =
+        number.and_then(|n| github_repo_url(ctx.cfg).map(|base| format!("{base}/issues/{n}")));
 
     // Every running job (all lanes, config order) whose event is one of
     // this ticket's history events.
@@ -243,6 +289,8 @@ fn summary(ctx: &Ctx, ticket: &str, f: &Facts, spec: Option<&(String, PathBuf)>)
     json!({
         "ticket": ticket,
         "title": title,
+        "issue_number": number,
+        "github_url": github_url,
         "open": f.ticket.is_some(),
         "branch": f.ticket.as_ref().map(|r| r.branch.clone()),
         "stage": stage,

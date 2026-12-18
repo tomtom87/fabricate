@@ -1,6 +1,7 @@
 {
   "project": "alpha",
   "config": "/home/tom/factories/alpha/fabricate.toml",
+  "repo_url": "https://github.com/tom/alpha",
   "status": {
     "version": "0.9.3",
     "factory": "alpha-factory",
@@ -27,6 +28,8 @@
           "gate": null,
           "pm": null,
           "pr": null,
+          "issue_number": 100,
+          "github_url": "https://github.com/tom/alpha/issues/100",
           "active": []
         },
         {
@@ -41,7 +44,9 @@
           "code": "done",
           "gate": "escalated",
           "pm": null,
-          "pr": "GH-41",
+          "pr": "https://github.com/tom/alpha/pull/41",
+          "issue_number": 101,
+          "github_url": "https://github.com/tom/alpha/issues/101",
           "active": []
         },
         {
@@ -57,6 +62,8 @@
           "gate": "held",
           "pm": null,
           "pr": null,
+          "issue_number": 102,
+          "github_url": "https://github.com/tom/alpha/issues/102",
           "active": [{ "lane": "code", "slot": 0, "kind": "code", "event_id": "e-102" }]
         },
         {
@@ -72,6 +79,8 @@
           "gate": null,
           "pm": null,
           "pr": null,
+          "issue_number": 103,
+          "github_url": "https://github.com/tom/alpha/issues/103",
           "active": []
         },
         {
@@ -87,6 +96,8 @@
           "gate": null,
           "pm": null,
           "pr": null,
+          "issue_number": 104,
+          "github_url": "https://github.com/tom/alpha/issues/104",
           "active": [{ "lane": "spec", "slot": 0, "kind": "spec", "event_id": "e-104" }]
         },
         {
@@ -101,7 +112,9 @@
           "code": "done",
           "gate": "passed",
           "pm": "awaiting",
-          "pr": "GH-45",
+          "pr": { "number": 45, "url": "https://github.com/tom/alpha/pull/45" },
+          "issue_number": 105,
+          "github_url": "https://github.com/tom/alpha/issues/105",
           "active": []
         }
       ]

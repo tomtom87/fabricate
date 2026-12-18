@@ -60,6 +60,39 @@ fn set_config(
     fabricate_core::gui_api::set_config(registry, project, key, value, dry_run)
 }
 
+fn list_tickets(registry: &Path, project: Option<&str>) -> Result<Value, String> {
+    fabricate_core::gui_api::list_tickets(registry, project)
+}
+
+fn get_ticket(registry: &Path, project: Option<&str>, ticket: &str) -> Result<Value, String> {
+    fabricate_core::gui_api::get_ticket(registry, project, ticket)
+}
+
+fn open_ticket(
+    registry: &Path,
+    project: Option<&str>,
+    ticket: &str,
+    base: Option<&str>,
+) -> Result<Value, String> {
+    fabricate_core::gui_api::open_ticket(registry, project, ticket, base)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_plugin(
+    registry: &Path,
+    project: Option<&str>,
+    name: &str,
+    kind: &str,
+    source: &str,
+    version: Option<&str>,
+    enabled: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    fabricate_core::gui_api::add_plugin(
+        registry, project, name, kind, source, version, enabled, dry_run,
+    )
+}
+
 fn list_plugins(registry: &Path, project: Option<&str>) -> Result<Value, String> {
     fabricate_core::gui_api::list_plugins(registry, project)
 }
@@ -184,6 +217,57 @@ fn gui_set_config(
 }
 
 #[tauri::command]
+fn gui_list_tickets(state: State<'_, Registry>, project: Option<String>) -> Result<Value, String> {
+    reg(&state).and_then(|registry| list_tickets(registry, project.as_deref()))
+}
+
+#[tauri::command]
+fn gui_get_ticket(
+    state: State<'_, Registry>,
+    project: Option<String>,
+    ticket: String,
+) -> Result<Value, String> {
+    reg(&state).and_then(|registry| get_ticket(registry, project.as_deref(), &ticket))
+}
+
+#[tauri::command]
+fn gui_open_ticket(
+    state: State<'_, Registry>,
+    project: Option<String>,
+    ticket: String,
+    base: Option<String>,
+) -> Result<Value, String> {
+    reg(&state)
+        .and_then(|registry| open_ticket(registry, project.as_deref(), &ticket, base.as_deref()))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn gui_add_plugin(
+    state: State<'_, Registry>,
+    project: Option<String>,
+    name: String,
+    kind: String,
+    source: String,
+    version: Option<String>,
+    enabled: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    reg(&state).and_then(|registry| {
+        add_plugin(
+            registry,
+            project.as_deref(),
+            &name,
+            &kind,
+            &source,
+            version.as_deref(),
+            enabled,
+            dry_run,
+        )
+    })
+}
+
+#[tauri::command]
 fn gui_list_plugins(state: State<'_, Registry>, project: Option<String>) -> Result<Value, String> {
     reg(&state).and_then(|registry| list_plugins(registry, project.as_deref()))
 }
@@ -293,6 +377,10 @@ pub fn run() {
             gui_code_graph,
             gui_get_config,
             gui_set_config,
+            gui_list_tickets,
+            gui_get_ticket,
+            gui_open_ticket,
+            gui_add_plugin,
             gui_list_plugins,
             gui_set_plugin_enabled,
             gui_pm_brief,
@@ -322,5 +410,53 @@ mod tests {
         let registry = dir.path().join("projects.toml");
         let value = list_projects(&registry).expect("a missing registry is empty");
         assert_eq!(value["projects"], json!([]));
+    }
+
+    #[test]
+    fn ticket_and_plugin_commands_forward_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("a");
+        std::fs::create_dir_all(root.join("checkout")).expect("checkout");
+        let cfg = root.join("fabricate.toml");
+        std::fs::write(
+            &cfg,
+            "[factory]\nname = \"a\"\nstate_root = \"state\"\n\n\
+             [repo]\nforge = \"github\"\nowner = \"o\"\nname = \"n\"\ncheckout = \"checkout\"\n",
+        )
+        .expect("write config");
+        let registry = dir.path().join("projects.toml");
+        fabricate_core::projects::add_project(&registry, "a", &cfg, false).expect("register a");
+
+        assert_eq!(
+            list_tickets(&registry, None).expect("list_tickets"),
+            json!([])
+        );
+
+        let opened = open_ticket(&registry, None, "GH-1", None).expect("open_ticket");
+        assert_eq!(opened["kind"], json!("ticket.opened"));
+        assert_eq!(opened["ticket"], json!("GH-1"));
+        assert!(open_ticket(&registry, None, "   ", None).is_err());
+
+        let detail = get_ticket(&registry, None, "GH-1").expect("get_ticket");
+        assert_eq!(detail["ticket"], json!("GH-1"));
+        assert_eq!(detail["issue_number"], json!(1));
+
+        let before = std::fs::read(&cfg).expect("read config");
+        assert!(add_plugin(&registry, None, "gh", "github", "o/n", None, true, true).is_ok());
+        assert_eq!(
+            std::fs::read(&cfg).expect("read config"),
+            before,
+            "a dry run writes nothing"
+        );
+        assert!(add_plugin(&registry, None, "gh", "github", "o/n", None, true, false).is_ok());
+        let plugins = list_plugins(&registry, None).expect("list_plugins");
+        assert!(
+            plugins["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "gh"),
+            "{plugins}"
+        );
     }
 }

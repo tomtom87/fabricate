@@ -219,10 +219,9 @@ fn config_get_and_set_are_per_project_and_dry_run_writes_nothing() {
     gui_api::add_project(&reg, "b", &b).unwrap();
 
     let cfg_a = Config::load_resolved(&a).unwrap();
-    assert_eq!(
-        gui_api::get_config(&reg, Some("a")).unwrap(),
-        config_view::config_view(&cfg_a)
-    );
+    let mut v = gui_api::get_config(&reg, Some("a")).unwrap();
+    v.as_object_mut().unwrap().remove("fields");
+    assert_eq!(v, config_view::config_view(&cfg_a));
 
     let before_a = std::fs::read(&a).unwrap();
     let before_b = std::fs::read(&b).unwrap();
@@ -664,6 +663,172 @@ fn onboard_repo_existing_config_is_validated_not_overwritten() {
     let err = gui_api::onboard_repo(&reg, "bad", &bad, None, false).unwrap_err();
     assert!(err.contains("cannot be loaded"), "{err}");
     assert_eq!(std::fs::read(&bad_cfg).unwrap(), b"not = [valid");
+}
+
+#[test]
+fn get_config_includes_structured_form_fields() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    // The checks are written out, so every editable field with a value
+    // has a TOML target `set_config` can reach.
+    let root = dir.path().join("a");
+    std::fs::create_dir_all(root.join("checkout")).unwrap();
+    let a = root.join("fabricate.toml");
+    std::fs::write(
+        &a,
+        "[factory]\nname = \"a\"\nstate_root = \"state\"\n\n\
+         [repo]\nforge = \"github\"\nowner = \"o\"\nname = \"n\"\ncheckout = \"checkout\"\n\n\
+         [[gates.checks]]\nkind = \"acceptance\"\n\n\
+         [[gates.checks]]\nkind = \"spec-conformance\"\n\n\
+         [[gates.checks]]\nkind = \"blast-radius\"\n",
+    )
+    .unwrap();
+    gui_api::add_project(&reg, "a", &a).unwrap();
+
+    let v = gui_api::get_config(&reg, Some("a")).unwrap();
+    let fields = v["fields"].as_array().unwrap();
+    assert!(!fields.is_empty(), "get_config returns form fields: {v}");
+    let mut types = std::collections::BTreeSet::new();
+    for f in fields {
+        for key in [
+            "key", "section", "label", "type", "value", "editable", "options",
+        ] {
+            assert!(f.get(key).is_some(), "field {f} is missing {key}");
+        }
+        let ty = f["type"].as_str().unwrap();
+        types.insert(ty);
+        assert!(f["editable"].is_boolean(), "field {f}");
+        if ty == "secret_ref" {
+            assert_eq!(f["editable"], json!(false), "field {f}");
+        }
+    }
+    for ty in ["string", "number", "boolean", "enum", "secret_ref"] {
+        assert!(types.contains(ty), "no field of type {ty}: {types:?}");
+    }
+    // Every editable field with a non-null value survives a dry-run set.
+    let mut checked = 0;
+    for f in fields {
+        if f["editable"] == json!(true) && f["value"] != Value::Null {
+            let key = f["key"].as_str().unwrap();
+            assert!(
+                gui_api::set_config(&reg, Some("a"), key, &f["value"], true).is_ok(),
+                "dry-run set of {key} = {}",
+                f["value"]
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "some editable field has a non-null value");
+}
+
+#[test]
+fn project_status_includes_github_repo_url() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let a = project(dir.path(), "a", &[]);
+    gui_api::add_project(&reg, "a", &a).unwrap();
+    let v = gui_api::project_status(&reg, Some("a")).unwrap();
+    assert_eq!(v["repo_url"], json!("https://github.com/o/n"));
+
+    // A project without a [repo] section has no repo URL.
+    let b_root = dir.path().join("b");
+    std::fs::create_dir_all(&b_root).unwrap();
+    let b = b_root.join("fabricate.toml");
+    std::fs::write(&b, "[factory]\nname = \"b\"\nstate_root = \"state\"\n").unwrap();
+    gui_api::add_project(&reg, "b", &b).unwrap();
+    let v = gui_api::project_status(&reg, Some("b")).unwrap();
+    assert_eq!(v["repo_url"], Value::Null);
+}
+
+#[test]
+fn tickets_and_open_ticket_via_gui_api() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let a = project(dir.path(), "a", &[]);
+    gui_api::add_project(&reg, "a", &a).unwrap();
+
+    assert_eq!(
+        gui_api::list_tickets(&reg, Some("a")).unwrap(),
+        json!([]),
+        "no tickets yet"
+    );
+
+    for bad in ["", "   "] {
+        let err = gui_api::open_ticket(&reg, Some("a"), bad, None).unwrap_err();
+        assert!(err.contains("ticket name must not be empty"), "{err}");
+    }
+
+    let v = gui_api::open_ticket(&reg, Some("a"), "GH-42", None).unwrap();
+    assert_eq!(v["kind"], json!(event::TICKET_OPENED));
+    assert_eq!(v["ticket"], json!("GH-42"));
+    let file = Path::new(v["file"].as_str().unwrap());
+    assert!(file.exists(), "the event file {} exists", file.display());
+    let ev: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(ev["kind"], json!(event::TICKET_OPENED));
+    assert_eq!(ev["payload"]["ticket"], json!("GH-42"));
+
+    let list = gui_api::list_tickets(&reg, Some("a")).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["ticket"], json!("GH-42"));
+    assert_eq!(list[0]["issue_number"], json!(42));
+    assert_eq!(
+        list[0]["github_url"],
+        json!("https://github.com/o/n/issues/42")
+    );
+
+    let d = gui_api::get_ticket(&reg, Some("a"), "GH-42").unwrap();
+    assert_eq!(d["ticket"], json!("GH-42"));
+    assert_eq!(d["issue_number"], json!(42));
+    assert_eq!(d["github_url"], json!("https://github.com/o/n/issues/42"));
+    assert!(
+        d["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == event::TICKET_OPENED),
+        "{d}"
+    );
+
+    assert!(gui_api::get_ticket(&reg, Some("a"), "NO-SUCH").is_err());
+}
+
+#[test]
+fn add_plugin_via_gui_api() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let a = project(dir.path(), "a", &[]);
+    gui_api::add_project(&reg, "a", &a).unwrap();
+
+    let before = std::fs::read(&a).unwrap();
+    let v = gui_api::add_plugin(&reg, Some("a"), "gh", "github", "o/n", None, true, true).unwrap();
+    assert_eq!(
+        std::fs::read(&a).unwrap(),
+        before,
+        "a dry run writes nothing"
+    );
+    assert_eq!(v["dry_run"], json!(true));
+
+    gui_api::add_plugin(&reg, Some("a"), "gh", "github", "o/n", None, true, false).unwrap();
+    let cfg_a = Config::load_resolved(&a).unwrap();
+    assert_eq!(
+        gui_api::list_plugins(&reg, Some("a")).unwrap(),
+        plugins::list_plugins(&cfg_a, None).unwrap()
+    );
+    let v = gui_api::list_plugins(&reg, Some("a")).unwrap();
+    let gh = v["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "gh")
+        .unwrap();
+    assert_eq!(gh["kind"], json!("github"));
+    assert_eq!(gh["source"], json!("o/n"));
+    assert_eq!(gh["enabled"], json!(true));
+
+    assert!(
+        gui_api::add_plugin(&reg, Some("a"), "gh", "github", "o/n", None, true, false).is_err(),
+        "a duplicate plugin is refused"
+    );
 }
 
 #[test]

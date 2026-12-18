@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -31,23 +31,7 @@
         <h2 class="side-heading">Portfolio</h2>
         <div id="project-list" class="project-list"></div>
 
-        <form id="add-project" class="add-project">
-          <label class="field">
-            <span>Name</span>
-            <input id="add-name" type="text" autocomplete="off" required />
-          </label>
-          <label class="field">
-            <span>Config path</span>
-            <input
-              id="add-config"
-              type="text"
-              placeholder="/abs/path/fabricate.toml"
-              autocomplete="off"
-              required
-            />
-          </label>
-          <button type="submit" class="btn">Add project</button>
-        </form>
+        <button id="add-project" class="btn" type="button">Add project…</button>
 
         <div class="registry">
           Registry
@@ -69,10 +53,25 @@
           </button>
           <button data-view="wizard" class="tab" type="button">Wizard</button>
           <span class="tabs-spacer"></span>
+          <button id="theme-toggle" class="btn" type="button">Light</button>
           <button id="refresh" class="btn" type="button">Refresh</button>
         </nav>
         <div id="main" class="view"></div>
       </main>
+    </div>
+
+    <div id="modal-overlay" class="modal-overlay hidden">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <h2 id="modal-title"></h2>
+        <form id="modal-form">
+          <div id="modal-fields"></div>
+          <div id="modal-error" class="modal-error hidden"></div>
+          <div class="actions">
+            <button id="modal-cancel" class="btn" type="button">Cancel</button>
+            <button id="modal-submit" class="btn ok" type="submit">Save</button>
+          </div>
+        </form>
+      </div>
     </div>
 
     <script type="module" src="./app.js"></script>

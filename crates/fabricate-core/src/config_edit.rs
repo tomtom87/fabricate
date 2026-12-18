@@ -761,3 +761,356 @@ pub(crate) fn view_value(view: &Value, key: &str) -> Value {
     }
     cur.clone()
 }
+
+/// The built-in stage names, the fixed values of a lane's `stage`.
+const STAGES: &[&str] = &[
+    "issue-source",
+    "planner",
+    "spec-lint",
+    "plan-writer",
+    "grill",
+    "code",
+    "merge",
+    "readiness",
+    "wizard",
+    "gate",
+    "recipe",
+    "plant-manager",
+];
+
+/// The form metadata for one `KEYS` base key: its field type, label and,
+/// for `enum` fields, the fixed options.
+#[derive(Clone, Copy)]
+struct FieldMeta {
+    ty: &'static str,
+    label: &'static str,
+    options: Option<&'static [&'static str]>,
+}
+
+/// The form metadata for a `KEYS` base key. `None` for array-valued keys
+/// (commands, hooks, paths lists): they have no single form field.
+fn field_meta(base_key: &str) -> Option<FieldMeta> {
+    Some(match base_key {
+        "factory.name" => FieldMeta {
+            ty: "string",
+            label: "Factory name",
+            options: None,
+        },
+        "factory.state_root" => FieldMeta {
+            ty: "string",
+            label: "State root",
+            options: None,
+        },
+        "repo.forge" => FieldMeta {
+            ty: "enum",
+            label: "Forge",
+            options: Some(&["github"]),
+        },
+        "repo.owner" => FieldMeta {
+            ty: "string",
+            label: "Repo owner",
+            options: None,
+        },
+        "repo.name" => FieldMeta {
+            ty: "string",
+            label: "Repo name",
+            options: None,
+        },
+        "repo.checkout" => FieldMeta {
+            ty: "string",
+            label: "Repo checkout",
+            options: None,
+        },
+        "paths.worktrees_root" => FieldMeta {
+            ty: "string",
+            label: "Worktrees root",
+            options: None,
+        },
+        "paths.specs_dir" => FieldMeta {
+            ty: "string",
+            label: "Specs dir",
+            options: None,
+        },
+        "paths.plans_dir" => FieldMeta {
+            ty: "string",
+            label: "Plans dir",
+            options: None,
+        },
+        "workers.lanes.<lane>.slots" => FieldMeta {
+            ty: "number",
+            label: "Lane slots",
+            options: None,
+        },
+        "workers.lanes.<lane>.stage" => FieldMeta {
+            ty: "enum",
+            label: "Lane stage",
+            options: Some(STAGES),
+        },
+        "workers.watchdog.max_active_secs" => FieldMeta {
+            ty: "number",
+            label: "Max active secs",
+            options: None,
+        },
+        "workers.watchdog.pending_grace_secs" => FieldMeta {
+            ty: "number",
+            label: "Pending grace secs",
+            options: None,
+        },
+        "coders.coder.max_attempts" => FieldMeta {
+            ty: "number",
+            label: "Coder max attempts",
+            options: None,
+        },
+        "coders.planner.max_attempts" => FieldMeta {
+            ty: "number",
+            label: "Planner max attempts",
+            options: None,
+        },
+        "coders.plan_writer.max_attempts" => FieldMeta {
+            ty: "number",
+            label: "Plan writer max attempts",
+            options: None,
+        },
+        "coders.plan_writer.author" => FieldMeta {
+            ty: "string",
+            label: "Plan writer author",
+            options: None,
+        },
+        "coders.grill.reviewer_name" => FieldMeta {
+            ty: "string",
+            label: "Grill reviewer name",
+            options: None,
+        },
+        "coders.grill.max_rounds" => FieldMeta {
+            ty: "number",
+            label: "Grill max rounds",
+            options: None,
+        },
+        "coders.grill.max_prompt_tokens" => FieldMeta {
+            ty: "number",
+            label: "Grill max prompt tokens",
+            options: None,
+        },
+        "ci.checks.<check>.report" => FieldMeta {
+            ty: "string",
+            label: "Check report",
+            options: None,
+        },
+        "ci.checks.<check>.min_percent" => FieldMeta {
+            ty: "number",
+            label: "Check min percent",
+            options: None,
+        },
+        "ci.checks.<check>.max_files" => FieldMeta {
+            ty: "number",
+            label: "Check max files",
+            options: None,
+        },
+        "ci.checks.<check>.max_code_files" => FieldMeta {
+            ty: "number",
+            label: "Check max code files",
+            options: None,
+        },
+        "ci.max_failures" => FieldMeta {
+            ty: "number",
+            label: "Max failures",
+            options: None,
+        },
+        "ci.base" => FieldMeta {
+            ty: "string",
+            label: "Gate base",
+            options: None,
+        },
+        "ci.readiness.require_ready" => FieldMeta {
+            ty: "boolean",
+            label: "Require ready",
+            options: None,
+        },
+        "ci.readiness.require_lint" => FieldMeta {
+            ty: "boolean",
+            label: "Require lint",
+            options: None,
+        },
+        "ci.readiness.language" => FieldMeta {
+            ty: "enum",
+            label: "Readiness language",
+            options: Some(&["rust", "go", "node", "python", "make"]),
+        },
+        "ci.readiness.max_probes" => FieldMeta {
+            ty: "number",
+            label: "Max probes",
+            options: None,
+        },
+        "ci.readiness.min_caught_percent" => FieldMeta {
+            ty: "number",
+            label: "Min caught percent",
+            options: None,
+        },
+        "ci.merge.remote" => FieldMeta {
+            ty: "string",
+            label: "Merge remote",
+            options: None,
+        },
+        "ci.merge.base" => FieldMeta {
+            ty: "string",
+            label: "Merge base",
+            options: None,
+        },
+        "ci.merge.author_name" => FieldMeta {
+            ty: "string",
+            label: "Merge author name",
+            options: None,
+        },
+        "ci.merge.author_email" => FieldMeta {
+            ty: "string",
+            label: "Merge author email",
+            options: None,
+        },
+        "system1.adapter" => FieldMeta {
+            ty: "enum",
+            label: "System 1 adapter",
+            options: Some(&["rules", "command"]),
+        },
+        "system1.hold_over_lines" => FieldMeta {
+            ty: "number",
+            label: "Hold over lines",
+            options: None,
+        },
+        "system1.on_error_fails" => FieldMeta {
+            ty: "boolean",
+            label: "On error fails",
+            options: None,
+        },
+        "specs.limits.max_code_files" => FieldMeta {
+            ty: "number",
+            label: "Max code files",
+            options: None,
+        },
+        "specs.limits.max_listed_files" => FieldMeta {
+            ty: "number",
+            label: "Max listed files",
+            options: None,
+        },
+        "specs.limits.max_wiring_code_files" => FieldMeta {
+            ty: "number",
+            label: "Max wiring code files",
+            options: None,
+        },
+        "specs.limits.max_wiring_listed_files" => FieldMeta {
+            ty: "number",
+            label: "Max wiring listed files",
+            options: None,
+        },
+        "webhook.listen" => FieldMeta {
+            ty: "string",
+            label: "Webhook listen",
+            options: None,
+        },
+        "webhook.path" => FieldMeta {
+            ty: "string",
+            label: "Webhook path",
+            options: None,
+        },
+        "webhook.read_timeout_ms" => FieldMeta {
+            ty: "number",
+            label: "Webhook read timeout (ms)",
+            options: None,
+        },
+        "webhook.seen_limit" => FieldMeta {
+            ty: "number",
+            label: "Webhook seen limit",
+            options: None,
+        },
+        "plant_manager.post_decisions" => FieldMeta {
+            ty: "boolean",
+            label: "Post decisions",
+            options: None,
+        },
+        "plant_manager.template" => FieldMeta {
+            ty: "string",
+            label: "Plant manager template",
+            options: None,
+        },
+        // Array-valued keys: no single form field.
+        _ => return None,
+    })
+}
+
+/// The read-only secret references: their key and label.
+const SECRET_FIELDS: &[(&str, &str)] = &[
+    ("ci.merge.token_configured", "Merge token configured"),
+    ("webhook.secret_configured", "Webhook secret configured"),
+    ("secrets.count", "Secrets count"),
+];
+
+/// The structured config form (s47a): one field per editable scalar
+/// setting, derived from [`KEYS`] so it always names keys
+/// [`set_config`] accepts, with the current values read from
+/// [`config_view::config_view`] so they match `get_config` exactly.
+/// Array-valued keys have no form field; the secret references are
+/// appended read-only.
+pub fn config_form_fields(cfg: &Config) -> Vec<Value> {
+    let view = config_view::config_view(cfg);
+    let mut fields = Vec::new();
+    for (base_key, target) in KEYS {
+        let Some(meta) = field_meta(base_key) else {
+            continue;
+        };
+        match target {
+            Target::Path { .. } => {
+                fields.push(form_field(base_key, meta, &view));
+            }
+            Target::Lane { field } => {
+                for lane in &cfg.lanes {
+                    let key = format!("workers.lanes.{}.{}", lane.name, field);
+                    fields.push(form_field(&key, meta, &view));
+                }
+            }
+            Target::Check { field } => {
+                for check in cfg.gates.checks() {
+                    let key = format!("ci.checks.{}.{}", check.name(), field);
+                    fields.push(form_field(&key, meta, &view));
+                }
+            }
+        }
+    }
+    for (key, label) in SECRET_FIELDS {
+        fields.push(secret_field(key, label, &view));
+    }
+    fields
+}
+
+/// One editable form field: the key, its section (first dotted segment),
+/// label, type, the current value from the config view, and its enum
+/// options (null for non-enum fields).
+fn form_field(key: &str, meta: FieldMeta, view: &Value) -> Value {
+    let options = meta.options.map(|opts| {
+        Value::Array(
+            opts.iter()
+                .map(|o| Value::String((*o).to_owned()))
+                .collect(),
+        )
+    });
+    json!({
+        "key": key,
+        "section": key.split('.').next().unwrap_or(""),
+        "label": meta.label,
+        "type": meta.ty,
+        "value": view_value(view, key),
+        "editable": true,
+        "options": options,
+    })
+}
+
+/// One read-only secret reference field.
+fn secret_field(key: &str, label: &str, view: &Value) -> Value {
+    json!({
+        "key": key,
+        "section": key.split('.').next().unwrap_or(""),
+        "label": label,
+        "type": "secret_ref",
+        "value": view_value(view, key),
+        "editable": false,
+        "options": Value::Null,
+    })
+}

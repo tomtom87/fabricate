@@ -119,6 +119,7 @@ export function floorModel(statusResult) {
       flags.push("escalated");
     }
     for (const c of failingByTicket.get(i.ticket) || []) flags.push(`failing: ${c}`);
+    const links = ticketLinks(status.repo, i);
     return {
       ticket: i.ticket ?? "",
       title: i.title ?? null,
@@ -126,6 +127,9 @@ export function floorModel(statusResult) {
       etaText: humanDuration(tt.eta_ms ?? null),
       overdue: tt.overdue === true,
       flags,
+      issueUrl: links.issue,
+      prUrl: links.pr,
+      prText: prLabel(i.pr),
     };
   };
 
@@ -171,6 +175,7 @@ export function floorModel(statusResult) {
     factory: status.factory ?? null,
     version: status.version ?? null,
     repo,
+    repoUrl: statusRepoUrl(statusResult),
     counts,
     coveragePercent,
     coverageMin,
@@ -194,11 +199,13 @@ export function reviewQueue(statusResult) {
   for (const i of items) {
     if (i.open !== true) continue;
     const head = `${i.ticket ?? ""}${i.title ? ` (${i.title})` : ""}`;
+    const issueUrl = ticketLinks(status.repo, i).issue;
     if (i.pm === "awaiting") {
       out.push({
         ticket: i.ticket ?? "",
         kind: "pm",
         text: `${head}: plant manager decision pending`,
+        issueUrl,
       });
     }
     if (i.gate === "held") {
@@ -206,6 +213,7 @@ export function reviewQueue(statusResult) {
         ticket: i.ticket ?? "",
         kind: "gate",
         text: `${head}: gate held, waiting for a pass/fail resolve`,
+        issueUrl,
       });
     }
   }
@@ -535,4 +543,408 @@ export function onboardModel(result) {
     configText: typeof result.config_text === "string" ? result.config_text : "",
     dryRun: result.dry_run === true,
   };
+}
+
+// ---------------------------------------------------------------------------
+// theme
+// ---------------------------------------------------------------------------
+
+const THEME_KEY = "fabricate.theme";
+
+/** "light" only when stored is exactly "light"; the default is dark. */
+export function resolveTheme(stored) {
+  return stored === "light" ? "light" : "dark";
+}
+
+/** The other theme. */
+export function nextTheme(theme) {
+  return theme === "light" ? "dark" : "light";
+}
+
+/**
+ * The stored theme from a localStorage-like object. A missing
+ * (null/undefined) or throwing storage yields the dark default.
+ */
+export function readStoredTheme(storage) {
+  try {
+    if (storage === null || storage === undefined) return "dark";
+    return resolveTheme(storage.getItem(THEME_KEY));
+  } catch {
+    return "dark";
+  }
+}
+
+/**
+ * Store the theme (resolved: anything but "light" is stored as "dark")
+ * and return the resolved theme. A missing or throwing storage is
+ * ignored.
+ */
+export function writeStoredTheme(storage, theme) {
+  const resolved = resolveTheme(theme);
+  try {
+    if (storage !== null && storage !== undefined) {
+      storage.setItem(THEME_KEY, resolved);
+    }
+  } catch {
+    // storage unavailable (headless, private mode) — the theme still applies
+  }
+  return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// reusable modal
+// ---------------------------------------------------------------------------
+
+const MODAL_FIELD_TYPES = ["text", "path", "select", "checkbox", "textarea"];
+
+function normalizeOptions(options) {
+  if (!Array.isArray(options)) return null;
+  return options.map((o) => {
+    if (o && typeof o === "object") {
+      const value = String(o.value ?? "");
+      return {
+        value,
+        label: typeof o.label === "string" && o.label !== "" ? o.label : value,
+      };
+    }
+    const value = String(o ?? "");
+    return { value, label: value };
+  });
+}
+
+/**
+ * Normalize a modal input ({title, fields, submitLabel, cancelLabel})
+ * into a render-ready model. submitLabel defaults to "Save",
+ * cancelLabel to "Cancel"; unknown field types become "text"; select
+ * options are normalized to [{value, label}].
+ */
+export function modalModel(input) {
+  const in0 = input && typeof input === "object" ? input : {};
+  const fields = Array.isArray(in0.fields) ? in0.fields : [];
+  return {
+    title: typeof in0.title === "string" ? in0.title : "",
+    submitLabel:
+      typeof in0.submitLabel === "string" && in0.submitLabel !== ""
+        ? in0.submitLabel
+        : "Save",
+    cancelLabel:
+      typeof in0.cancelLabel === "string" && in0.cancelLabel !== ""
+        ? in0.cancelLabel
+        : "Cancel",
+    fields: fields.map((f) => {
+      const field = f && typeof f === "object" ? f : {};
+      const type = MODAL_FIELD_TYPES.includes(field.type) ? field.type : "text";
+      return {
+        name: typeof field.name === "string" ? field.name : "",
+        label: typeof field.label === "string" ? field.label : "",
+        type,
+        required: field.required === true,
+        placeholder: typeof field.placeholder === "string" ? field.placeholder : "",
+        value: field.value === undefined ? "" : field.value,
+        options: type === "select" ? normalizeOptions(field.options) : null,
+        hint: typeof field.hint === "string" ? field.hint : "",
+      };
+    }),
+  };
+}
+
+/**
+ * Validate the raw control values of a modal model. Required
+ * text/path/select/textarea fields must be non-empty after trimming
+ * (error "<label> is required"); checkboxes become booleans; all
+ * other values are trimmed strings.
+ */
+export function validateModal(model, values) {
+  const fields = model && Array.isArray(model.fields) ? model.fields : [];
+  const vals = values && typeof values === "object" ? values : {};
+  const errors = {};
+  const out = {};
+  for (const f of fields) {
+    const raw = vals[f.name];
+    if (f.type === "checkbox") {
+      out[f.name] = raw === true;
+      continue;
+    }
+    const s = raw === null || raw === undefined ? "" : String(raw).trim();
+    out[f.name] = s;
+    if (f.required === true && s === "") errors[f.name] = `${f.label} is required`;
+  }
+  return { ok: Object.keys(errors).length === 0, errors, values: out };
+}
+
+/** Modal input for the "Add project" flow. */
+export function addProjectModal() {
+  return modalModel({
+    title: "Add project",
+    submitLabel: "Add",
+    fields: [
+      { name: "name", label: "Name", type: "text", required: true },
+      {
+        name: "config",
+        label: "Config path",
+        type: "path",
+        required: true,
+        placeholder: "/abs/path/fabricate.toml",
+      },
+    ],
+  });
+}
+
+/** Modal input for the "Open ticket" flow. */
+export function openTicketModal() {
+  return modalModel({
+    title: "Open ticket",
+    submitLabel: "Open",
+    fields: [
+      {
+        name: "ticket",
+        label: "Ticket",
+        type: "text",
+        required: true,
+        placeholder: "GH-123",
+      },
+      { name: "base", label: "Base", type: "text", placeholder: "origin/main" },
+    ],
+  });
+}
+
+/** Modal input for the "Add plugin" flow. */
+export function addPluginModal() {
+  return modalModel({
+    title: "Add plugin",
+    submitLabel: "Add",
+    fields: [
+      { name: "name", label: "Name", type: "text", required: true },
+      {
+        name: "kind",
+        label: "Kind",
+        type: "select",
+        required: true,
+        options: ["github", "npm", "homebrew", "apt", "graphify"],
+      },
+      { name: "source", label: "Source", type: "text", required: true },
+      { name: "version", label: "Version", type: "text" },
+      { name: "enabled", label: "Enabled", type: "checkbox", value: true },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub links
+// ---------------------------------------------------------------------------
+
+const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+function isGithubUrl(s) {
+  return typeof s === "string" && s.startsWith("https://github.com/");
+}
+
+function positiveInt(n) {
+  if (typeof n === "number") {
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  if (typeof n === "string" && /^\d+$/.test(n.trim())) {
+    const v = Number(n.trim());
+    return v > 0 ? v : null;
+  }
+  return null;
+}
+
+/**
+ * The GitHub repo URL of a repo given as a "https://github.com/…"
+ * string (returned trimmed of trailing slashes) or as
+ * {forge, owner, name} (only when the forge is missing or "github",
+ * case-insensitive, and owner and name are non-empty safe segments of
+ * letters, digits, '-', '_' or '.'). Anything else is null.
+ */
+export function githubRepoUrl(repo) {
+  if (typeof repo === "string") {
+    const s = repo.trim();
+    return isGithubUrl(s) ? s.replace(/\/+$/, "") : null;
+  }
+  if (repo && typeof repo === "object") {
+    const forge = repo.forge;
+    if (
+      forge !== undefined &&
+      forge !== null &&
+      String(forge).toLowerCase() !== "github"
+    ) {
+      return null;
+    }
+    const owner = typeof repo.owner === "string" ? repo.owner : "";
+    const name = typeof repo.name === "string" ? repo.name : "";
+    if (!SAFE_SEGMENT.test(owner) || !SAFE_SEGMENT.test(name)) return null;
+    return `https://github.com/${owner}/${name}`;
+  }
+  return null;
+}
+
+/** repo URL + "/issues/<n>" for a positive integer (or numeric string), else null. */
+export function githubIssueUrl(repo, issueNumber) {
+  const base = githubRepoUrl(repo);
+  const n = positiveInt(issueNumber);
+  if (base === null || n === null) return null;
+  return `${base}/issues/${n}`;
+}
+
+/**
+ * The PR URL for a ticket's pr field (an object {number, url}, a URL
+ * string, or a number). A pr url that is a GitHub pull URL wins;
+ * otherwise repo URL + "/pull/<number>"; otherwise null.
+ */
+export function githubPrUrl(repo, pr) {
+  let url = null;
+  let number = null;
+  if (pr && typeof pr === "object") {
+    const u = typeof pr.url === "string" ? pr.url.trim() : "";
+    if (isGithubUrl(u) && u.includes("/pull/")) url = u;
+    number = positiveInt(pr.number);
+  } else if (typeof pr === "string") {
+    const s = pr.trim();
+    if (isGithubUrl(s) && s.includes("/pull/")) url = s;
+  } else if (typeof pr === "number") {
+    number = positiveInt(pr);
+  }
+  if (url !== null) return url;
+  if (number !== null) {
+    const base = githubRepoUrl(repo);
+    if (base !== null) return `${base}/pull/${number}`;
+  }
+  return null;
+}
+
+/**
+ * {issue, pr} links for one ticket summary item. The issue uses
+ * item.github_url when it is a GitHub URL, else the repo URL built
+ * from item.issue_number.
+ */
+export function ticketLinks(repo, item) {
+  const i = item && typeof item === "object" ? item : {};
+  const u = typeof i.github_url === "string" ? i.github_url.trim() : "";
+  const issue = isGithubUrl(u) ? u : githubIssueUrl(repo, i.issue_number);
+  return { issue, pr: githubPrUrl(repo, i.pr) };
+}
+
+/**
+ * The GitHub repo URL of one gui_project_status result: the
+ * top-level repo_url when it is a GitHub URL, else the repo object.
+ */
+export function statusRepoUrl(statusResult) {
+  const r = statusResult && typeof statusResult === "object" ? statusResult : {};
+  return githubRepoUrl(r.repo_url) ?? githubRepoUrl(r.status && r.status.repo);
+}
+
+/** A short display label for a ticket's pr field, or null when absent. */
+export function prLabel(pr) {
+  if (pr === null || pr === undefined) return null;
+  if (typeof pr === "number") {
+    return Number.isInteger(pr) ? `PR #${pr}` : null;
+  }
+  if (typeof pr === "string") {
+    const s = pr.trim();
+    if (s === "") return null;
+    const m = s.match(/\/pull\/(\d+)/);
+    return m ? `PR #${m[1]}` : s;
+  }
+  if (typeof pr === "object" && pr.number !== null && pr.number !== undefined) {
+    return `PR #${pr.number}`;
+  }
+  return "PR";
+}
+
+// ---------------------------------------------------------------------------
+// structured config form
+// ---------------------------------------------------------------------------
+
+const CONFIG_INPUT_TYPE = {
+  boolean: "checkbox",
+  number: "number",
+  enum: "select",
+  secret_ref: "badge",
+};
+
+function humanize(s) {
+  return String(s)
+    .replace(/[\._-]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .map((w) => (w === "" ? w : w[0].toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+/**
+ * Group one config view's fields into sections in order of first
+ * appearance: [{section, label, fields: [{key, label, type, value,
+ * editable, options, inputType}]}]. inputType maps boolean ->
+ * "checkbox", number -> "number", enum -> "select", secret_ref ->
+ * "badge", anything else -> "text". Missing or non-array fields give
+ * no sections.
+ */
+export function configFormModel(config) {
+  const fields = config && Array.isArray(config.fields) ? config.fields : [];
+  const sections = [];
+  const bySection = new Map();
+  for (const f of fields) {
+    if (!f || typeof f !== "object") continue;
+    const section =
+      typeof f.section === "string" && f.section !== "" ? f.section : "general";
+    if (!bySection.has(section)) {
+      const sec = { section, label: humanize(section), fields: [] };
+      bySection.set(section, sec);
+      sections.push(sec);
+    }
+    const type = typeof f.type === "string" ? f.type : "string";
+    const key = typeof f.key === "string" ? f.key : "";
+    bySection.get(section).fields.push({
+      key,
+      label: typeof f.label === "string" && f.label !== "" ? f.label : key,
+      type,
+      value: f.value,
+      editable: f.editable === true,
+      options: Array.isArray(f.options) ? f.options : null,
+      inputType: CONFIG_INPUT_TYPE[type] ?? "text",
+    });
+  }
+  return sections;
+}
+
+/**
+ * Convert a raw form value for one config field into the JSON value
+ * to send: boolean -> bool; number -> Number (an invalid number stays
+ * a string so the backend can reject it with a message); anything
+ * else -> string.
+ */
+export function configFieldValue(field, raw) {
+  const type = field && typeof field.type === "string" ? field.type : "string";
+  if (type === "boolean") return raw === true;
+  if (type === "number") {
+    const s = raw === null || raw === undefined ? "" : String(raw).trim();
+    if (s === "") return "";
+    const n = Number(s);
+    return Number.isFinite(n) ? n : s;
+  }
+  if (raw === null || raw === undefined) return "";
+  return String(raw);
+}
+
+/**
+ * [{key, value}] for the editable fields of `fields` whose edited
+ * value (from `edits`, keyed by field key) differs from the current
+ * value (deep-equal via JSON). A null current value edited to "" is
+ * not a change; non-editable fields are ignored.
+ */
+export function configFormChanges(fields, edits) {
+  const list = Array.isArray(fields) ? fields : [];
+  const e = edits && typeof edits === "object" ? edits : {};
+  const out = [];
+  for (const f of list) {
+    if (!f || f.editable !== true) continue;
+    const key = typeof f.key === "string" ? f.key : "";
+    if (key === "" || !(key in e)) continue;
+    const value = configFieldValue(f, e[key]);
+    if (f.value === null && value === "") continue;
+    if (JSON.stringify(f.value) === JSON.stringify(value)) continue;
+    out.push({ key, value });
+  }
+  return out;
 }

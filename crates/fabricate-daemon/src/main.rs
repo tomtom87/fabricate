@@ -8,6 +8,8 @@
 //! fabricated --config fabricate.toml issue <number> [--ticket T] [--no-open]
 //! fabricated --config fabricate.toml drain
 //! fabricated --config fabricate.toml state
+//! fabricated --config fabricate.toml tickets
+//! fabricated --config fabricate.toml ticket <id>
 //! fabricated --config fabricate.toml config
 //! fabricated --config fabricate.toml config set <key> <json-value> [--dry-run]
 //! fabricated --config fabricate.toml plugins [list [--kind K]]
@@ -170,7 +172,7 @@ mod multiplex;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -241,6 +243,8 @@ fn real_main(args: &[String]) -> Res<()> {
         "issue" => issue(&cfg, tail),
         "drain" => drain(&cfg),
         "state" => state(&cfg),
+        "tickets" => tickets(&cfg, tail),
+        "ticket" => ticket(&cfg, tail),
         "config" => config_cmd(&cfg, tail),
         "plugins" => plugins_cmd(&cfg, &config, tail),
         "metrics" => metrics(&cfg, tail),
@@ -650,6 +654,26 @@ fn state_json(cfg: &Config) -> Res<Value> {
         "autonomy": autonomy,
         "work": work,
     }))
+}
+
+/// Read-only: every tracked ticket as a JSON array, the same view the MCP
+/// `list_tickets` tool returns. Takes no lock and writes nothing, so it is
+/// safe next to the running daemon, like `state`.
+fn tickets(cfg: &Config, args: &[String]) -> Res<()> {
+    if !args.is_empty() {
+        return Err(USAGE.into());
+    }
+    print(&json!(fabricate_core::ticket_view::list(cfg)?))
+}
+
+/// Read-only: the full view of one tracked ticket as a JSON object, the
+/// same view the MCP `get_ticket` tool returns. Takes no lock and writes
+/// nothing, so it is safe next to the running daemon, like `state`.
+fn ticket(cfg: &Config, args: &[String]) -> Res<()> {
+    let [id] = args else {
+        return Err(USAGE.into());
+    };
+    print(&fabricate_core::ticket_view::detail(cfg, id)?)
 }
 
 /// The factory's configuration as one JSON object, with no secret

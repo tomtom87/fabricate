@@ -1,4 +1,5 @@
-:root {
+:root,
+[data-theme="light"] {
   --bg: #f1f1ee;
   --surface: #ffffff;
   --surface-2: #e9e9e4;
@@ -20,23 +21,21 @@
     monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #161719;
-    --surface: #1e2023;
-    --surface-2: #26282c;
-    --text: #e6e6e1;
-    --text-muted: #9b9b92;
-    --border: #383b40;
-    --accent: #6ba7e8;
-    --accent-contrast: #10233a;
-    --ok: #4cc38a;
-    --warn: #e0a458;
-    --bad: #e57373;
-    --ok-bg: #14301f;
-    --warn-bg: #38290f;
-    --bad-bg: #38181a;
-  }
+[data-theme="dark"] {
+  --bg: #161719;
+  --surface: #1e2023;
+  --surface-2: #26282c;
+  --text: #e6e6e1;
+  --text-muted: #9b9b92;
+  --border: #383b40;
+  --accent: #6ba7e8;
+  --accent-contrast: #10233a;
+  --ok: #4cc38a;
+  --warn: #e0a458;
+  --bad: #e57373;
+  --ok-bg: #14301f;
+  --warn-bg: #38290f;
+  --bad-bg: #38181a;
 }
 
 * {
@@ -856,6 +855,210 @@ td.value {
 
 .wizard-verdict .view-sub {
   margin-bottom: 0;
+}
+
+/* ---- external links ---- */
+.ext-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.ext-link:hover {
+  text-decoration: underline;
+}
+
+/* ---- view header with actions ---- */
+.view-header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.view-header .view-sub {
+  flex: 1;
+  margin-bottom: 0;
+}
+
+.view-header .btn {
+  margin-left: auto;
+}
+
+/* ---- ticket card links ---- */
+.card-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-pr {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ---- review & gates heading ---- */
+.review-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.review-head h2 {
+  margin: 0;
+}
+
+.review-ticket {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+/* ---- modal ---- */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+
+.modal {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  width: 100%;
+  max-width: 460px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+}
+
+.modal h2 {
+  margin: 0 0 14px;
+  font-size: 17px;
+}
+
+.modal form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal .field {
+  font-size: 13px;
+}
+
+.modal .field input,
+.modal .field select,
+.modal .field textarea {
+  font-family: var(--font);
+  font-size: 13px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  width: 100%;
+}
+
+.modal .field input:focus,
+.modal .field select:focus,
+.modal .field textarea:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.field-error {
+  font-size: 12px;
+  color: var(--bad);
+}
+
+.modal-error {
+  font-size: 13px;
+  color: var(--bad);
+  background: var(--bad-bg);
+  border: 1px solid var(--bad);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.modal .actions {
+  justify-content: flex-end;
+  margin-bottom: 0;
+}
+
+/* ---- structured config form ---- */
+.config-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin: 0 0 14px;
+  padding: 12px 14px 14px;
+  max-width: 720px;
+}
+
+.config-group legend {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  padding: 0 6px;
+}
+
+.config-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.config-field + .config-field {
+  border-top: 1px solid var(--border);
+}
+
+.config-field-label {
+  font-size: 13px;
+}
+
+.config-field input[type="text"],
+.config-field input[type="number"],
+.config-field select {
+  font-family: var(--font);
+  font-size: 13px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  min-width: 220px;
+}
+
+.config-field input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.config-badge {
+  font-family: var(--mono);
+}
+
+.diff-key {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  margin: 8px 0 2px;
 }
 
 /* ---- responsive ---- */

@@ -7,13 +7,22 @@ import {
   floorModel,
   reviewQueue,
   graphModel,
-  configRows,
   diffPreview,
-  parseValue,
   pluginRows,
   probeModel,
   checkModel,
   onboardModel,
+  readStoredTheme,
+  nextTheme,
+  writeStoredTheme,
+  modalModel,
+  validateModal,
+  addProjectModal,
+  openTicketModal,
+  addPluginModal,
+  statusRepoUrl,
+  configFormModel,
+  configFormChanges,
 } from "./lib.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -30,7 +39,7 @@ const state = {
   config: null,
   plugins: null,
   review: null, // {ticket, kind, brief, shareable, note, result, loaded}
-  configForm: { preview: null, previewKey: null, previewValue: null },
+  configEdits: {}, // field key -> raw edited value
   wizard: { probe: null, onboard: null, onboarded: false, check: null },
 };
 
@@ -86,6 +95,202 @@ async function call(cmd, args) {
 function showError(message) {
   document.getElementById("error-text").textContent = message;
   document.getElementById("error-banner").classList.remove("hidden");
+}
+
+// ---------------------------------------------------------------------------
+// theme
+// ---------------------------------------------------------------------------
+
+function safeStorage() {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const btn = document.getElementById("theme-toggle");
+  if (btn) btn.textContent = theme === "dark" ? "Light" : "Dark";
+}
+
+// ---------------------------------------------------------------------------
+// external links
+// ---------------------------------------------------------------------------
+
+function extLink(href, text) {
+  const a = el(
+    "a",
+    { href, class: "ext-link", target: "_blank", rel: "noopener noreferrer" },
+    text,
+  );
+  a.addEventListener("click", (e) => e.stopPropagation());
+  return a;
+}
+
+// ---------------------------------------------------------------------------
+// modal (one controller for every user-input flow)
+// ---------------------------------------------------------------------------
+
+let modalState = null; // {model, onSubmit, controls, fieldErrors}
+
+function openModal(input, onSubmit) {
+  const model = modalModel(input);
+  const overlay = document.getElementById("modal-overlay");
+  const fieldsWrap = document.getElementById("modal-fields");
+  const errorLine = document.getElementById("modal-error");
+  document.getElementById("modal-title").textContent = model.title;
+  document.getElementById("modal-submit").textContent = model.submitLabel;
+  document.getElementById("modal-cancel").textContent = model.cancelLabel;
+  errorLine.textContent = "";
+  errorLine.classList.add("hidden");
+
+  fieldsWrap.replaceChildren();
+  const controls = new Map();
+  const fieldErrors = new Map();
+  for (const f of model.fields) {
+    let control;
+    if (f.type === "select") {
+      control = el("select", { name: f.name });
+      const opts =
+        f.options && f.options.length > 0
+          ? f.options.slice()
+          : f.value !== "" && f.value !== null
+            ? [{ value: String(f.value), label: String(f.value) }]
+            : [];
+      for (const o of opts) control.append(el("option", { value: o.value }, o.label));
+      control.value = f.value === null || f.value === undefined ? "" : String(f.value);
+    } else if (f.type === "checkbox") {
+      control = el("input", {
+        type: "checkbox",
+        name: f.name,
+        checked: f.value === true,
+      });
+    } else if (f.type === "textarea") {
+      control = el("textarea", {
+        name: f.name,
+        placeholder: f.placeholder || null,
+        rows: "3",
+      });
+      control.value = f.value === null || f.value === undefined ? "" : String(f.value);
+    } else {
+      control = el("input", {
+        type: "text",
+        name: f.name,
+        placeholder: f.placeholder || null,
+      });
+      control.value = f.value === null || f.value === undefined ? "" : String(f.value);
+    }
+    controls.set(f.name, control);
+
+    const err = el("span", { class: "field-error hidden" });
+    fieldErrors.set(f.name, err);
+    const label = el("label", { class: "field" }, f.label, control);
+    if (f.hint) label.append(el("span", { class: "field-hint" }, f.hint));
+    label.append(err);
+    fieldsWrap.append(label);
+  }
+
+  modalState = { model, onSubmit, controls, fieldErrors };
+  overlay.classList.remove("hidden");
+  document.addEventListener("keydown", onModalKey);
+  const first = fieldsWrap.querySelector("input, select, textarea");
+  if (first) first.focus();
+}
+
+function onModalKey(e) {
+  if (e.key === "Escape") closeModal();
+}
+
+function closeModal() {
+  document.getElementById("modal-overlay").classList.add("hidden");
+  document.removeEventListener("keydown", onModalKey);
+  modalState = null;
+}
+
+function showFieldErrors(errors) {
+  if (!modalState) return;
+  for (const [name, span] of modalState.fieldErrors) {
+    const msg = errors[name];
+    span.textContent = msg ?? "";
+    span.classList.toggle("hidden", msg === undefined);
+  }
+}
+
+function showSubmitError(message) {
+  const line = document.getElementById("modal-error");
+  line.textContent = message;
+  line.classList.remove("hidden");
+}
+
+async function submitModal(e) {
+  e.preventDefault();
+  if (!modalState) return;
+  const { model, onSubmit, controls } = modalState;
+  const values = {};
+  for (const [name, c] of controls) {
+    values[name] = c.type === "checkbox" ? c.checked : c.value;
+  }
+  const v = validateModal(model, values);
+  showFieldErrors(v.errors);
+  if (!v.ok) return;
+  try {
+    const err = await onSubmit(v.values);
+    if (typeof err === "string") {
+      showSubmitError(err);
+      return;
+    }
+  } catch (err) {
+    showSubmitError(err instanceof Error ? err.message : String(err));
+    return;
+  }
+  closeModal();
+}
+
+// ---------------------------------------------------------------------------
+// user-input flows (all through the one modal)
+// ---------------------------------------------------------------------------
+
+function openAddProjectModal() {
+  openModal(addProjectModal(), async (v) => {
+    const res = await call("gui_add_project", { name: v.name, config: v.config });
+    if (res === null) return "Could not add the project — see the error banner.";
+    await loadProjects();
+  });
+}
+
+function openTicketFlow() {
+  openModal(openTicketModal(), async (v) => {
+    const res = await call("gui_open_ticket", {
+      project: state.activeProject,
+      ticket: v.ticket,
+      base: v.base || null,
+    });
+    if (res === null) return "Could not open the ticket — see the error banner.";
+    await loadStatus();
+    renderFloor();
+  });
+}
+
+function openAddPluginModal() {
+  openModal(addPluginModal(), async (v) => {
+    const res = await call("gui_add_plugin", {
+      project: state.activeProject,
+      name: v.name,
+      kind: v.kind,
+      source: v.source,
+      version: v.version || null,
+      enabled: v.enabled,
+      dryRun: false,
+    });
+    if (res === null) return "Could not add the plugin — see the error banner.";
+    const plugins = await call("gui_list_plugins", { project: state.activeProject });
+    if (plugins !== null) {
+      state.plugins = plugins;
+      renderPlugins();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -194,11 +399,6 @@ async function removeProject(name) {
   await refreshView();
 }
 
-async function addProject(name, config) {
-  await call("gui_add_project", { name, config });
-  await loadProjects();
-}
-
 // ---------------------------------------------------------------------------
 // Factory Floor
 // ---------------------------------------------------------------------------
@@ -271,9 +471,16 @@ function renderFloor() {
       "header",
       { class: "view-header" },
       el("h2", {}, m.factory ?? "Factory"),
-      el("div", { class: "view-sub" }, `${m.repo} · version ${m.version ?? "—"}`),
+      el(
+        "div",
+        { class: "view-sub" },
+        m.repoUrl ? extLink(m.repoUrl, m.repo) : m.repo,
+        ` · version ${m.version ?? "—"}`,
+      ),
+      el("button", { class: "btn", id: "open-ticket", type: "button" }, "Open ticket…"),
     ),
   );
+  document.getElementById("open-ticket").addEventListener("click", openTicketFlow);
 
   if (m.attention.length > 0) {
     const banner = el("div", { class: "attention" }, el("strong", {}, "Needs your attention"));
@@ -327,14 +534,18 @@ function renderFloor() {
       }
       for (const t of lane.tickets) {
         const card = el("div", { class: "card" });
-        card.append(
-          el(
-            "div",
-            { class: "card-top" },
-            el("span", { class: "card-ticket" }, t.ticket),
-            t.overdue ? el("span", { class: "badge tone-bad" }, "overdue") : null,
-          ),
-        );
+        const top = el("div", { class: "card-top" });
+        if (t.issueUrl) top.append(extLink(t.issueUrl, t.ticket));
+        else top.append(el("span", { class: "card-ticket" }, t.ticket));
+        const right = el("span", { class: "card-right" });
+        if (t.prText) {
+          right.append(
+            t.prUrl ? extLink(t.prUrl, t.prText) : el("span", { class: "card-pr" }, t.prText),
+          );
+        }
+        if (t.overdue) right.append(el("span", { class: "badge tone-bad" }, "overdue"));
+        top.append(right);
+        card.append(top);
         if (t.title) card.append(el("div", { class: "card-title" }, t.title));
         card.append(el("div", { class: "card-eta" }, `ETA ${t.etaText}`));
         for (const f of t.flags) card.append(el("div", { class: "card-flag" }, f));
@@ -370,7 +581,11 @@ function preserveReviewNote() {
 function renderReview() {
   const main = document.getElementById("main");
   main.replaceChildren();
-  main.append(el("h2", {}, "Review & Gates"));
+  const m = floorModel(state.status);
+  const head = el("div", { class: "review-head" });
+  head.append(el("h2", {}, "Review & Gates"));
+  if (m.repoUrl) head.append(extLink(m.repoUrl, m.repo));
+  main.append(head);
 
   const queue = reviewQueue(state.status);
   const layout = el("div", { class: "review-layout" });
@@ -384,17 +599,28 @@ function renderReview() {
       state.review &&
       state.review.ticket === item.ticket &&
       state.review.kind === item.kind;
-    const row = el(
-      "button",
-      { class: "review-item" + (active ? " active" : ""), type: "button" },
+    const row = el("div", {
+      class: "review-item" + (active ? " active" : ""),
+      role: "button",
+      tabindex: "0",
+    });
+    row.append(
       el(
         "span",
         { class: `kind-tag kind-${item.kind}` },
         item.kind === "pm" ? "PM" : "Gate",
       ),
-      el("span", { class: "review-text" }, item.text),
     );
+    if (item.issueUrl) row.append(extLink(item.issueUrl, item.ticket));
+    else row.append(el("span", { class: "review-ticket" }, item.ticket));
+    row.append(el("span", { class: "review-text" }, item.text.slice(item.ticket.length)));
     row.addEventListener("click", () => selectReview(item));
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectReview(item);
+      }
+    });
     list.append(row);
   }
 
@@ -426,8 +652,10 @@ function renderReviewDetail() {
     return;
   }
 
+  const ticketEl = r.issueUrl ? extLink(r.issueUrl, r.ticket) : r.ticket;
+
   if (r.kind === "pm") {
-    wrap.append(el("h3", {}, `Briefing — ${r.ticket}`));
+    wrap.append(el("h3", {}, "Briefing — ", ticketEl));
     let briefText;
     if (!r.loaded) briefText = "Loading briefing…";
     else if (r.brief && typeof r.brief.briefing === "string")
@@ -469,7 +697,7 @@ function renderReviewDetail() {
 
     if (r.result) wrap.append(el("div", { class: "result" }, resultText("pm", r.result)));
   } else {
-    wrap.append(el("h3", {}, `Gate — ${r.ticket}`));
+    wrap.append(el("h3", {}, "Gate — ", ticketEl));
     wrap.append(
       el(
         "label",
@@ -497,6 +725,7 @@ async function selectReview(item) {
   state.review = {
     ticket: item.ticket,
     kind: item.kind,
+    issueUrl: item.issueUrl ?? null,
     brief: null,
     shareable: false,
     note: "",
@@ -696,112 +925,106 @@ async function setGraphLevel(level) {
 // Config & Plugins
 // ---------------------------------------------------------------------------
 
-function renderConfigTable() {
-  const wrap = document.getElementById("config-table-wrap");
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const rows = configRows(state.config);
-  if (rows.length === 0) {
-    wrap.append(el("p", { class: "empty" }, "No configuration loaded."));
-    return;
+function allConfigFields() {
+  return configFormModel(state.config).flatMap((s) => s.fields);
+}
+
+function configChanges() {
+  return configFormChanges(allConfigFields(), state.configEdits);
+}
+
+function updateConfigButtons() {
+  const has = configChanges().length > 0;
+  for (const id of ["cfg-dry", "cfg-save"]) {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !has;
   }
-  const table = el(
-    "table",
-    {},
-    el("thead", {}, el("tr", {}, el("th", {}, "Key"), el("th", {}, "Value"))),
+}
+
+function configFieldControl(f) {
+  const hasEdit = Object.prototype.hasOwnProperty.call(state.configEdits, f.key);
+  const edited = state.configEdits[f.key];
+  if (!f.editable || f.inputType === "badge") {
+    let text;
+    let tone = "ok";
+    if (f.type === "secret_ref") {
+      if (typeof f.value === "number") text = String(f.value);
+      else if (f.value === null) {
+        text = "not configured";
+        tone = "warn";
+      } else text = "configured";
+    } else {
+      text = f.value === null || f.value === undefined ? "—" : String(f.value);
+    }
+    return el("span", { class: `badge tone-${tone} config-badge` }, text);
+  }
+  const onEdit = (raw) => {
+    state.configEdits[f.key] = raw;
+    updateConfigButtons();
+  };
+  if (f.inputType === "checkbox") {
+    const c = el("input", { type: "checkbox", checked: f.value === true });
+    c.addEventListener("change", () => onEdit(c.checked));
+    return c;
+  }
+  if (f.inputType === "select") {
+    const c = el("select", {});
+    const opts = [];
+    if (f.value === null) opts.push({ value: "", label: "(not set)" });
+    for (const o of f.options || []) {
+      opts.push(
+        typeof o === "string"
+          ? { value: o, label: o }
+          : { value: String(o.value), label: o.label ?? String(o.value) },
+      );
+    }
+    const current = hasEdit
+      ? String(edited)
+      : f.value === null || f.value === undefined
+        ? ""
+        : String(f.value);
+    if (current !== "" && !opts.some((o) => o.value === current)) {
+      opts.push({ value: current, label: current });
+    }
+    for (const o of opts) c.append(el("option", { value: o.value }, o.label));
+    c.value = current;
+    c.addEventListener("change", () => onEdit(c.value));
+    return c;
+  }
+  const c = el("input", {
+    type: f.inputType === "number" ? "number" : "text",
+    value: hasEdit
+      ? String(edited)
+      : f.value === null || f.value === undefined
+        ? ""
+        : String(f.value),
+  });
+  c.addEventListener("change", () => onEdit(c.value));
+  return c;
+}
+
+function renderConfigSection(sec) {
+  const fs = el("fieldset", { class: "config-group" });
+  fs.append(el("legend", {}, sec.label));
+  for (const f of sec.fields) {
+    const row = el("div", { class: "config-field" });
+    row.append(el("span", { class: "config-field-label" }, f.label));
+    row.append(configFieldControl(f));
+    fs.append(row);
+  }
+  return fs;
+}
+
+function renderConfigActions() {
+  const dry = el(
+    "button",
+    { class: "btn", id: "cfg-dry", type: "button" },
+    "Dry-run preview",
   );
-  const tbody = el("tbody");
-  for (const r of rows) {
-    tbody.append(
-      el(
-        "tr",
-        {},
-        el("td", { class: "key" }, r.key),
-        el("td", { class: "value" }, r.value),
-      ),
-    );
-  }
-  table.append(tbody);
-  wrap.append(table);
-}
-
-function renderConfigDiff() {
-  const diff = document.getElementById("config-diff");
-  if (!diff) return;
-  diff.replaceChildren();
-  const p = state.configForm;
-  const lines = p.preview ? diffPreview(p.preview) : [];
-  if (lines.length === 0) {
-    diff.classList.add("hidden");
-    return;
-  }
-  for (const line of lines) {
-    const cls = line.sign === "+" ? "add" : line.sign === "-" ? "del" : "ctx";
-    const prefix = line.sign === " " ? "  " : line.sign + " ";
-    diff.append(el("span", { class: `diff-line ${cls}` }, prefix + line.text));
-  }
-  diff.classList.remove("hidden");
-}
-
-function updateApplyEnabled() {
-  const applyBtn = document.getElementById("cfg-apply");
-  const keyInput = document.getElementById("cfg-key");
-  const valueInput = document.getElementById("cfg-value");
-  if (!applyBtn || !keyInput || !valueInput) return;
-  const key = keyInput.value.trim();
-  const value = parseValue(valueInput.value);
-  const p = state.configForm;
-  const same =
-    p.previewKey !== null &&
-    p.previewKey === key &&
-    JSON.stringify(p.previewValue) === JSON.stringify(value);
-  applyBtn.disabled = !same;
-}
-
-function renderConfigForm() {
-  const form = el("div", { class: "config-form" });
-  form.append(
-    el(
-      "div",
-      { class: "config-form-row" },
-      el(
-        "label",
-        { class: "field" },
-        "Key",
-        el("input", {
-          id: "cfg-key",
-          type: "text",
-          autocomplete: "off",
-          placeholder: "e.g. webhook.seen_limit",
-        }),
-      ),
-      el(
-        "label",
-        { class: "field" },
-        "Value",
-        el("input", {
-          id: "cfg-value",
-          type: "text",
-          autocomplete: "off",
-          placeholder: "e.g. 2000",
-        }),
-      ),
-    ),
-    el(
-      "div",
-      { class: "actions" },
-      el("button", { class: "btn", id: "cfg-preview", type: "button" }, "Preview"),
-      el("button", { class: "btn ok", id: "cfg-apply", type: "button", disabled: true }, "Apply"),
-    ),
-    el("div", { class: "diff hidden", id: "config-diff" }),
-    el("div", { class: "result hidden", id: "config-result" }),
-  );
-
-  document.getElementById("cfg-preview").addEventListener("click", previewConfig);
-  document.getElementById("cfg-apply").addEventListener("click", applyConfig);
-  document.getElementById("cfg-key").addEventListener("input", updateApplyEnabled);
-  document.getElementById("cfg-value").addEventListener("input", updateApplyEnabled);
-  return form;
+  const save = el("button", { class: "btn ok", id: "cfg-save", type: "button" }, "Save");
+  dry.addEventListener("click", previewConfigChanges);
+  save.addEventListener("click", saveConfigChanges);
+  return el("div", { class: "actions" }, dry, save);
 }
 
 function showConfigResult(text) {
@@ -811,45 +1034,55 @@ function showConfigResult(text) {
   r.classList.remove("hidden");
 }
 
-async function previewConfig() {
-  const key = document.getElementById("cfg-key").value.trim();
-  const value = parseValue(document.getElementById("cfg-value").value);
-  const res = await call("gui_set_config", {
-    project: state.activeProject,
-    key,
-    value,
-    dryRun: true,
-  });
-  state.configForm.preview = res;
-  state.configForm.previewKey = key;
-  state.configForm.previewValue = value;
-  renderConfigDiff();
-  updateApplyEnabled();
+function appendDiffLines(diff, res) {
+  for (const line of diffPreview(res)) {
+    const cls = line.sign === "+" ? "add" : line.sign === "-" ? "del" : "ctx";
+    const prefix = line.sign === " " ? "  " : line.sign + " ";
+    diff.append(el("span", { class: `diff-line ${cls}` }, prefix + line.text));
+  }
 }
 
-async function applyConfig() {
-  const key = document.getElementById("cfg-key").value.trim();
-  const value = parseValue(document.getElementById("cfg-value").value);
-  const res = await call("gui_set_config", {
-    project: state.activeProject,
-    key,
-    value,
-    dryRun: false,
-  });
-  if (res === null) {
-    showConfigResult("Apply failed — see the error banner.");
-    return;
+async function previewConfigChanges() {
+  const changes = configChanges();
+  const diff = document.getElementById("config-diff");
+  if (!diff) return;
+  diff.replaceChildren();
+  diff.classList.add("hidden");
+  for (const c of changes) {
+    const res = await call("gui_set_config", {
+      project: state.activeProject,
+      key: c.key,
+      value: c.value,
+      dryRun: true,
+    });
+    if (res === null || res.ok === false) {
+      showConfigResult(`Dry run failed at ${c.key} — see the error banner.`);
+      return;
+    }
+    diff.append(el("div", { class: "diff-key" }, c.key));
+    appendDiffLines(diff, res);
   }
-  state.config = await call("gui_get_config", { project: state.activeProject });
-  state.plugins = await call("gui_list_plugins", { project: state.activeProject });
-  renderConfigTable();
-  renderPlugins();
-  showConfigResult(`Applied ${key}.`);
-  state.configForm.preview = null;
-  state.configForm.previewKey = null;
-  state.configForm.previewValue = null;
-  renderConfigDiff();
-  updateApplyEnabled();
+  diff.classList.remove("hidden");
+}
+
+async function saveConfigChanges() {
+  const changes = configChanges();
+  for (const c of changes) {
+    const res = await call("gui_set_config", {
+      project: state.activeProject,
+      key: c.key,
+      value: c.value,
+      dryRun: false,
+    });
+    if (res === null || res.ok === false) {
+      showConfigResult(`Saving ${c.key} failed — see the error banner.`);
+      return;
+    }
+  }
+  state.configEdits = {};
+  await loadConfig();
+  renderConfig();
+  showConfigResult("Configuration saved.");
 }
 
 function renderPlugins() {
@@ -921,34 +1154,29 @@ function renderConfig() {
   main.replaceChildren();
   main.append(el("h2", {}, "Config & Plugins"));
 
-  main.append(
-    el(
-      "div",
-      { class: "config-section" },
-      el("h3", {}, "Configuration"),
-      el("div", { id: "config-table-wrap" }),
-    ),
-  );
-  renderConfigTable();
+  const sections = configFormModel(state.config);
+  const configSection = el("div", { class: "config-section" }, el("h3", {}, "Configuration"));
+  if (sections.length === 0) {
+    configSection.append(el("p", { class: "empty" }, "No configuration loaded."));
+  } else {
+    for (const sec of sections) configSection.append(renderConfigSection(sec));
+    configSection.append(renderConfigActions());
+    configSection.append(el("div", { class: "diff hidden", id: "config-diff" }));
+    configSection.append(el("div", { class: "result hidden", id: "config-result" }));
+  }
+  main.append(configSection);
+  updateConfigButtons();
 
-  const formSection = el(
-    "div",
-    { class: "config-section" },
-    el("h3", {}, "Edit a value"),
-    renderConfigForm(),
+  const pluginSection = el("div", { class: "config-section" }, el("h3", {}, "Plugins"));
+  const addBtn = el(
+    "button",
+    { class: "btn", id: "add-plugin", type: "button" },
+    "Add plugin…",
   );
-  main.append(formSection);
-  renderConfigDiff();
-  updateApplyEnabled();
-
-  main.append(
-    el(
-      "div",
-      { class: "config-section" },
-      el("h3", {}, "Plugins"),
-      el("div", { id: "plugins-wrap" }),
-    ),
-  );
+  addBtn.addEventListener("click", openAddPluginModal);
+  pluginSection.append(el("div", { class: "actions" }, addBtn));
+  pluginSection.append(el("div", { id: "plugins-wrap" }));
+  main.append(pluginSection);
   renderPlugins();
 }
 
@@ -1264,6 +1492,7 @@ function init() {
   if (!invoke) {
     document.getElementById("fatal-banner").classList.remove("hidden");
   }
+  applyTheme(readStoredTheme(safeStorage()));
   document.getElementById("error-dismiss").addEventListener("click", () => {
     document.getElementById("error-banner").classList.add("hidden");
   });
@@ -1275,14 +1504,18 @@ function init() {
     await loadProjects();
     await refreshView();
   });
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    const storage = safeStorage();
+    const next = nextTheme(readStoredTheme(storage));
+    writeStoredTheme(storage, next);
+    applyTheme(next);
+  });
+  document.getElementById("add-project").addEventListener("click", openAddProjectModal);
 
-  document.getElementById("add-project").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const name = document.getElementById("add-name").value.trim();
-    const config = document.getElementById("add-config").value.trim();
-    if (!name || !config) return;
-    await addProject(name, config);
-    e.target.reset();
+  document.getElementById("modal-form").addEventListener("submit", submitModal);
+  document.getElementById("modal-cancel").addEventListener("click", closeModal);
+  document.getElementById("modal-overlay").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeModal();
   });
 
   (async () => {
