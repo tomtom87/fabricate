@@ -379,3 +379,324 @@ fn commands_use_the_named_project_not_the_selected_one() {
     let ev: Value = serde_json::from_str(&std::fs::read_to_string(&b_events[0]).unwrap()).unwrap();
     assert_eq!(ev["kind"], json!(event::GATE_RESOLVE));
 }
+
+/// Creates `dir/name/` with an empty `.git` directory: a git repo.
+fn git_repo(dir: &Path, name: &str) -> PathBuf {
+    let root = dir.join(name);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    root
+}
+
+#[test]
+fn probe_hardware_reports_cpu_ram_gpu_tier_and_tools() {
+    let v = gui_api::probe_hardware().unwrap();
+    assert!(v["hardware"]["cpu"]["logical_cores"].as_u64().unwrap() >= 1);
+    assert!(v["hardware"]["ram"].is_object());
+    assert!(v["hardware"]["gpu"]["detected"].is_boolean());
+    let tier = v["tier"]["name"].as_str().unwrap();
+    assert!(
+        matches!(tier, "cpu-only" | "homelab" | "workstation" | "multi-gpu"),
+        "unexpected tier {tier}"
+    );
+    assert!(v["machine"].is_object());
+    assert!(v["machine"].get("backend").is_some());
+    let tools = v["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    for t in tools {
+        assert!(t["name"].is_string());
+        assert!(t["found"].is_boolean());
+        assert!(t.get("path").is_some());
+    }
+    let git = tools.iter().find(|t| t["name"] == "git").unwrap();
+    assert_eq!(git["found"], json!(true));
+    let summary = v["summary"].as_str().unwrap();
+    assert!(!summary.is_empty());
+    assert!(summary.contains(tier), "{summary}");
+}
+
+#[test]
+fn wizard_check_healthy_project_passes_core_checks() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let a = project(dir.path(), "a", &[]);
+    let root_a = a.parent().unwrap();
+    std::fs::create_dir_all(root_a.join("checkout").join(".git")).unwrap();
+    gui_api::add_project(&reg, "a", &a).unwrap();
+
+    // A sorted snapshot of every entry under `root`: (relative path,
+    // file bytes, or None for a directory).
+    let snapshot = |root: &Path| -> Vec<(String, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.push((rel, None));
+                    stack.push(path);
+                } else {
+                    out.push((rel, Some(std::fs::read(&path).unwrap())));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let before = snapshot(root_a);
+
+    let v = gui_api::wizard_check(&reg, None).unwrap();
+    assert_eq!(v["project"], json!("a"));
+    let checks = v["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 8);
+    let expected_ids = [
+        "config",
+        "git_repo",
+        "git_tool",
+        "state_root",
+        "inbox",
+        "wizard_report",
+        "readiness",
+        "autonomy",
+    ];
+    for (c, id) in checks.iter().zip(expected_ids) {
+        assert_eq!(c["id"], json!(id));
+        assert!(c["label"].is_string());
+        assert!(matches!(
+            c["status"].as_str().unwrap(),
+            "pass" | "warn" | "fail"
+        ));
+        assert!(c["detail"].is_string());
+        assert!(c["hint"].is_string());
+    }
+    let status = |id: &str| {
+        checks.iter().find(|c| c["id"] == id).unwrap()["status"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(status("config"), "pass");
+    assert_eq!(status("git_repo"), "pass");
+    assert_eq!(status("git_tool"), "pass");
+    assert_eq!(
+        status("state_root"),
+        "pass",
+        "registering the project created the state dir"
+    );
+    assert_eq!(v["verdict"], json!("warn"), "no check fails");
+
+    let v_named = gui_api::wizard_check(&reg, Some("a")).unwrap();
+    assert_eq!(v_named["checks"], v["checks"]);
+
+    assert_eq!(
+        snapshot(root_a),
+        before,
+        "wizard_check creates and changes nothing"
+    );
+}
+
+#[test]
+fn wizard_check_broken_project_reports_failures_with_hints() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+
+    // b: the checkout directory is gone.
+    let b = project(dir.path(), "b", &[]);
+    std::fs::remove_dir_all(b.parent().unwrap().join("checkout")).unwrap();
+    gui_api::add_project(&reg, "b", &b).unwrap();
+    let v = gui_api::wizard_check(&reg, Some("b")).unwrap();
+    let git_repo = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "git_repo")
+        .unwrap();
+    assert_eq!(git_repo["status"], json!("fail"));
+    assert!(!git_repo["hint"].as_str().unwrap().is_empty());
+    assert_eq!(v["verdict"], json!("fail"));
+
+    // c: the state root is a file.
+    let c = project(dir.path(), "c", &[]);
+    std::fs::write(c.parent().unwrap().join("state"), "not a dir").unwrap();
+    gui_api::add_project(&reg, "c", &c).unwrap();
+    let v = gui_api::wizard_check(&reg, Some("c")).unwrap();
+    let state_root = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "state_root")
+        .unwrap();
+    assert_eq!(state_root["status"], json!("fail"));
+
+    let err = gui_api::wizard_check(&reg, Some("nope")).unwrap_err();
+    assert!(err.contains("nope"), "{err}");
+
+    let empty = tempdir().unwrap();
+    assert!(gui_api::wizard_check(&registry(empty.path()), None).is_err());
+}
+
+#[test]
+fn onboard_repo_dry_run_writes_nothing() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let repo = git_repo(dir.path(), "newrepo");
+
+    let v = gui_api::onboard_repo(&reg, "newrepo", &repo, None, true).unwrap();
+    assert_eq!(v["dry_run"], json!(true));
+    assert_eq!(v["created_config"], json!(true));
+    let expected = repo.join("fabricate.toml");
+    assert!(
+        v["config"]
+            .as_str()
+            .unwrap()
+            .ends_with(expected.to_string_lossy().as_ref()),
+        "config path {} should point at {}",
+        v["config"],
+        expected.display()
+    );
+    let text = v["config_text"].as_str().unwrap();
+    assert!(text.contains("[factory]"));
+    assert!(text.contains("checkout = \".\""));
+
+    assert!(!expected.exists(), "a dry run writes no config");
+    assert!(!reg.exists(), "a dry run writes no registry");
+    let leftovers: Vec<String> = std::fs::read_dir(&repo)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftovers,
+        vec![".git".to_string()],
+        "no temp files remain in the repo: {leftovers:?}"
+    );
+}
+
+#[test]
+fn onboard_repo_writes_config_and_registers() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let repo = git_repo(dir.path(), "newrepo");
+
+    let v = gui_api::onboard_repo(&reg, "newrepo", &repo, None, false).unwrap();
+    assert_eq!(v["created_config"], json!(true));
+    let config = repo.join("fabricate.toml");
+    assert!(config.exists());
+    let cfg = Config::load_resolved(&config).unwrap();
+    assert_eq!(
+        cfg.repo
+            .as_ref()
+            .unwrap()
+            .checkout
+            .as_ref()
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        repo.canonicalize().unwrap(),
+        "checkout '.' resolves to the repo"
+    );
+    let list = projects::list_projects(&reg).unwrap();
+    assert!(
+        list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "newrepo"),
+        "newrepo is registered: {list}"
+    );
+    assert_eq!(v["registry"]["dry_run"], json!(false));
+
+    let v = gui_api::wizard_check(&reg, Some("newrepo")).unwrap();
+    let git_repo_check = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "git_repo")
+        .unwrap();
+    assert_eq!(git_repo_check["status"], json!("pass"));
+
+    let other = git_repo(dir.path(), "other");
+    gui_api::onboard_repo(
+        &reg,
+        "other",
+        &other,
+        Some(Path::new("/some/abs/state")),
+        false,
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(other.join("fabricate.toml")).unwrap();
+    assert!(text.contains("/some/abs/state"));
+    Config::load_resolved(&other.join("fabricate.toml")).unwrap();
+}
+
+#[test]
+fn onboard_repo_existing_config_is_validated_not_overwritten() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let a = project(dir.path(), "a", &[]);
+    let root_a = a.parent().unwrap();
+    std::fs::create_dir_all(root_a.join(".git")).unwrap();
+    let before = std::fs::read(&a).unwrap();
+
+    let v = gui_api::onboard_repo(&reg, "a", root_a, None, false).unwrap();
+    assert_eq!(v["created_config"], json!(false));
+    assert_eq!(
+        std::fs::read(&a).unwrap(),
+        before,
+        "the existing config is untouched"
+    );
+    let list = projects::list_projects(&reg).unwrap();
+    assert!(
+        list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "a"),
+        "a is registered: {list}"
+    );
+
+    let bad = git_repo(dir.path(), "bad");
+    let bad_cfg = bad.join("fabricate.toml");
+    std::fs::write(&bad_cfg, "not = [valid").unwrap();
+    let err = gui_api::onboard_repo(&reg, "bad", &bad, None, false).unwrap_err();
+    assert!(err.contains("cannot be loaded"), "{err}");
+    assert_eq!(std::fs::read(&bad_cfg).unwrap(), b"not = [valid");
+}
+
+#[test]
+fn onboard_repo_duplicate_and_invalid_paths_are_errors_and_write_nothing() {
+    let dir = tempdir().unwrap();
+    let reg = registry(dir.path());
+    let repo = git_repo(dir.path(), "newrepo");
+    gui_api::onboard_repo(&reg, "newrepo", &repo, None, false).unwrap();
+    let before = std::fs::read(&reg).unwrap();
+
+    let other = git_repo(dir.path(), "other");
+    let err = gui_api::onboard_repo(&reg, "newrepo", &other, None, false).unwrap_err();
+    assert!(err.contains("already exists"), "{err}");
+    assert!(
+        !other.join("fabricate.toml").exists(),
+        "the rolled-back config is removed"
+    );
+
+    let err = gui_api::onboard_repo(&reg, "Bad Name", &other, None, false).unwrap_err();
+    assert!(err.contains("invalid name"), "{err}");
+
+    let missing = dir.path().join("missing");
+    let err = gui_api::onboard_repo(&reg, "x", &missing, None, false).unwrap_err();
+    assert!(err.contains("not a directory"), "{err}");
+
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let err = gui_api::onboard_repo(&reg, "plain", &plain, None, false).unwrap_err();
+    assert!(err.contains("not a git repository"), "{err}");
+
+    assert_eq!(
+        std::fs::read(&reg).unwrap(),
+        before,
+        "the failed calls leave the registry unchanged"
+    );
+}

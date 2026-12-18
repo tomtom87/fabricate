@@ -11,6 +11,9 @@ import {
   diffPreview,
   parseValue,
   pluginRows,
+  probeModel,
+  checkModel,
+  onboardModel,
 } from "./lib.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -28,6 +31,7 @@ const state = {
   plugins: null,
   review: null, // {ticket, kind, brief, shareable, note, result, loaded}
   configForm: { preview: null, previewKey: null, previewValue: null },
+  wizard: { probe: null, onboard: null, onboarded: false, check: null },
 };
 
 // ---------------------------------------------------------------------------
@@ -132,6 +136,8 @@ async function refreshView() {
   } else if (state.view === "config") {
     await loadConfig();
     renderConfig();
+  } else if (state.view === "wizard") {
+    renderWizard();
   }
 }
 
@@ -944,6 +950,301 @@ function renderConfig() {
     ),
   );
   renderPlugins();
+}
+
+// ---------------------------------------------------------------------------
+// Wizard
+// ---------------------------------------------------------------------------
+
+function renderWizardProbe() {
+  const wrap = document.getElementById("wiz-probe");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!state.wizard.probe) {
+    wrap.append(
+      el(
+        "p",
+        { class: "empty" },
+        "Run the probe to see this machine's hardware and tier.",
+      ),
+    );
+    return;
+  }
+  const m = probeModel(state.wizard.probe);
+  if (m.summary) wrap.append(el("p", { class: "view-sub" }, m.summary));
+
+  const table = el(
+    "table",
+    {},
+    el("thead", {}, el("tr", {}, el("th", {}, "Item"), el("th", {}, "Value"))),
+  );
+  const tbody = el("tbody");
+  for (const r of m.rows) {
+    tbody.append(
+      el("tr", {}, el("td", {}, r.label), el("td", { class: "value" }, r.value)),
+    );
+  }
+  table.append(tbody);
+  wrap.append(table);
+
+  if (m.warnings.length > 0) {
+    const w = el("div", { class: "attention" }, el("strong", {}, "Warnings"));
+    for (const line of m.warnings) {
+      w.append(el("div", { class: "attention-line" }, line));
+    }
+    wrap.append(w);
+  }
+
+  if (m.tools.length > 0) {
+    const tools = el(
+      "table",
+      {},
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          el("th", {}, "Tool"),
+          el("th", {}, "Found"),
+          el("th", {}, "Path"),
+        ),
+      ),
+    );
+    const tbody = el("tbody");
+    for (const t of m.tools) {
+      tbody.append(
+        el(
+          "tr",
+          {},
+          el("td", {}, t.name),
+          el("td", {}, t.found ? "yes" : "no"),
+          el("td", { class: "value" }, t.path ?? "not found"),
+        ),
+      );
+    }
+    tools.append(tbody);
+    wrap.append(tools);
+  }
+}
+
+function renderWizardOnboard() {
+  const wrap = document.getElementById("wiz-onboard");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!state.wizard.onboard) {
+    wrap.append(
+      el(
+        "p",
+        { class: "empty" },
+        "Enter a repo to preview or onboard it.",
+      ),
+    );
+    return;
+  }
+  const m = onboardModel(state.wizard.onboard);
+  wrap.append(
+    el(
+      "p",
+      {},
+      `${m.title} — config ${m.createdConfig ? "created" : "existing"}: ${m.configPath}`,
+    ),
+  );
+  if (m.configText) wrap.append(el("pre", { class: "briefing" }, m.configText));
+  if (state.wizard.onboarded) {
+    wrap.append(
+      el(
+        "div",
+        { class: "result" },
+        "Onboarded — the project list is up to date.",
+      ),
+    );
+  }
+}
+
+function renderWizardCheck() {
+  const wrap = document.getElementById("wiz-check");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!state.wizard.check) {
+    wrap.append(
+      el(
+        "p",
+        { class: "empty" },
+        "Run the checks to see how ready this project is.",
+      ),
+    );
+    return;
+  }
+  const m = checkModel(state.wizard.check);
+  const head = el(
+    "div",
+    { class: "wizard-verdict" },
+    el("span", { class: `badge tone-${m.tone}` }, m.verdict || "unknown"),
+  );
+  if (m.project) head.append(el("span", { class: "view-sub" }, `project ${m.project}`));
+  wrap.append(head);
+
+  const table = el(
+    "table",
+    {},
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        el("th", {}, "Check"),
+        el("th", {}, "Status"),
+        el("th", {}, "Detail"),
+        el("th", {}, "Hint"),
+      ),
+    ),
+  );
+  const tbody = el("tbody");
+  for (const c of m.checks) {
+    tbody.append(
+      el(
+        "tr",
+        {},
+        el("td", {}, c.label),
+        el("td", {}, el("span", { class: `badge tone-${c.tone}` }, c.status || "—")),
+        el("td", { class: "value" }, c.detail),
+        el("td", {}, c.hint),
+      ),
+    );
+  }
+  table.append(tbody);
+  wrap.append(table);
+}
+
+async function runProbe() {
+  state.wizard.probe = await call("gui_probe_hardware", {});
+  renderWizardProbe();
+}
+
+async function runOnboard(dryRun) {
+  const name = document.getElementById("wiz-name").value.trim();
+  const repoPath = document.getElementById("wiz-repo").value.trim();
+  const stateRoot = document.getElementById("wiz-state-root").value.trim();
+  if (!name || !repoPath) {
+    showError("A project name and a repo path are required.");
+    return;
+  }
+  const res = await call("gui_onboard_repo", {
+    name,
+    repoPath,
+    stateRoot: stateRoot || null,
+    dryRun,
+  });
+  if (res === null) return;
+  state.wizard.onboard = res;
+  state.wizard.onboarded = !dryRun;
+  if (!dryRun) await loadProjects();
+  renderWizardOnboard();
+}
+
+async function runChecks() {
+  state.wizard.check = await call("gui_wizard_check", {
+    project: state.activeProject,
+  });
+  renderWizardCheck();
+}
+
+function renderWizard() {
+  const main = document.getElementById("main");
+  main.replaceChildren();
+  main.append(el("h2", {}, "Wizard"));
+
+  main.append(
+    el(
+      "div",
+      { class: "config-section" },
+      el("h3", {}, "1. Hardware probe"),
+      el(
+        "div",
+        { class: "actions" },
+        el("button", { class: "btn", id: "wiz-probe-btn", type: "button" }, "Probe hardware"),
+      ),
+      el("div", { id: "wiz-probe" }),
+    ),
+  );
+  document.getElementById("wiz-probe-btn").addEventListener("click", runProbe);
+
+  const form = el(
+    "div",
+    { class: "config-form" },
+    el(
+      "label",
+      { class: "field" },
+      "Project name",
+      el("input", {
+        id: "wiz-name",
+        type: "text",
+        autocomplete: "off",
+        placeholder: "e.g. myrepo",
+      }),
+    ),
+    el(
+      "label",
+      { class: "field" },
+      "Local repo path",
+      el("input", {
+        id: "wiz-repo",
+        type: "text",
+        autocomplete: "off",
+        placeholder: "/abs/path/to/repo",
+      }),
+    ),
+    el(
+      "label",
+      { class: "field" },
+      "State root (optional)",
+      el("input", {
+        id: "wiz-state-root",
+        type: "text",
+        autocomplete: "off",
+        placeholder: "default: .fabricate",
+      }),
+    ),
+    el(
+      "div",
+      { class: "actions" },
+      el("button", { class: "btn", id: "wiz-preview", type: "button" }, "Preview (dry run)"),
+      el("button", { class: "btn ok", id: "wiz-onboard-btn", type: "button" }, "Onboard"),
+    ),
+  );
+  document.getElementById("wiz-preview").addEventListener("click", () => runOnboard(true));
+  document.getElementById("wiz-onboard-btn").addEventListener("click", () => runOnboard(false));
+
+  main.append(
+    el(
+      "div",
+      { class: "config-section" },
+      el("h3", {}, "2. Onboard a repo"),
+      form,
+      el("div", { id: "wiz-onboard" }),
+    ),
+  );
+
+  main.append(
+    el(
+      "div",
+      { class: "config-section" },
+      el("h3", {}, "3. Readiness check"),
+      el(
+        "div",
+        { class: "actions" },
+        el("button", { class: "btn", id: "wiz-check-btn", type: "button" }, "Run checks"),
+      ),
+      el("div", { id: "wiz-check" }),
+    ),
+  );
+  document.getElementById("wiz-check-btn").addEventListener("click", runChecks);
+
+  renderWizardProbe();
+  renderWizardOnboard();
+  renderWizardCheck();
 }
 
 // ---------------------------------------------------------------------------

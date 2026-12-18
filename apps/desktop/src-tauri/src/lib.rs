@@ -102,6 +102,24 @@ fn gate_resolve(
     fabricate_core::gui_api::gate_resolve(registry, project, ticket, outcome, note)
 }
 
+fn probe_hardware() -> Result<Value, String> {
+    fabricate_core::gui_api::probe_hardware()
+}
+
+fn wizard_check(registry: &Path, project: Option<&str>) -> Result<Value, String> {
+    fabricate_core::gui_api::wizard_check(registry, project)
+}
+
+fn onboard_repo(
+    registry: &Path,
+    name: &str,
+    repo_path: &Path,
+    state_root: Option<&Path>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    fabricate_core::gui_api::onboard_repo(registry, name, repo_path, state_root, dry_run)
+}
+
 /// The resolved registry path, or the startup error.
 #[tauri::command]
 fn gui_registry_path(state: State<'_, Registry>) -> Result<Value, String> {
@@ -229,6 +247,36 @@ fn gui_gate_resolve(
     })
 }
 
+#[tauri::command]
+fn gui_probe_hardware() -> Result<Value, String> {
+    probe_hardware()
+}
+
+#[tauri::command]
+fn gui_wizard_check(state: State<'_, Registry>, project: Option<String>) -> Result<Value, String> {
+    reg(&state).and_then(|registry| wizard_check(registry, project.as_deref()))
+}
+
+#[tauri::command]
+fn gui_onboard_repo(
+    state: State<'_, Registry>,
+    name: String,
+    repo_path: String,
+    state_root: Option<String>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let state_root = state_root.filter(|s| !s.is_empty()).map(PathBuf::from);
+    reg(&state).and_then(|registry| {
+        onboard_repo(
+            registry,
+            &name,
+            Path::new(&repo_path),
+            state_root.as_deref(),
+            dry_run,
+        )
+    })
+}
+
 /// Build and run the desktop app: the registry path is resolved once,
 /// managed as Tauri state, and the event loop starts.
 pub fn run() {
@@ -249,7 +297,10 @@ pub fn run() {
             gui_set_plugin_enabled,
             gui_pm_brief,
             gui_pm_decide,
-            gui_gate_resolve
+            gui_gate_resolve,
+            gui_probe_hardware,
+            gui_wizard_check,
+            gui_onboard_repo
         ])
         .run(tauri::generate_context!())
         .expect("error while running the tauri application");

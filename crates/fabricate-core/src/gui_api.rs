@@ -5,11 +5,37 @@
 //! human-readable error. No timers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::mcp;
+
+/// Per-process counter for unique scratch names.
+static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+/// A unique scratch path under the system temp directory.
+fn scratch_dir(prefix: &str) -> std::path::PathBuf {
+    let n = SCRATCH.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()))
+}
+
+/// Escape `s` as a TOML basic string.
+fn toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Resolve the named project (or the selected one) to its name and
 /// loaded config, mapping the project error to its message.
@@ -131,4 +157,342 @@ pub fn gate_resolve(
 ) -> Result<Value, String> {
     let (_, cfg) = resolve(registry, project)?;
     crate::gate::resolve_record(&cfg, ticket, outcome, note.unwrap_or(""), "gui", "gui")
+}
+
+/// Wraps `hardware::measure_hardware`, `hardware::assign_tier` and
+/// `dispatcher::probe_machine`: this machine's hardware, the tier it
+/// reaches, the worktree backend probe and the tools it finds on `PATH`.
+/// Read-only: a scratch directory under the system temp dir is removed
+/// again, and nothing is written in a project.
+pub fn probe_hardware() -> Result<Value, String> {
+    let cfg = Config::from_toml_str("[factory]\nname = \"probe\"\nstate_root = \"state\"\n")
+        .map_err(|e| format!("cannot build the probe config: {e}"))?;
+    let scratch = scratch_dir("fabricate-gui-probe");
+    let result = (|| {
+        let hardware = crate::hardware::measure_hardware(&cfg, &scratch)
+            .map_err(|e| format!("hardware probe: {e}"))?;
+        let tier = crate::hardware::assign_tier(&hardware);
+        let machine = crate::dispatcher::probe_machine(&cfg);
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let tools = ["git", "gh", "cargo", "node", "python3"]
+            .iter()
+            .map(|name| {
+                let path = crate::probe::resolve_program(name, &path_var);
+                json!({
+                    "name": name,
+                    "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "found": path.is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let ram_gib = hardware.ram.total_mb.map(|mb| mb / 1024).unwrap_or(0);
+        Ok(json!({
+            "hardware": hardware,
+            "tier": tier,
+            "machine": {
+                "git_version": machine.git_version,
+                "fs_type": machine.fs_type,
+                "reflink": machine.reflink,
+                "backend": machine.backend,
+                "reason": machine.reason,
+            },
+            "tools": tools,
+            "summary": format!(
+                "{}: {} cores, {} GiB RAM, {} GPU(s)",
+                tier.name, hardware.cpu.logical_cores, ram_gib, hardware.gpu.count
+            ),
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// One wizard check: its id, label, status (`pass`, `warn` or `fail`),
+/// detail and hint.
+fn check(id: &str, label: &str, status: &str, detail: String, hint: &str) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "status": status,
+        "detail": detail,
+        "hint": hint,
+    })
+}
+
+/// The readiness check of a project: eight read-only checks over the
+/// config, the repo checkout, the git tool, the state root, the inbox,
+/// the hardware wizard report, the repo readiness and autonomy. Creates
+/// nothing.
+pub fn wizard_check(registry: &Path, project: Option<&str>) -> Result<Value, String> {
+    let (name, cfg) = resolve(registry, project)?;
+    let state_root = &cfg.factory.state_root;
+    let config_path = cfg.source_file()?.to_string_lossy().into_owned();
+    let mut checks = Vec::new();
+
+    // 1. The config loaded.
+    checks.push(check(
+        "config",
+        "Configuration",
+        "pass",
+        config_path.clone(),
+        "The project's configuration loaded.",
+    ));
+
+    // 2. The repo checkout is a git repository.
+    let git_hint = "Set [repo] checkout in fabricate.toml to a local git clone.";
+    let (status, detail) = match cfg.repo.as_ref().and_then(|r| r.checkout.as_ref()) {
+        None => ("fail", "no repo checkout is configured".to_owned()),
+        Some(checkout) if !checkout.is_dir() => (
+            "fail",
+            format!("checkout {} is not a directory", checkout.display()),
+        ),
+        Some(checkout) if !checkout.join(".git").exists() => (
+            "fail",
+            format!("checkout {} is not a git repository", checkout.display()),
+        ),
+        Some(checkout) => ("pass", checkout.to_string_lossy().into_owned()),
+    };
+    checks.push(check(
+        "git_repo",
+        "Git repository",
+        status,
+        detail,
+        git_hint,
+    ));
+
+    // 3. The git tool is on PATH (or configured).
+    let git_program = cfg.tools.git();
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let (status, detail) = match crate::probe::resolve_program(git_program, &path_var) {
+        Some(path) => ("pass", path.to_string_lossy().into_owned()),
+        None => ("fail", format!("`{git_program}` was not found on PATH")),
+    };
+    checks.push(check(
+        "git_tool",
+        "Git tool",
+        status,
+        detail,
+        "Install git or set [tools] git.",
+    ));
+
+    // 4. The state root.
+    let (status, detail) = if state_root.is_dir() {
+        ("pass", state_root.to_string_lossy().into_owned())
+    } else if !state_root.exists() {
+        ("warn", "will be created when the factory starts".to_owned())
+    } else {
+        (
+            "fail",
+            format!("{} exists but is not a directory", state_root.display()),
+        )
+    };
+    checks.push(check(
+        "state_root",
+        "State root",
+        status,
+        detail,
+        "Set [factory] state_root to a directory.",
+    ));
+
+    // 5. The inbox: rejected events need a look.
+    let inbox = crate::inbox::Inbox::attach(state_root);
+    let rejected = inbox.rejected_count();
+    let pending = inbox.pending().map(|p| p.len()).unwrap_or(0);
+    let (status, detail) = if rejected == 0 {
+        ("pass", format!("{pending} pending event(s)"))
+    } else {
+        ("warn", format!("{rejected} rejected event(s)"))
+    };
+    checks.push(check(
+        "inbox",
+        "Inbox",
+        status,
+        detail,
+        &format!(
+            "Look at the rejected events under {}.",
+            state_root.join("inbox").join("rejected").display()
+        ),
+    ));
+
+    // 6. The hardware wizard report.
+    let wizard_hint = format!("Run fabricated --config {config_path} wizard.");
+    let (status, detail) = match crate::wizard::WizardReader::new(state_root).get() {
+        Ok(Some(rec)) if rec.latest.verdict == crate::wizard::Verdict::Pass => {
+            ("pass", "the latest wizard report passed".to_owned())
+        }
+        Ok(Some(rec)) => (
+            "warn",
+            if rec.latest.reasons.is_empty() {
+                "the latest wizard report failed".to_owned()
+            } else {
+                rec.latest.reasons.join("; ")
+            },
+        ),
+        Ok(None) => (
+            "warn",
+            "the hardware wizard has not verified this machine yet".to_owned(),
+        ),
+        Err(e) => ("warn", format!("the wizard report is unreadable: {e}")),
+    };
+    checks.push(check(
+        "wizard_report",
+        "Hardware wizard report",
+        status,
+        detail,
+        &wizard_hint,
+    ));
+
+    // 7. The repo readiness.
+    let (status, detail) = match crate::readiness::ReadinessReader::new(state_root)
+        .get(&crate::readiness::slug(&cfg))
+    {
+        Ok(Some(rec)) if rec.latest.verdict == crate::readiness::Verdict::Ready => {
+            ("pass", "the latest readiness audit was ready".to_owned())
+        }
+        Ok(Some(rec)) => (
+            "warn",
+            if rec.latest.reasons.is_empty() {
+                "the last readiness audit was not ready".to_owned()
+            } else {
+                rec.latest.reasons.join("; ")
+            },
+        ),
+        Ok(None) => ("warn", "the repo has not been audited yet".to_owned()),
+        Err(e) => ("warn", format!("the readiness record is unreadable: {e}")),
+    };
+    checks.push(check(
+        "readiness",
+        "Repo readiness",
+        status,
+        detail,
+        "Run the readiness audit (see docs/readiness.md).",
+    ));
+
+    // 8. Autonomy.
+    let (status, detail) = match crate::readiness::autonomy(&cfg) {
+        crate::readiness::Autonomy::NotRequired => {
+            ("pass", "the readiness gate is not required".to_owned())
+        }
+        crate::readiness::Autonomy::On => ("pass", "autonomy is on".to_owned()),
+        crate::readiness::Autonomy::Off { reason } => ("warn", reason),
+    };
+    checks.push(check(
+        "autonomy",
+        "Autonomy",
+        status,
+        detail,
+        "Fix the readiness and wizard checks above to turn autonomy on.",
+    ));
+
+    let verdict = if checks.iter().any(|c| c["status"] == "fail") {
+        "fail"
+    } else if checks.iter().any(|c| c["status"] == "warn") {
+        "warn"
+    } else {
+        "pass"
+    };
+    Ok(json!({
+        "project": name,
+        "config": config_path,
+        "verdict": verdict,
+        "checks": checks,
+    }))
+}
+
+/// Onboard an existing local git repo: validate the name and the repo,
+/// create a minimal `fabricate.toml` when the repo has none, and register
+/// the project. A dry run writes nothing; a failed real run removes the
+/// config this call created.
+pub fn onboard_repo(
+    registry: &Path,
+    name: &str,
+    repo_path: &Path,
+    state_root: Option<&Path>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    crate::projects::validate_name(name)
+        .map_err(|e| format!("project `{name}` has an invalid name: {e}"))?;
+    let repo = std::path::absolute(repo_path)
+        .map_err(|e| format!("repo path {} is not a directory: {e}", repo_path.display()))?;
+    if !repo.is_dir() {
+        return Err(format!("repo path {} is not a directory", repo.display()));
+    }
+    if !repo.join(".git").exists() {
+        return Err(format!(
+            "repo path {} is not a git repository",
+            repo.display()
+        ));
+    }
+    let config = repo.join("fabricate.toml");
+    let (config_text, created_config) = if config.exists() {
+        Config::load_resolved(&config)
+            .map_err(|e| format!("existing {} cannot be loaded: {e}", config.display()))?;
+        let text = std::fs::read_to_string(&config)
+            .map_err(|e| format!("existing {} cannot be loaded: {e}", config.display()))?;
+        (text, false)
+    } else {
+        let root = state_root
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".fabricate".to_owned());
+        let text = format!(
+            "# Created by the Fabricate onboarding wizard.\n\
+             [factory]\nname = {}\nstate_root = {}\n\n\
+             [repo]\nforge = \"github\"\nowner = \"local\"\nname = {}\ncheckout = \".\"\n",
+            toml_basic_string(name),
+            toml_basic_string(&root),
+            toml_basic_string(name)
+        );
+        Config::from_toml_str(&text)
+            .map_err(|e| format!("the generated config is invalid: {e}"))?;
+        (text, true)
+    };
+
+    // A dry run with no config yet registers a temp copy of the text so
+    // the registry part of the result does not name a file that was never
+    // meant to exist.
+    let temp_file = (created_config && dry_run).then(|| -> Result<std::path::PathBuf, String> {
+        let tmp = scratch_dir("fabricate-gui-onboard");
+        std::fs::write(&tmp, config_text.as_bytes())
+            .map_err(|e| format!("cannot stage the config in {}: {e}", tmp.display()))?;
+        Ok(tmp)
+    });
+    if created_config && !dry_run {
+        crate::atomic::write_bytes_atomic(&config, config_text.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", config.display()))?;
+    }
+    let temp_file = temp_file.transpose()?;
+    let register_config = temp_file.as_ref().unwrap_or(&config);
+
+    // A failed real run removes the config this call created; a staged
+    // temp file is removed whether the registration succeeded or not.
+    let cleanup = |remove_config: bool| {
+        if remove_config {
+            let _ = std::fs::remove_file(&config);
+        }
+        if let Some(tmp) = &temp_file {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
+    let mut registry_result =
+        match crate::projects::add_project(registry, name, register_config, dry_run) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup(created_config && !dry_run);
+                return Err(e);
+            }
+        };
+    cleanup(false);
+    if temp_file.is_some() {
+        registry_result["project"]["config"] = json!(config.to_string_lossy());
+    }
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "project": name,
+        "repo": repo.to_string_lossy(),
+        "config": config.to_string_lossy(),
+        "created_config": created_config,
+        "config_text": config_text,
+        "registry": registry_result,
+    }))
 }

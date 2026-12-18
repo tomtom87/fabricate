@@ -428,3 +428,111 @@ export function pluginRows(plugins) {
     enabled: p.enabled === true,
   }));
 }
+
+/**
+ * The Wizard hardware probe of one gui_probe_hardware result
+ * ({hardware, tier, machine, tools, summary}): a summary line, one
+ * label/value row per fact, the tools list and the tier warnings.
+ */
+export function probeModel(result) {
+  const r = result && typeof result === "object" ? result : {};
+  const hw = r.hardware && typeof r.hardware === "object" ? r.hardware : {};
+  const cpu = hw.cpu && typeof hw.cpu === "object" ? hw.cpu : {};
+  const ram = hw.ram && typeof hw.ram === "object" ? hw.ram : {};
+  const disk = hw.disk && typeof hw.disk === "object" ? hw.disk : {};
+  const gpu = hw.gpu && typeof hw.gpu === "object" ? hw.gpu : {};
+  const tier = r.tier && typeof r.tier === "object" ? r.tier : {};
+  const machine = r.machine && typeof r.machine === "object" ? r.machine : {};
+  const tools = Array.isArray(r.tools) ? r.tools : [];
+
+  const text = (v) =>
+    v === null || v === undefined || v === "" ? "—" : String(v);
+  const ramMiB = typeof ram.total_mb === "number" ? ram.total_mb : null;
+  const freeGb = typeof disk.free_gb === "number" ? disk.free_gb : null;
+
+  return {
+    summary: typeof r.summary === "string" ? r.summary : "",
+    rows: [
+      { label: "Tier", value: `${text(tier.name)} · level ${num(tier.level)}` },
+      { label: "Coder slots", value: String(num(tier.coder_slots)) },
+      { label: "Grill slots", value: String(num(tier.grill_slots)) },
+      { label: "Local model", value: text(tier.local_model) },
+      {
+        label: "CPU",
+        value: `${text(cpu.model)} · ${num(cpu.logical_cores)} logical cores`,
+      },
+      { label: "RAM", value: ramMiB === null ? "—" : `${ramMiB} MiB` },
+      { label: "Disk", value: freeGb === null ? "—" : `${freeGb} GB free` },
+      {
+        label: "GPU",
+        value: `${num(gpu.count)} / ${
+          gpu.detected === true ? "detected" : "not detected"
+        }`,
+      },
+      { label: "Git", value: text(machine.git_version) },
+      { label: "Filesystem", value: text(machine.fs_type) },
+      { label: "Backend", value: text(machine.backend) },
+    ],
+    tools: tools.map((t) => ({
+      name: t && typeof t.name === "string" ? t.name : "",
+      found: t && t.found === true,
+      path: t && typeof t.path === "string" && t.path !== "" ? t.path : null,
+    })),
+    warnings: Array.isArray(tier.warnings)
+      ? tier.warnings.filter((w) => typeof w === "string")
+      : [],
+  };
+}
+
+const CHECK_TONE = { pass: "ok", warn: "warn", fail: "bad" };
+
+/**
+ * The Wizard readiness check of one gui_wizard_check result
+ * ({project, config, verdict, checks[]}): the overall verdict with a
+ * badge tone (ok/warn/bad, the tone-* classes in styles.css) and one
+ * row per check.
+ */
+export function checkModel(result) {
+  const r = result && typeof result === "object" ? result : {};
+  const verdict = typeof r.verdict === "string" ? r.verdict : "";
+  const checks = Array.isArray(r.checks) ? r.checks : [];
+  return {
+    verdict,
+    tone: CHECK_TONE[verdict] ?? "warn",
+    project: typeof r.project === "string" ? r.project : null,
+    checks: checks.map((c) => {
+      const status = c && typeof c.status === "string" ? c.status : "";
+      return {
+        label: c && typeof c.label === "string" ? c.label : "",
+        status,
+        tone: CHECK_TONE[status] ?? "warn",
+        detail: c && typeof c.detail === "string" ? c.detail : "",
+        hint: c && typeof c.hint === "string" ? c.hint : "",
+      };
+    }),
+  };
+}
+
+/**
+ * One gui_onboard_repo result ({ok, dry_run, project, repo, config,
+ * created_config, config_text, registry}) as a preview: the title,
+ * whether the config was created, its path and text.
+ */
+export function onboardModel(result) {
+  if (!result || typeof result !== "object") {
+    return {
+      title: "",
+      createdConfig: false,
+      configPath: "",
+      configText: "",
+      dryRun: false,
+    };
+  }
+  return {
+    title: result.dry_run === true ? "Dry run preview" : "Onboarded",
+    createdConfig: result.created_config === true,
+    configPath: typeof result.config === "string" ? result.config : "",
+    configText: typeof result.config_text === "string" ? result.config_text : "",
+    dryRun: result.dry_run === true,
+  };
+}

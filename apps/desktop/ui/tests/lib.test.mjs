@@ -13,6 +13,9 @@ import {
   diffPreview,
   parseValue,
   pluginRows,
+  probeModel,
+  checkModel,
+  onboardModel,
 } from "../lib.js";
 
 const fixture = (name) =>
@@ -460,4 +463,137 @@ test("pluginRows: null or missing list is no rows", () => {
   assert.deepEqual(pluginRows(null), []);
   assert.deepEqual(pluginRows({}), []);
   assert.deepEqual(pluginRows({ plugins: null }), []);
+});
+
+const probe = {
+  hardware: {
+    cpu: { model: "Ryzen 9", logical_cores: 16 },
+    ram: { total_mb: 32768 },
+    disk: { free_gb: 512 },
+    gpu: { detected: true, count: 2 },
+  },
+  tier: {
+    name: "multi-gpu",
+    level: 4,
+    coder_slots: 4,
+    grill_slots: 2,
+    local_model: "70B",
+    warnings: ["watch the RAM"],
+  },
+  machine: { git_version: "2.45.0", fs_type: "ext4", backend: "reflink" },
+  tools: [
+    { name: "git", path: "/usr/bin/git", found: true },
+    { name: "gh", path: null, found: false },
+  ],
+  summary: "multi-gpu: 16 cores, 32 GiB RAM, 2 GPU(s)",
+};
+
+test("probeModel: rows, tools and warnings from the probe result", () => {
+  const m = probeModel(probe);
+  assert.equal(m.summary, "multi-gpu: 16 cores, 32 GiB RAM, 2 GPU(s)");
+  const byLabel = new Map(m.rows.map((r) => [r.label, r.value]));
+  assert.equal(byLabel.get("Tier"), "multi-gpu · level 4");
+  assert.equal(byLabel.get("Coder slots"), "4");
+  assert.equal(byLabel.get("Grill slots"), "2");
+  assert.equal(byLabel.get("Local model"), "70B");
+  assert.equal(byLabel.get("CPU"), "Ryzen 9 · 16 logical cores");
+  assert.equal(byLabel.get("RAM"), "32768 MiB");
+  assert.equal(byLabel.get("Disk"), "512 GB free");
+  assert.equal(byLabel.get("GPU"), "2 / detected");
+  assert.equal(byLabel.get("Git"), "2.45.0");
+  assert.equal(byLabel.get("Filesystem"), "ext4");
+  assert.equal(byLabel.get("Backend"), "reflink");
+  assert.deepEqual(m.tools, [
+    { name: "git", found: true, path: "/usr/bin/git" },
+    { name: "gh", found: false, path: null },
+  ]);
+  assert.deepEqual(m.warnings, ["watch the RAM"]);
+});
+
+test("probeModel: null input gives safe defaults, never a crash", () => {
+  const m = probeModel(null);
+  assert.equal(m.summary, "");
+  assert.deepEqual(m.tools, []);
+  assert.deepEqual(m.warnings, []);
+  assert.ok(m.rows.length > 0);
+  assert.ok(m.rows.every((r) => typeof r.label === "string" && typeof r.value === "string"));
+  const byLabel = new Map(m.rows.map((r) => [r.label, r.value]));
+  assert.equal(byLabel.get("RAM"), "—");
+  assert.equal(byLabel.get("Disk"), "—");
+  assert.equal(byLabel.get("GPU"), "0 / not detected");
+  assert.equal(byLabel.get("Local model"), "—");
+});
+
+const checkResult = {
+  project: "a",
+  config: "/x/a/fabricate.toml",
+  verdict: "warn",
+  checks: [
+    { id: "config", label: "Configuration", status: "pass", detail: "/x/a/fabricate.toml", hint: "loaded" },
+    { id: "inbox", label: "Inbox", status: "warn", detail: "1 rejected event(s)", hint: "look" },
+    { id: "git_repo", label: "Git repository", status: "fail", detail: "not a repo", hint: "clone it" },
+  ],
+};
+
+test("checkModel: verdict and per-check tones map to the badge classes", () => {
+  const m = checkModel(checkResult);
+  assert.equal(m.project, "a");
+  assert.equal(m.verdict, "warn");
+  assert.equal(m.tone, "warn");
+  assert.deepEqual(m.checks, [
+    { label: "Configuration", status: "pass", tone: "ok", detail: "/x/a/fabricate.toml", hint: "loaded" },
+    { label: "Inbox", status: "warn", tone: "warn", detail: "1 rejected event(s)", hint: "look" },
+    { label: "Git repository", status: "fail", tone: "bad", detail: "not a repo", hint: "clone it" },
+  ]);
+});
+
+test("checkModel: null input is an empty model; pass and fail map to ok and bad", () => {
+  assert.deepEqual(checkModel(null), {
+    verdict: "",
+    tone: "warn",
+    project: null,
+    checks: [],
+  });
+  assert.equal(checkModel({ verdict: "pass", checks: [] }).tone, "ok");
+  assert.equal(checkModel({ verdict: "fail", checks: [] }).tone, "bad");
+});
+
+test("onboardModel: a dry run preview keeps the config text and path", () => {
+  const m = onboardModel({
+    ok: true,
+    dry_run: true,
+    project: "newrepo",
+    repo: "/x/newrepo",
+    config: "/x/newrepo/fabricate.toml",
+    created_config: true,
+    config_text: '[factory]\nname = "newrepo"\n',
+    registry: { dry_run: true },
+  });
+  assert.deepEqual(m, {
+    title: "Dry run preview",
+    createdConfig: true,
+    configPath: "/x/newrepo/fabricate.toml",
+    configText: '[factory]\nname = "newrepo"\n',
+    dryRun: true,
+  });
+});
+
+test("onboardModel: a real onboard and null input", () => {
+  const m = onboardModel({
+    ok: true,
+    dry_run: false,
+    config: "/x/a/fabricate.toml",
+    created_config: false,
+    config_text: "[factory]",
+  });
+  assert.equal(m.title, "Onboarded");
+  assert.equal(m.createdConfig, false);
+  assert.equal(m.dryRun, false);
+  assert.deepEqual(onboardModel(null), {
+    title: "",
+    createdConfig: false,
+    configPath: "",
+    configText: "",
+    dryRun: false,
+  });
 });

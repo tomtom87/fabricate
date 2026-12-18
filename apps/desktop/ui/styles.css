@@ -846,6 +846,18 @@ td.value {
   border-color: var(--ok);
 }
 
+/* ---- wizard ---- */
+.wizard-verdict {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.wizard-verdict .view-sub {
+  margin-bottom: 0;
+}
+
 /* ---- responsive ---- */
 @media (max-width: 900px) {
   .layout {
