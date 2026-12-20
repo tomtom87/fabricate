@@ -304,6 +304,66 @@ body {
   flex: 1;
 }
 
+/* ---- host bar (remote daemon switcher) ---- */
+.host-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 6px;
+}
+
+.host-select {
+  font-family: var(--font);
+  font-size: 12px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.host-select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.btn-sm {
+  font-size: 12px;
+  padding: 5px 10px;
+}
+
+.pill {
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pill.host-local {
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.pill.host-remote {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.pill.host-ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.pill.host-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.pill.host-err {
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+
 /* ---- view ---- */
 .view {
   padding: 20px;

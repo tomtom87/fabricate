@@ -20,9 +20,14 @@ import {
   addProjectModal,
   openTicketModal,
   addPluginModal,
+  addRemoteModal,
   statusRepoUrl,
   configFormModel,
   configFormChanges,
+  isGithubUrl,
+  remoteHostModel,
+  routeCommand,
+  resetProjectScopedState,
 } from "./lib.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -32,6 +37,9 @@ const state = {
   registryPath: null,
   projects: null,
   activeProject: null, // null = the registry's selected project
+  remotes: null, // one gui_list_remotes result
+  activeRemote: null, // null = the local daemon
+  remoteStatus: null, // last gui_test_remote outcome for the active remote
   view: "floor",
   status: null,
   graph: null,
@@ -84,10 +92,16 @@ function svgEl(tag, attrs = {}, ...children) {
 
 async function call(cmd, args) {
   if (!invoke) return null;
+  const routed = routeCommand(state.activeRemote, cmd, args);
   try {
-    return await invoke(cmd, args);
+    return await invoke(routed.cmd, routed.args);
   } catch (err) {
-    showError(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    if (state.activeRemote && routed.cmd === "gui_remote_call") {
+      state.remoteStatus = { ok: false, error: msg };
+      renderHostBar();
+    }
+    showError(msg);
     return null;
   }
 }
@@ -120,12 +134,26 @@ function applyTheme(theme) {
 // ---------------------------------------------------------------------------
 
 function extLink(href, text) {
+  const github = isGithubUrl(href);
   const a = el(
     "a",
-    { href, class: "ext-link", target: "_blank", rel: "noopener noreferrer" },
+    {
+      href,
+      class: "ext-link" + (github ? " github-link" : ""),
+      target: "_blank",
+      rel: "noopener noreferrer",
+    },
     text,
   );
-  a.addEventListener("click", (e) => e.stopPropagation());
+  a.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (invoke && github) {
+      // Inside Tauri the webview cannot open a new tab; hand the
+      // validated URL to the OS instead.
+      e.preventDefault();
+      call("gui_open_external_url", { url: href });
+    }
+  });
   return a;
 }
 
@@ -293,6 +321,56 @@ function openAddPluginModal() {
   });
 }
 
+function openAddRemoteModal() {
+  openModal(addRemoteModal(), async (v) => {
+    const res = await call("gui_add_remote", {
+      name: v.name,
+      url: v.url,
+      tokenEnv: v.token_env,
+    });
+    if (res === null) return "Could not add the remote — see the error banner.";
+    await loadRemotes();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// host bar (remote daemon switcher)
+// ---------------------------------------------------------------------------
+
+function renderHostBar() {
+  const select = document.getElementById("host-select");
+  const status = document.getElementById("host-status");
+  const testBtn = document.getElementById("host-test");
+  if (!select || !status || !testBtn) return;
+  const m = remoteHostModel(state.remotes, state.activeRemote, state.remoteStatus);
+  select.replaceChildren();
+  for (const o of m.options) {
+    select.append(el("option", { value: o.value }, o.label));
+  }
+  select.value = m.active;
+  status.textContent = m.statusLabel;
+  status.className = `pill host-status host-${m.statusKind}`;
+  testBtn.disabled = !m.isRemote;
+}
+
+async function selectHost(name) {
+  state.activeRemote = name || null;
+  state.remoteStatus = null;
+  state.activeProject = null;
+  resetProjectScopedState(state);
+  renderHostBar();
+  await loadProjects();
+  await refreshView();
+}
+
+async function testActiveHost() {
+  if (!state.activeRemote) return;
+  const res = await call("gui_test_remote", { name: state.activeRemote });
+  if (res === null) return; // call() already marked the host unreachable
+  state.remoteStatus = { ok: res.ok === true, version: res.version ?? null };
+  renderHostBar();
+}
+
 // ---------------------------------------------------------------------------
 // data loading
 // ---------------------------------------------------------------------------
@@ -306,6 +384,11 @@ async function loadRegistry() {
 async function loadProjects() {
   state.projects = await call("gui_list_projects", {});
   renderSidebar();
+}
+
+async function loadRemotes() {
+  state.remotes = await call("gui_list_remotes", {});
+  renderHostBar();
 }
 
 async function loadStatus() {
@@ -385,7 +468,7 @@ function renderSidebar() {
 
 async function selectProject(name) {
   state.activeProject = name;
-  state.review = null;
+  resetProjectScopedState(state);
   await call("gui_use_project", { name });
   await loadProjects();
   await refreshView();
@@ -395,6 +478,7 @@ async function removeProject(name) {
   if (!window.confirm(`Remove project "${name}"?`)) return;
   await call("gui_remove_project", { name });
   if (state.activeProject === name) state.activeProject = null;
+  resetProjectScopedState(state);
   await loadProjects();
   await refreshView();
 }
@@ -1512,6 +1596,12 @@ function init() {
   });
   document.getElementById("add-project").addEventListener("click", openAddProjectModal);
 
+  document.getElementById("host-select").addEventListener("change", (e) => {
+    selectHost(e.target.value);
+  });
+  document.getElementById("host-test").addEventListener("click", testActiveHost);
+  document.getElementById("add-remote").addEventListener("click", openAddRemoteModal);
+
   document.getElementById("modal-form").addEventListener("submit", submitModal);
   document.getElementById("modal-cancel").addEventListener("click", closeModal);
   document.getElementById("modal-overlay").addEventListener("click", (e) => {
@@ -1520,6 +1610,7 @@ function init() {
 
   (async () => {
     await loadRegistry();
+    await loadRemotes();
     await loadProjects();
     await refreshView();
   })();

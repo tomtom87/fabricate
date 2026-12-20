@@ -53,6 +53,14 @@
           </button>
           <button data-view="wizard" class="tab" type="button">Wizard</button>
           <span class="tabs-spacer"></span>
+          <div class="host-bar" aria-label="Daemon connection">
+            <select id="host-select" class="host-select" aria-label="Daemon host">
+              <option value="">Local</option>
+            </select>
+            <span id="host-status" class="pill host-status">Local</span>
+            <button id="host-test" class="btn btn-sm" type="button" disabled>Test</button>
+            <button id="add-remote" class="btn btn-sm" type="button">+ Remote</button>
+          </div>
           <button id="theme-toggle" class="btn" type="button">Light</button>
           <button id="refresh" class="btn" type="button">Refresh</button>
         </nav>

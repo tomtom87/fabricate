@@ -37,6 +37,8 @@ pub mod project_view;
 pub mod projects;
 pub mod readiness;
 pub mod recipe;
+pub mod remote_api;
+pub mod remotes;
 pub mod router;
 pub mod scaffold;
 pub mod secrets;

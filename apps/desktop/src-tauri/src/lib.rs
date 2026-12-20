@@ -153,6 +153,72 @@ fn onboard_repo(
     fabricate_core::gui_api::onboard_repo(registry, name, repo_path, state_root, dry_run)
 }
 
+fn list_remotes(registry: &Path) -> Result<Value, String> {
+    fabricate_core::gui_api::list_remotes(registry)
+}
+
+fn add_remote(registry: &Path, name: &str, url: &str, token_env: &str) -> Result<Value, String> {
+    fabricate_core::gui_api::add_remote(registry, name, url, token_env)
+}
+
+fn remove_remote(registry: &Path, name: &str) -> Result<Value, String> {
+    fabricate_core::gui_api::remove_remote(registry, name)
+}
+
+fn test_remote(registry: &Path, name: &str) -> Result<Value, String> {
+    fabricate_core::gui_api::test_remote(registry, name)
+}
+
+fn remote_call(
+    registry: &Path,
+    remote: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    fabricate_core::gui_api::remote_call(registry, remote, method, params)
+}
+
+/// The external-link rule (s48b): only `https://github.com/` links with
+/// a non-empty remainder, and no ASCII whitespace, control characters or
+/// backslashes anywhere.
+fn validate_github_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .ok_or_else(|| "must start with https://github.com/".to_owned())?;
+    if rest.is_empty() {
+        return Err("must name a path after https://github.com/".to_owned());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+    {
+        return Err("must not contain whitespace or control characters".to_owned());
+    }
+    if url.contains('\\') {
+        return Err("must not contain a backslash".to_owned());
+    }
+    Ok(())
+}
+
+/// Open a validated GitHub URL in the system browser. The opener is
+/// spawned, not waited on: `xdg-open` on Linux, `open` on macOS,
+/// `cmd /C start ""` on Windows.
+fn open_external_url(url: &str) -> Result<Value, String> {
+    validate_github_url(url)?;
+    let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(target_os = "windows") {
+        ("cmd", vec!["/C", "start", "", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("cannot open {url} in the browser: {e}"))?;
+    Ok(json!({ "opened": url }))
+}
+
 /// The resolved registry path, or the startup error.
 #[tauri::command]
 fn gui_registry_path(state: State<'_, Registry>) -> Result<Value, String> {
@@ -361,6 +427,46 @@ fn gui_onboard_repo(
     })
 }
 
+#[tauri::command]
+fn gui_list_remotes(state: State<'_, Registry>) -> Result<Value, String> {
+    reg(&state).and_then(list_remotes)
+}
+
+#[tauri::command]
+fn gui_add_remote(
+    state: State<'_, Registry>,
+    name: String,
+    url: String,
+    token_env: String,
+) -> Result<Value, String> {
+    reg(&state).and_then(|registry| add_remote(registry, &name, &url, &token_env))
+}
+
+#[tauri::command]
+fn gui_remove_remote(state: State<'_, Registry>, name: String) -> Result<Value, String> {
+    reg(&state).and_then(|registry| remove_remote(registry, &name))
+}
+
+#[tauri::command]
+fn gui_test_remote(state: State<'_, Registry>, name: String) -> Result<Value, String> {
+    reg(&state).and_then(|registry| test_remote(registry, &name))
+}
+
+#[tauri::command]
+fn gui_remote_call(
+    state: State<'_, Registry>,
+    remote: String,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    reg(&state).and_then(|registry| remote_call(registry, &remote, &method, params))
+}
+
+#[tauri::command]
+fn gui_open_external_url(url: String) -> Result<Value, String> {
+    open_external_url(&url)
+}
+
 /// Build and run the desktop app: the registry path is resolved once,
 /// managed as Tauri state, and the event loop starts.
 pub fn run() {
@@ -388,7 +494,13 @@ pub fn run() {
             gui_gate_resolve,
             gui_probe_hardware,
             gui_wizard_check,
-            gui_onboard_repo
+            gui_onboard_repo,
+            gui_list_remotes,
+            gui_add_remote,
+            gui_remove_remote,
+            gui_test_remote,
+            gui_remote_call,
+            gui_open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running the tauri application");
@@ -458,5 +570,74 @@ mod tests {
                 .any(|p| p["name"] == "gh"),
             "{plugins}"
         );
+    }
+
+    #[test]
+    fn github_url_validation_accepts_repo_issue_and_pull_links() {
+        assert!(validate_github_url("https://github.com/tomtom87/fabricate").is_ok());
+        assert!(validate_github_url("https://github.com/o/n/issues/1").is_ok());
+        assert!(validate_github_url("https://github.com/o/n/pull/2").is_ok());
+    }
+
+    #[test]
+    fn github_url_validation_rejects_other_schemes_hosts_and_bad_chars() {
+        for bad in [
+            "http://github.com/o/n",
+            "https://github.com.evil.com/o/n",
+            "https://evil.com/o/n",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://github.com/",
+            "https://github.com/o n",
+            "https://github.com/o\nn",
+            "https://github.com/o\\n",
+        ] {
+            assert!(validate_github_url(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn remote_registry_round_trips_without_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("projects.toml");
+
+        let initial = list_remotes(&registry).expect("list_remotes");
+        assert_eq!(initial["remotes"], json!([]));
+
+        let added = add_remote(
+            &registry,
+            "staging",
+            "http://100.1.2.3:7742",
+            "FABRICATE_REMOTE_TOKEN",
+        )
+        .expect("add_remote");
+        assert_eq!(added["added"]["name"], json!("staging"));
+
+        let listed = list_remotes(&registry).expect("list_remotes");
+        let remotes = listed["remotes"].as_array().expect("a remotes list");
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0]["name"], json!("staging"));
+        assert_eq!(remotes[0]["url"], json!("http://100.1.2.3:7742"));
+        assert_eq!(remotes[0]["token_env"], json!("FABRICATE_REMOTE_TOKEN"));
+        // The entry carries the variable name and a boolean, never a
+        // secret value: exactly the four documented keys.
+        let mut keys: Vec<&str> = remotes[0]
+            .as_object()
+            .expect("an entry object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["name", "token_env", "token_set", "url"],
+            "no secret value may be listed"
+        );
+        assert!(matches!(remotes[0]["token_set"], Value::Bool(_)));
+
+        let removed = remove_remote(&registry, "staging").expect("remove_remote");
+        assert_eq!(removed["removed"]["name"], json!("staging"));
+        let after = list_remotes(&registry).expect("list_remotes");
+        assert_eq!(after["remotes"], json!([]));
     }
 }

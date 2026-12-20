@@ -51,3 +51,59 @@ hand.
 
 Code: `crates/fabricate-core/src/control.rs` (`handle_line`); the command is
 in `crates/fabricate-daemon/src/main.rs`. Flow: [F19](flow/F19-control.md).
+
+## Remote HTTP control API (s48)
+
+`fabricated control --http <addr> --token-env <VAR>` serves an authenticated
+HTTP/1.1 JSON API for remote daemons. It needs no factory config. Once bound
+it prints one JSON line with the address it is listening on (so
+`127.0.0.1:0` works), then blocks in `accept()` with a thread per
+connection. There are no timers; each connection has the same bounded read
+timeout pattern as the webhook listener (`Duration::new(30, 0)`), and the
+body is capped at 256 KiB.
+
+- The single endpoint is `POST /api/v1/call` with body
+  `{"method": "<name>", "params": {...}}`. It dispatches to the headless
+  `gui_api` functions (`list_projects`, `project_status`, `code_graph`,
+  `get_config`, `set_config`, `list_tickets`, `get_ticket`, `open_ticket`,
+  plugins, plant manager, gates, `probe_hardware`, `wizard_check`,
+  `onboard_repo`, ...), plus `ping`, which returns
+  `{"ok": true, "version": "<crate version>"}`.
+- Every request needs `Authorization: Bearer <token>`, compared in constant
+  time with the value of the environment variable named by `--token-env`.
+  A missing or wrong token gets `401`. Unknown methods and paths get `404`,
+  other HTTP methods `405`, a bad body `400`, and an oversized body `413`.
+- The server speaks plain HTTP. Reach it over Tailscale, an SSH tunnel or a
+  TLS reverse proxy; do not expose it directly to the internet.
+
+### Remote profiles
+
+`remotes.toml` sits beside `projects.toml`. Each entry stores `name`, `url`
+(`http://` or `https://`) and `token_env`, the **name** of the environment
+variable that holds the bearer token. The token value is never written to
+disk and never printed.
+
+- `fabricated remotes [list]`
+- `fabricated remotes add <name> <url> --token-env <VAR>`
+- `fabricated remotes remove <name>`
+- `fabricated remotes test <name>` calls `ping` on that remote.
+
+### Driving a remote from the CLI
+
+`fabricated --remote <name> call <method> [<json-params>]` sends one call to
+the named remote. `--remote <name>` also works on the read-only commands
+`projects`, `project-status`, `state`, `tickets`, `ticket <id>`, `config`,
+`plugins`, `graph`, `probe` and `wizard`. It cannot be combined with
+`--config` or `--all-projects`.
+
+The built-in client (`remote_api::call_remote`) uses `std::net::TcpStream`
+and speaks `http://` only. An `https://` profile is stored, but calling it
+fails with a message that says to connect over Tailscale, an SSH tunnel or
+a local reverse proxy using `http://`.
+
+Code: `crates/fabricate-core/src/remotes.rs`,
+`crates/fabricate-core/src/remote_api.rs`, the `gui_api` remote functions,
+and `crates/fabricate-daemon/src/main.rs`. Tests:
+`crates/fabricate-core/tests/remotes.rs`,
+`crates/fabricate-core/tests/remote_api.rs` and
+`crates/fabricate-daemon/tests/flow_remotes.rs`.

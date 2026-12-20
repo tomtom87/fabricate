@@ -92,8 +92,10 @@ node --test apps/desktop/ui/tests/lib.test.mjs
 ## Current limitations
 
 - Built and verified on Linux (x86_64) against a local project registry;
-  macOS and Windows bundles (`bundle.active = false`) are not packaged yet;
-  remote daemon connections are not built yet.
+  macOS and Windows bundles (`bundle.active = false`) are not packaged yet.
+  Remote daemon connections arrived in s48 (see below); the GUI switcher and
+  the built-in client talk plain `http://`, so reach remote hosts over
+  Tailscale, an SSH tunnel or a reverse proxy.
 
 ## s47: GUI polish and CLI parity
 
@@ -103,3 +105,11 @@ node --test apps/desktop/ui/tests/lib.test.mjs
 - **Structured Config form:** the Config & Plugins tab shows a form grouped by section, built from `gui_get_config`'s new `fields` metadata (`key`, `section`, `label`, `type`: string/number/boolean/enum/secret_ref, `value`, `editable`, `options`). Booleans are checkboxes, enums are selects, secret references are read-only badges. *Dry-run preview* runs `gui_set_config` with `dryRun` for each changed field and shows the diffs; *Save* writes them. Both are disabled until something changes.
 - **CLI parity for agents:** `fabricated --config fabricate.toml tickets` prints every tracked ticket (the same JSON as the MCP `list_tickets` tool, `ticket_view::list`) and `fabricated --config fabricate.toml ticket <id>` prints one ticket in full (same as MCP `get_ticket`, `ticket_view::detail`). Both are read-only and take no lock.
 - Headless additions in `gui_api`: `list_tickets`, `get_ticket`, `open_ticket` (emits `ticket.opened`, refuses an empty name) and `add_plugin` (dry-run supported); `get_config` adds `fields` from `config_edit::config_form_fields`.
+
+## s48: Remote host switcher and two s47 fixes
+
+- **Host bar:** the tab bar has a compact daemon selector (*Local* plus the saved remotes), a status pill (*Local*, *Remote*, *Connected v…*, *Unreachable*, *Token unset*), a *Test* button that pings the active remote (`gui_test_remote`), and *+ Remote*, which opens the shared modal with *name*, *url* and *token env var* (`gui_add_remote`).
+- **Routing:** while a remote is active, `app.js` sends every `gui_*` invoke through `gui_remote_call` (`remote`, `method`, `params`), except the local-only commands (remote management, `gui_open_external_url`, `gui_registry_path`). If the remote cannot be reached, the pill turns *Unreachable* and the error banner shows the message. Pure helpers in `lib.js`: `remoteHostModel`, `routeCommand`, `addRemoteModal`.
+- **Tauri commands:** `gui_list_remotes`, `gui_add_remote`, `gui_remove_remote`, `gui_test_remote`, `gui_remote_call`, and `gui_open_external_url`. The last one only accepts `https://github.com/...` URLs (no other scheme or host, no whitespace, control characters or backslashes) and opens them with `xdg-open` (Linux), `open` (macOS) or `cmd /C start` (Windows).
+- **s47 fix 1:** unsaved Config form edits are cleared when the user switches projects, removes the active project, or switches hosts (`resetProjectScopedState`).
+- **s47 fix 2:** GitHub links carry the `github-link` class. Inside Tauri a click is handed to `gui_open_external_url`, so the link opens in the system browser; outside Tauri the normal anchor behaviour stays.

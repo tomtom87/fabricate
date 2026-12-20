@@ -1,0 +1,491 @@
+//! Remote HTTP control API (s48a): one authenticated JSON-RPC endpoint,
+//! `POST /api/v1/call`, served over plain HTTP/1.1 with `std::net` (no
+//! parser crate, no TLS). The bearer token is checked in constant time;
+//! the token never appears in a response or a log line.
+//!
+//! [`serve_http`] blocks on `accept()` and hands every connection to its
+//! own std thread: no timers, no polling (docs/RULES.md §1). The one
+//! exception is the read timeout on each accepted connection, the same
+//! boundary exception as the webhook server: a client that stalls without
+//! finishing its request is closed instead of holding its handler thread
+//! forever.
+//!
+//! [`call_remote`] is the built-in client: it connects with
+//! `std::net::TcpStream`, sends one request, and reads one response. It
+//! speaks `http://` only; `https://` is refused with a pointer to Tailscale
+//! or a tunnel, because this crate has no TLS.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::gui_api;
+
+/// How long an accepted connection may stall before it is closed: the
+/// socket-boundary read/write timeout (docs/RULES.md §1).
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::new(30, 0);
+
+/// A request body longer than this is refused (413) before a single body
+/// byte is read.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// A request line or a header line longer than this is refused (431).
+const MAX_LINE: usize = 8 * 1024;
+/// More headers than this is refused (431).
+const MAX_HEADERS: usize = 64;
+
+/// Constant-time byte comparison: the full length difference and every
+/// byte are XORed into one accumulator, with no early return on a
+/// mismatch, so the running time does not depend on where the first
+/// difference is.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let (la, lb) = (a.len() as u64, b.len() as u64);
+    let mut diff = 0u8;
+    for shift in (0..64).step_by(8) {
+        diff |= ((la >> shift) ^ (lb >> shift)) as u8;
+    }
+    for i in 0..a.len().min(b.len()) {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Block on `accept()` and handle each connection on its own thread. Each
+/// accepted stream gets a read timeout of `read_timeout`, the one allowed
+/// exception at the listener boundary (docs/RULES.md §1).
+pub fn serve_http(listener: TcpListener, registry: PathBuf, token: String, read_timeout: Duration) {
+    for stream in listener.incoming().flatten() {
+        // A stalled client must not hold its handler thread forever: a
+        // read that times out is an I/O error, the thread ends and drops
+        // the stream, which closes the connection.
+        if let Err(e) = stream.set_read_timeout(Some(read_timeout)) {
+            eprintln!("fabricated: cannot set the control read timeout: {e}");
+        }
+        let registry = registry.clone();
+        let token = token.clone();
+        std::thread::spawn(move || {
+            let _ = handle_connection(stream, &registry, &token);
+        });
+    }
+}
+
+/// Handle one connection: read one request, write one response, and return
+/// the status that was sent.
+pub fn handle_connection(stream: TcpStream, registry: &Path, token: &str) -> std::io::Result<u16> {
+    let mut conn = BufReader::new(stream);
+    let outcome = match read_request(&mut conn) {
+        Err(RequestError::Io(e)) => return Err(e),
+        Err(RequestError::Bad) => (400, json!({ "error": "bad request" })),
+        Err(RequestError::TooLarge) => (413, json!({ "error": "payload too large" })),
+        Ok(req) => handle_request(&req, registry, token),
+    };
+    let mut stream = conn.into_inner();
+    write_response(&mut stream, outcome.0, &outcome.1)?;
+    Ok(outcome.0)
+}
+
+/// The request line, the headers (lower-cased names, trimmed values, in
+/// arrival order) and the body, read in full.
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    /// Case-insensitive lookup; the last value wins, empty when absent.
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    }
+}
+
+enum RequestError {
+    Io(std::io::Error),
+    /// A malformed request line or header line (400).
+    Bad,
+    /// A line over 8 KiB, more than 64 headers, or a declared body past
+    /// `MAX_BODY_BYTES` (413/431).
+    TooLarge,
+}
+
+/// Read one HTTP/1.1 request: the request line, the headers and the body
+/// (declared by `Content-Length`, bounded by `MAX_BODY_BYTES` before a
+/// single body byte is read).
+fn read_request(conn: &mut BufReader<TcpStream>) -> Result<Request, RequestError> {
+    let line = read_line(conn, MAX_LINE)?;
+    let mut parts = line.splitn(3, ' ');
+    let (method, target, version) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    if method.is_empty() || target.is_empty() || version != "HTTP/1.1" {
+        return Err(RequestError::Bad);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let line = read_line(conn, MAX_LINE)?;
+        if line.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(RequestError::TooLarge);
+        }
+        let (name, value) = line.split_once(':').ok_or(RequestError::Bad)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(RequestError::Bad);
+        }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    let raw = headers
+        .iter()
+        .rev()
+        .find(|(n, _)| n == "content-length")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let len = if raw.is_empty() {
+        0
+    } else {
+        raw.parse::<u64>().map_err(|_| RequestError::Bad)?
+    };
+    if len > MAX_BODY_BYTES as u64 {
+        return Err(RequestError::TooLarge);
+    }
+    let mut body = vec![0u8; len as usize];
+    conn.read_exact(&mut body).map_err(RequestError::Io)?;
+    Ok(Request {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers,
+        body,
+    })
+}
+
+/// Read one LF-terminated line (a trailing CR is dropped) of at most `max`
+/// bytes; EOF ends the line. A line past `max` is [`RequestError::TooLarge`].
+fn read_line(conn: &mut BufReader<TcpStream>, max: usize) -> Result<String, RequestError> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let buf = conn.fill_buf().map_err(RequestError::Io)?;
+        if buf.is_empty() {
+            break;
+        }
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                line.extend_from_slice(&buf[..i]);
+                conn.consume(i + 1);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                break;
+            }
+            None => {
+                let n = buf.len();
+                line.extend_from_slice(&buf[..n]);
+                if line.len() > max {
+                    return Err(RequestError::TooLarge);
+                }
+                conn.consume(n);
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// The one per-request pipeline: the bearer check, the method and path
+/// checks, the JSON body, and the dispatch. The order is fixed: an
+/// unauthenticated request is answered 401 before the path is consulted,
+/// so an unknown path cannot be probed without the token.
+fn handle_request(req: &Request, registry: &Path, token: &str) -> (u16, Value) {
+    let provided = req
+        .header("authorization")
+        .strip_prefix("Bearer ")
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+        return (401, json!({ "error": "unauthorized" }));
+    }
+    let path = req.target.split('?').next().unwrap_or("");
+    if path != "/api/v1/call" {
+        return (404, json!({ "error": "not found" }));
+    }
+    if req.method != "POST" {
+        return (405, json!({ "error": "method not allowed" }));
+    }
+    let parsed: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({ "error": format!("bad json: {e}") })),
+    };
+    let method = match parsed.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => return (400, json!({ "error": "missing method" })),
+    };
+    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+    match dispatch_method(registry, method, &params) {
+        Ok(v) => (200, v),
+        Err(DispatchError::NotFound(m)) => (404, json!({ "error": m })),
+        Err(DispatchError::BadRequest(m)) => (400, json!({ "error": m })),
+    }
+}
+
+/// A dispatch failure: `NotFound` answers 404, `BadRequest` answers 400.
+enum DispatchError {
+    NotFound(String),
+    BadRequest(String),
+}
+
+/// The one method table of the remote control API: each method wraps a
+/// `gui_api` function, so the remote answers exactly what the GUI and the
+/// local CLI see.
+fn dispatch_method(registry: &Path, method: &str, params: &Value) -> Result<Value, DispatchError> {
+    let s = |key: &str| -> Result<&str, DispatchError> {
+        params.get(key).and_then(Value::as_str).ok_or_else(|| {
+            DispatchError::BadRequest(format!("missing or non-string parameter `{key}`"))
+        })
+    };
+    let os = |key: &str| -> Option<&str> { params.get(key).and_then(Value::as_str) };
+    let b = |key: &str| -> Result<bool, DispatchError> {
+        params.get(key).and_then(Value::as_bool).ok_or_else(|| {
+            DispatchError::BadRequest(format!("missing or non-boolean parameter `{key}`"))
+        })
+    };
+    let any = |key: &str| -> Result<&Value, DispatchError> {
+        params
+            .get(key)
+            .ok_or_else(|| DispatchError::BadRequest(format!("missing parameter `{key}`")))
+    };
+    let dry = |key: &str| params.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let call = |r: Result<Value, String>| -> Result<Value, DispatchError> {
+        r.map_err(DispatchError::BadRequest)
+    };
+    Ok(match method {
+        "ping" => json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+        "list_projects" => call(gui_api::list_projects(registry))?,
+        "add_project" => call(gui_api::add_project(
+            registry,
+            s("name")?,
+            Path::new(s("config")?),
+        ))?,
+        "remove_project" => call(gui_api::remove_project(registry, s("name")?))?,
+        "use_project" => call(gui_api::use_project(registry, s("name")?))?,
+        "project_status" => call(gui_api::project_status(registry, os("project")))?,
+        "code_graph" => call(gui_api::code_graph(
+            registry,
+            os("project"),
+            os("level")
+                .or_else(|| os("crate"))
+                .ok_or_else(|| DispatchError::BadRequest("missing parameter `level`".to_owned()))?,
+        ))?,
+        "get_config" => call(gui_api::get_config(registry, os("project")))?,
+        "set_config" => call(gui_api::set_config(
+            registry,
+            os("project"),
+            s("key")?,
+            any("value")?,
+            dry("dry_run"),
+        ))?,
+        "list_tickets" => call(gui_api::list_tickets(registry, os("project")))?,
+        "get_ticket" => call(gui_api::get_ticket(registry, os("project"), s("ticket")?))?,
+        "open_ticket" => call(gui_api::open_ticket(
+            registry,
+            os("project"),
+            s("ticket")?,
+            os("base"),
+        ))?,
+        "add_plugin" => call(gui_api::add_plugin(
+            registry,
+            os("project"),
+            s("name")?,
+            s("kind")?,
+            s("source")?,
+            os("version"),
+            b("enabled")?,
+            dry("dry_run"),
+        ))?,
+        "list_plugins" => call(gui_api::list_plugins(registry, os("project")))?,
+        "set_plugin_enabled" => call(gui_api::set_plugin_enabled(
+            registry,
+            os("project"),
+            s("name")?,
+            b("enabled")?,
+        ))?,
+        "pm_brief" => call(gui_api::pm_brief(
+            registry,
+            os("project"),
+            s("ticket")?,
+            b("shareable")?,
+        ))?,
+        "pm_decide" => call(gui_api::pm_decide(
+            registry,
+            os("project"),
+            s("ticket")?,
+            s("decision")?,
+            os("note"),
+        ))?,
+        "gate_resolve" => call(gui_api::gate_resolve(
+            registry,
+            os("project"),
+            s("ticket")?,
+            s("outcome")?,
+            os("note"),
+        ))?,
+        "probe_hardware" => call(gui_api::probe_hardware())?,
+        "wizard_check" => call(gui_api::wizard_check(registry, os("project")))?,
+        "onboard_repo" => call(gui_api::onboard_repo(
+            registry,
+            s("name")?,
+            Path::new(s("repo_path")?),
+            os("state_root").map(Path::new),
+            dry("dry_run"),
+        ))?,
+        _ => return Err(DispatchError::NotFound(format!("unknown method: {method}"))),
+    })
+}
+
+/// One HTTP/1.1 response: the status line, `Content-Type`,
+/// `Content-Length` and `Connection: close`, then the JSON body.
+fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+    let body = body.to_string();
+    let mut out = String::new();
+    out.push_str("HTTP/1.1 ");
+    out.push_str(&status.to_string());
+    out.push(' ');
+    out.push_str(reason(status));
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ");
+    out.push_str(&body.len().to_string());
+    out.push_str("\r\nConnection: close\r\n\r\n");
+    out.push_str(&body);
+    stream.write_all(out.as_bytes())?;
+    stream.flush()
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+/// The built-in client: one `POST <prefix>/api/v1/call` to `url` with the
+/// bearer `token`, `params` as the JSON-RPC params, and the JSON body of
+/// the answer. `https://` is refused: this crate has no TLS, so a remote
+/// must be reached over `http://` on a trusted link (Tailscale, an SSH
+/// tunnel or a local reverse proxy).
+pub fn call_remote(url: &str, token: &str, method: &str, params: Value) -> Result<Value, String> {
+    let (authority, host, port, prefix) = parse_url(url)?;
+    let addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut stream =
+        TcpStream::connect(&addr).map_err(|e| format!("cannot connect to {authority}: {e}"))?;
+    stream
+        .set_read_timeout(Some(DEFAULT_READ_TIMEOUT))
+        .map_err(|e| format!("cannot set the read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(DEFAULT_READ_TIMEOUT))
+        .map_err(|e| format!("cannot set the write timeout: {e}"))?;
+    let body = json!({ "method": method, "params": params }).to_string();
+    let request = format!(
+        "POST {prefix}/api/v1/call HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("cannot send the request to {authority}: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read the response from {authority}: {e}"))?;
+    parse_response(&buf)
+}
+
+/// Split `url` into the authority (as written, for the `Host` header), the
+/// host, the port (default 80) and the path prefix (trailing `/` trimmed).
+/// Bracketed IPv6 hosts (`[::1]:8080`) are supported.
+fn parse_url(url: &str) -> Result<(String, String, String, String), String> {
+    if url.starts_with("https://") {
+        return Err(
+            "https:// is not supported directly by the built-in client; connect over Tailscale, \
+             an SSH tunnel, or a local reverse proxy using http://"
+                .to_owned(),
+        );
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "the url must start with http://".to_owned())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("the url must name a host".to_owned());
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (h, p) = inner
+            .split_once(']')
+            .ok_or_else(|| "the url has an unterminated [ipv6] host".to_owned())?;
+        let port = p
+            .strip_prefix(':')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "80".to_owned());
+        (h.to_owned(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (h.to_owned(), p.to_owned())
+            }
+            _ => (authority.to_owned(), "80".to_owned()),
+        }
+    };
+    if host.is_empty() {
+        return Err("the url must name a host".to_owned());
+    }
+    let prefix = path.trim_end_matches('/').to_owned();
+    Ok((authority.to_owned(), host, port, prefix))
+}
+
+/// The response of one request: the status line, the headers and the body.
+/// A 2xx status parses the body as JSON; anything else extracts the
+/// `error` string of the JSON body, if there is one.
+fn parse_response(buf: &[u8]) -> Result<Value, String> {
+    let text =
+        String::from_utf8(buf.to_vec()).map_err(|_| "the response is not utf-8".to_owned())?;
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "the response has no body".to_owned())?;
+    let first = head.lines().next().unwrap_or("");
+    let mut parts = first.splitn(3, ' ');
+    let _version = parts.next().unwrap_or("");
+    let status: u16 = parts
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| "the response has no status code".to_owned())?;
+    if (200..300).contains(&status) {
+        serde_json::from_str(body).map_err(|e| format!("the response body is not json: {e}"))
+    } else {
+        let msg = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "no error message".to_owned());
+        Err(format!("remote HTTP {status}: {msg}"))
+    }
+}

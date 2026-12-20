@@ -559,3 +559,86 @@ pub fn onboard_repo(
         "registry": registry_result,
     }))
 }
+
+/// One listed remote as JSON: the name, URL and `token_env` (the variable
+/// name, never the value) plus `token_set`, whether that variable is
+/// currently set and non-empty.
+fn remote_entry_json(r: &crate::remotes::RemoteEntry) -> Value {
+    json!({
+        "name": r.name,
+        "url": r.url,
+        "token_env": r.token_env,
+        "token_set": std::env::var(&r.token_env).is_ok_and(|v| !v.is_empty()),
+    })
+}
+
+/// Wraps `remotes::list_remotes`: the registered remotes, with whether
+/// each token's environment variable is currently set (never the value).
+pub fn list_remotes(registry: &Path) -> Result<Value, String> {
+    let path = crate::remotes::remotes_path_for_registry(registry);
+    let remotes = crate::remotes::list_remotes(&path)?;
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "remotes": remotes.iter().map(remote_entry_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Wraps `remotes::add_remote`: add a remote to `remotes.toml` beside the
+/// registry and return the added entry with the full list.
+pub fn add_remote(
+    registry: &Path,
+    name: &str,
+    url: &str,
+    token_env: &str,
+) -> Result<Value, String> {
+    let path = crate::remotes::remotes_path_for_registry(registry);
+    let entry = crate::remotes::add_remote(&path, name, url, token_env)?;
+    let remotes = crate::remotes::list_remotes(&path)?;
+    Ok(json!({
+        "added": remote_entry_json(&entry),
+        "remotes": remotes.iter().map(remote_entry_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Wraps `remotes::remove_remote`: remove a remote by name and return the
+/// removed entry with the full list.
+pub fn remove_remote(registry: &Path, name: &str) -> Result<Value, String> {
+    let path = crate::remotes::remotes_path_for_registry(registry);
+    let entry = crate::remotes::remove_remote(&path, name)?;
+    let remotes = crate::remotes::list_remotes(&path)?;
+    Ok(json!({
+        "removed": remote_entry_json(&entry),
+        "remotes": remotes.iter().map(remote_entry_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Wraps `remotes::get_remote` + `remotes::resolve_token` +
+/// `remote_api::call_remote`: ping the named remote and report its
+/// version. The token is read from the environment and never returned.
+pub fn test_remote(registry: &Path, name: &str) -> Result<Value, String> {
+    let path = crate::remotes::remotes_path_for_registry(registry);
+    let entry = crate::remotes::get_remote(&path, name)?;
+    let token = crate::remotes::resolve_token(&entry)?;
+    let ping = crate::remote_api::call_remote(&entry.url, &token, "ping", json!({}))?;
+    Ok(json!({
+        "ok": true,
+        "name": entry.name,
+        "url": entry.url,
+        "version": ping["version"],
+    }))
+}
+
+/// Wraps `remotes::get_remote` + `remotes::resolve_token` +
+/// `remote_api::call_remote`: call one method on the named remote with
+/// `params`. The token is read from the environment and never returned.
+pub fn remote_call(
+    registry: &Path,
+    remote: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let path = crate::remotes::remotes_path_for_registry(registry);
+    let entry = crate::remotes::get_remote(&path, remote)?;
+    let token = crate::remotes::resolve_token(&entry)?;
+    crate::remote_api::call_remote(&entry.url, &token, method, params)
+}

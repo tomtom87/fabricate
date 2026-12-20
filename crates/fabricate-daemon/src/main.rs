@@ -26,6 +26,9 @@
 //! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml webhook
 //! fabricated --config fabricate.toml control
+//! fabricated control --http <addr> --token-env <VAR>
+//! fabricated remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>]
+//! fabricated --remote <name> <call <method> [<json-params>] | projects [list] | project-status | tickets | ticket <id> | config | plugins [list] | graph | probe | wizard | state>
 //! fabricated --config fabricate.toml mcp
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
@@ -95,6 +98,27 @@
 //! other event. It is a long-running process: it blocks in `accept()` with
 //! a thread per connection, takes no lock, and changes no state except by
 //! emitting events.
+//!
+//! `control --http <addr> --token-env <VAR>` is the remote HTTP control
+//! listener (s48a): it answers `POST /api/v1/call` with the `gui_api`
+//! methods, authenticated with the bearer token read from the environment
+//! variable named by `--token-env` (the token value is never printed). It
+//! needs no factory config, prints one JSON line with the bound address,
+//! then blocks in `accept()` with a thread per connection, like `control`.
+//!
+//! `remotes` manages the remote registry (`remotes.toml` beside
+//! `projects.toml`, s48a): `list`, `add <name> <url> --token-env <VAR>`,
+//! `remove <name>` and `test <name>`. A remote stores only its name, URL
+//! and the name of the environment variable that holds its bearer token;
+//! the token value never lands on disk. It needs no factory config.
+//!
+//! `--remote <name>` runs the read-only commands (`call`, `projects`,
+//! `project-status`, `tickets`, `ticket`, `config`, `plugins`, `graph`,
+//! `probe`, `wizard`, `state`) against the named remote over HTTP instead
+//! of a local factory: each answer is one JSON-RPC call to the remote's
+//! control API. It needs no local `fabricate.toml` and cannot be combined
+//! with `--config` or `--all-projects`; `--project` names the remote
+//! project for the project-scoped commands.
 //!
 //! `mcp` speaks the Model Context Protocol over stdio (newline-delimited
 //! JSON-RPC 2.0): one message per line on stdin, one response per line on
@@ -172,7 +196,7 @@ mod multiplex;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -188,6 +212,7 @@ fn main() -> ExitCode {
 fn real_main(args: &[String]) -> Res<()> {
     let mut config: Option<PathBuf> = None;
     let mut project: Option<String> = None;
+    let mut remote: Option<String> = None;
     let mut all_projects = false;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -195,6 +220,7 @@ fn real_main(args: &[String]) -> Res<()> {
         match a.as_str() {
             "--config" => config = Some(it.next().ok_or(USAGE)?.into()),
             "--project" => project = Some(it.next().ok_or(USAGE)?.into()),
+            "--remote" => remote = Some(it.next().ok_or(USAGE)?.into()),
             "--all-projects" => all_projects = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -206,8 +232,10 @@ fn real_main(args: &[String]) -> Res<()> {
     if all_projects {
         // Every registered project in one process: `run` or the
         // multiplexed `webhook` listener, no other global flag.
-        if config.is_some() || project.is_some() {
-            return Err("--all-projects cannot be combined with --config or --project".into());
+        if config.is_some() || project.is_some() || remote.is_some() {
+            return Err(
+                "--all-projects cannot be combined with --config, --project or --remote".into(),
+            );
         }
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         match rest.as_slice() {
@@ -217,10 +245,17 @@ fn real_main(args: &[String]) -> Res<()> {
             _ => return Err(USAGE.into()),
         }
     }
+    if remote.is_some() && config.is_some() {
+        return Err("--remote cannot be combined with --config".into());
+    }
     let (cmd, tail) = rest.split_first().ok_or(USAGE)?;
     if cmd == "pm" && tail.first().map(String::as_str) == Some("template") {
         print!("{}", fabricate_core::pm::DEFAULT_TEMPLATE);
         return Ok(());
+    }
+    if let Some(remote_name) = remote.as_deref() {
+        // A remote daemon needs no local factory config: handled first.
+        return remote_cmd(remote_name, project.as_deref(), cmd, tail);
     }
     if cmd == "projects" {
         // The project registry needs no factory config: handled first.
@@ -228,6 +263,14 @@ fn real_main(args: &[String]) -> Res<()> {
             return Err(USAGE.into());
         }
         return projects_cmd(tail);
+    }
+    if cmd == "remotes" {
+        // The remote registry needs no factory config: handled first.
+        return remotes_cmd(tail);
+    }
+    if cmd == "control" && tail.iter().any(|a| a == "--http") {
+        // The remote HTTP control listener needs no factory config.
+        return control_http(tail);
     }
     if cmd == "recipe" {
         // A recipe needs no factory config of your own: handled first.
@@ -394,6 +437,192 @@ fn dry_run_flag(flags: &[String]) -> Res<bool> {
         dry_run = true;
     }
     Ok(dry_run)
+}
+
+/// The remote registry (s48a): `remotes [list | add <name> <url>
+/// --token-env <VAR> | remove <name> | test <name>]`. Needs no factory
+/// config; the registry path is `FABRICATE_PROJECTS` (else the XDG/HOME
+/// default) and `remotes.toml` sits beside it. The token value is never
+/// read here except by `test`, which resolves it from the environment.
+fn remotes_cmd(args: &[String]) -> Res<()> {
+    use fabricate_core::gui_api;
+    let usage = "usage: fabricated remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>]";
+    let registry = fabricate_core::projects::registry_path_from_env()?;
+    let (sub, rest) = match args.split_first() {
+        None => return print(&gui_api::list_remotes(&registry)?),
+        Some((sub, rest)) => (sub, rest),
+    };
+    match sub.as_str() {
+        "list" => {
+            if !rest.is_empty() {
+                return Err(usage.into());
+            }
+            print(&gui_api::list_remotes(&registry)?)
+        }
+        "add" => {
+            let (name, rest) = rest.split_first().ok_or(usage)?;
+            let (url, rest) = rest.split_first().ok_or(usage)?;
+            let mut token_env: Option<&str> = None;
+            let mut it = rest.iter();
+            while let Some(f) = it.next() {
+                if f == "--token-env" {
+                    token_env = Some(it.next().map(String::as_str).ok_or(usage)?);
+                } else {
+                    return Err(usage.into());
+                }
+            }
+            let token_env = token_env.ok_or(usage)?;
+            print(&gui_api::add_remote(&registry, name, url, token_env)?)
+        }
+        "remove" => {
+            let [name] = rest else {
+                return Err(usage.into());
+            };
+            print(&gui_api::remove_remote(&registry, name)?)
+        }
+        "test" => {
+            let [name] = rest else {
+                return Err(usage.into());
+            };
+            print(&gui_api::test_remote(&registry, name)?)
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+/// `control --http <addr> --token-env <VAR>` (s48a): the remote HTTP
+/// control listener. It answers `POST /api/v1/call` with the `gui_api`
+/// methods, authenticated with the bearer token read from the environment
+/// variable named by `--token-env`. Needs no factory config. It prints one
+/// JSON line with the bound address, then blocks in `accept()` with a
+/// thread per connection.
+fn control_http(args: &[String]) -> Res<()> {
+    use fabricate_core::remote_api;
+    use fabricate_core::remotes;
+    let usage = "usage: fabricated control --http <addr> --token-env <VAR>";
+    let (mut http, mut token_env) = (None, None);
+    let mut it = args.iter();
+    while let Some(f) = it.next() {
+        match f.as_str() {
+            "--http" => http = Some(it.next().ok_or(usage)?.as_str()),
+            "--token-env" => token_env = Some(it.next().ok_or(usage)?.as_str()),
+            _ => return Err(usage.into()),
+        }
+    }
+    let http = http.ok_or(usage)?;
+    let token_env = token_env.ok_or(usage)?;
+    remotes::validate_token_env(token_env).map_err(|e| format!("--token-env: {e}"))?;
+    // The token value is read from the environment and never printed.
+    let token = std::env::var(token_env)
+        .map_err(|_| format!("--token-env {token_env}: the environment variable is not set"))?;
+    if token.is_empty() {
+        return Err(format!("--token-env {token_env}: the environment variable is empty").into());
+    }
+    let registry = fabricate_core::projects::registry_path_from_env()?;
+    let listener = std::net::TcpListener::bind(http)?;
+    print(&json!({
+        "listening": listener.local_addr()?.to_string(),
+        "mode": "http",
+        "endpoint": "/api/v1/call",
+    }))?;
+    remote_api::serve_http(listener, registry, token, remote_api::DEFAULT_READ_TIMEOUT);
+    Ok(())
+}
+
+/// `--remote <name> <cmd>` (s48a): the read-only commands against the
+/// named remote over HTTP instead of a local factory. Each answer is one
+/// JSON-RPC call to the remote's control API via `gui_api::remote_call`.
+/// Needs no local `fabricate.toml`; `project` (from `--project`) names the
+/// remote project for the project-scoped commands.
+fn remote_cmd(remote_name: &str, project: Option<&str>, cmd: &str, tail: &[String]) -> Res<()> {
+    use fabricate_core::gui_api;
+    let registry = fabricate_core::projects::registry_path_from_env()?;
+    let call = |method: &str, params: Value| -> Res<()> {
+        print(&gui_api::remote_call(
+            &registry,
+            remote_name,
+            method,
+            params,
+        )?)
+    };
+    let proj = |method: &str| -> Res<()> { call(method, json!({ "project": project })) };
+    match cmd {
+        "call" => {
+            let (method, rest) = tail.split_first().ok_or(USAGE)?;
+            let params = match rest.split_first() {
+                Some((p, [])) => serde_json::from_str(p)?,
+                None => json!({}),
+                _ => return Err(USAGE.into()),
+            };
+            call(method, params)
+        }
+        "projects" => {
+            let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
+            match tail.as_slice() {
+                [] | ["list"] => call("list_projects", json!({})),
+                _ => Err(USAGE.into()),
+            }
+        }
+        "project-status" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            proj("project_status")
+        }
+        "tickets" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            proj("list_tickets")
+        }
+        "ticket" => {
+            let [id] = tail else {
+                return Err(USAGE.into());
+            };
+            call("get_ticket", json!({ "project": project, "ticket": id }))
+        }
+        "config" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            proj("get_config")
+        }
+        "plugins" => {
+            let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
+            match tail.as_slice() {
+                [] | ["list"] => proj("list_plugins"),
+                _ => Err(USAGE.into()),
+            }
+        }
+        "graph" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            call(
+                "code_graph",
+                json!({ "project": project, "level": "crate" }),
+            )
+        }
+        "probe" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            call("probe_hardware", json!({}))
+        }
+        "wizard" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            proj("wizard_check")
+        }
+        "state" => {
+            if !tail.is_empty() {
+                return Err(USAGE.into());
+            }
+            proj("project_status")
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 fn print(v: &Value) -> Res<()> {

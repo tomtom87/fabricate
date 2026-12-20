@@ -25,6 +25,12 @@ import {
   addProjectModal,
   openTicketModal,
   addPluginModal,
+  addRemoteModal,
+  isGithubUrl,
+  remoteHostModel,
+  LOCAL_ONLY_COMMANDS,
+  routeCommand,
+  resetProjectScopedState,
   githubRepoUrl,
   githubIssueUrl,
   githubPrUrl,
@@ -1006,4 +1012,178 @@ test("configFormChanges: a null current value edited to '' is not a change", () 
   assert.deepEqual(configFormChanges(fields, { "a.b": "" }), []);
   assert.deepEqual(configFormChanges(fields, { "a.b": "set" }), [{ key: "a.b", value: "set" }]);
   assert.deepEqual(configFormChanges(fields, {}), []);
+});
+
+// ---------------------------------------------------------------------------
+// remote hosts (s48b)
+// ---------------------------------------------------------------------------
+
+test("isGithubUrl: only github.com URLs with a safe non-empty remainder", () => {
+  assert.equal(isGithubUrl("https://github.com/tomtom87/fabricate"), true);
+  assert.equal(isGithubUrl("https://github.com/o/n/issues/1"), true);
+  assert.equal(isGithubUrl("https://github.com/o/n/pull/2"), true);
+  assert.equal(isGithubUrl("http://github.com/o/n"), false);
+  assert.equal(isGithubUrl("https://github.com.evil.com/o/n"), false);
+  assert.equal(isGithubUrl("https://evil.com/o/n"), false);
+  assert.equal(isGithubUrl("javascript:alert(1)"), false);
+  assert.equal(isGithubUrl("file:///etc/passwd"), false);
+  assert.equal(isGithubUrl("https://github.com/"), false);
+  assert.equal(isGithubUrl("https://github.com/o n"), false);
+  assert.equal(isGithubUrl("https://github.com/o\nn"), false);
+  assert.equal(isGithubUrl("https://github.com/o\\n"), false);
+  assert.equal(isGithubUrl(null), false);
+  assert.equal(isGithubUrl(42), false);
+});
+
+test("addRemoteModal: the documented fields and their validation", () => {
+  const m = addRemoteModal();
+  assert.equal(m.title, "Add remote daemon");
+  assert.equal(m.submitLabel, "Add remote");
+  assert.deepEqual(
+    m.fields.map((f) => [f.name, f.type, f.required]),
+    [
+      ["name", "text", true],
+      ["url", "text", true],
+      ["token_env", "text", true],
+    ],
+  );
+  assert.equal(m.fields[0].placeholder, "staging");
+  assert.equal(m.fields[1].placeholder, "http://100.x.y.z:7742");
+  assert.equal(m.fields[2].label, "Token env var");
+  assert.equal(m.fields[2].placeholder, "FABRICATE_REMOTE_TOKEN");
+
+  const bad = validateModal(m, { name: "   ", url: "", token_env: "" });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.errors, {
+    name: "Name is required",
+    url: "URL is required",
+    token_env: "Token env var is required",
+  });
+  const good = validateModal(m, {
+    name: " staging ",
+    url: "http://100.1.2.3:7742",
+    token_env: "FABRICATE_REMOTE_TOKEN",
+  });
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.values, {
+    name: "staging",
+    url: "http://100.1.2.3:7742",
+    token_env: "FABRICATE_REMOTE_TOKEN",
+  });
+});
+
+test("remoteHostModel: local default with no remotes", () => {
+  const m = remoteHostModel({ remotes: [] }, null, null);
+  assert.deepEqual(m.options, [{ value: "", label: "Local" }]);
+  assert.equal(m.active, "");
+  assert.equal(m.isRemote, false);
+  assert.equal(m.activeEntry, null);
+  assert.equal(m.statusLabel, "Local");
+  assert.equal(m.statusKind, "local");
+  // A missing remotes result is safe too.
+  assert.equal(remoteHostModel(null, "", null).statusKind, "local");
+});
+
+test("remoteHostModel: remotes become options and the active entry is found", () => {
+  const remotes = {
+    remotes: [
+      { name: "staging", url: "http://100.1.2.3:7742", token_env: "FABRICATE_REMOTE_TOKEN", token_set: true },
+      { name: "prod", url: "http://100.1.2.4:7742", token_env: "PROD_TOKEN", token_set: false },
+    ],
+  };
+  const m = remoteHostModel(remotes, "prod", null);
+  assert.deepEqual(m.options, [
+    { value: "", label: "Local" },
+    { value: "staging", label: "staging" },
+    { value: "prod", label: "prod" },
+  ]);
+  assert.equal(m.active, "prod");
+  assert.equal(m.isRemote, true);
+  assert.equal(m.activeEntry.name, "prod");
+  // Untested with an unset token warns.
+  assert.equal(m.statusLabel, "Token unset");
+  assert.equal(m.statusKind, "warn");
+});
+
+test("remoteHostModel: an untested remote with a set token is plain remote", () => {
+  const remotes = {
+    remotes: [{ name: "staging", url: "u", token_env: "T", token_set: true }],
+  };
+  const m = remoteHostModel(remotes, "staging", null);
+  assert.equal(m.statusLabel, "Remote");
+  assert.equal(m.statusKind, "remote");
+});
+
+test("remoteHostModel: test results win over the token state", () => {
+  const remotes = {
+    remotes: [{ name: "staging", url: "u", token_env: "T", token_set: false }],
+  };
+  const ok = remoteHostModel(remotes, "staging", { ok: true, version: "0.9.4" });
+  assert.equal(ok.statusLabel, "Connected v0.9.4");
+  assert.equal(ok.statusKind, "ok");
+  const noVersion = remoteHostModel(remotes, "staging", { ok: true, version: null });
+  assert.equal(noVersion.statusLabel, "Connected");
+  assert.equal(noVersion.statusKind, "ok");
+  const bad = remoteHostModel(remotes, "staging", { ok: false, error: "nope" });
+  assert.equal(bad.statusLabel, "Unreachable");
+  assert.equal(bad.statusKind, "err");
+});
+
+test("routeCommand: local-only and non-gui commands are never routed", () => {
+  for (const cmd of LOCAL_ONLY_COMMANDS) {
+    assert.deepEqual(routeCommand("staging", cmd, { a: 1 }), { cmd, args: { a: 1 } });
+  }
+  assert.deepEqual(routeCommand("staging", "refresh", {}), { cmd: "refresh", args: {} });
+  assert.deepEqual(routeCommand("staging", "use_project", {}), {
+    cmd: "use_project",
+    args: {},
+  });
+});
+
+test("routeCommand: no active remote is the identity", () => {
+  assert.deepEqual(routeCommand(null, "gui_list_projects", { project: null }), {
+    cmd: "gui_list_projects",
+    args: { project: null },
+  });
+  assert.deepEqual(routeCommand("", "gui_list_projects", {}), {
+    cmd: "gui_list_projects",
+    args: {},
+  });
+});
+
+test("routeCommand: an active remote rewrites gui_* commands to gui_remote_call", () => {
+  assert.deepEqual(routeCommand("staging", "gui_list_projects", { project: null }), {
+    cmd: "gui_remote_call",
+    args: { remote: "staging", method: "list_projects", params: { project: null } },
+  });
+  assert.deepEqual(
+    routeCommand("staging", "gui_set_config", { project: "a", key: "k", value: 1, dryRun: true }),
+    {
+      cmd: "gui_remote_call",
+      args: {
+        remote: "staging",
+        method: "set_config",
+        params: { project: "a", key: "k", value: 1, dryRun: true },
+      },
+    },
+  );
+  // The default args object.
+  assert.deepEqual(routeCommand("staging", "gui_probe_hardware"), {
+    cmd: "gui_remote_call",
+    args: { remote: "staging", method: "probe_hardware", params: {} },
+  });
+});
+
+test("resetProjectScopedState: clears unsaved config edits and the review", () => {
+  const state = {
+    activeProject: "alpha",
+    configEdits: { "ci.max_failures": "5" },
+    review: { ticket: "GH-1", kind: "pm" },
+  };
+  const out = resetProjectScopedState(state);
+  assert.equal(out, state);
+  assert.deepEqual(state.configEdits, {});
+  assert.equal(state.review, null);
+  // Project identity and other state survive the reset.
+  assert.equal(state.activeProject, "alpha");
 });

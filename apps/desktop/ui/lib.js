@@ -729,14 +729,164 @@ export function addPluginModal() {
   });
 }
 
+/** Modal input for the "Add remote daemon" flow. */
+export function addRemoteModal() {
+  return modalModel({
+    title: "Add remote daemon",
+    submitLabel: "Add remote",
+    fields: [
+      {
+        name: "name",
+        label: "Name",
+        type: "text",
+        required: true,
+        placeholder: "staging",
+      },
+      {
+        name: "url",
+        label: "URL",
+        type: "text",
+        required: true,
+        placeholder: "http://100.x.y.z:7742",
+      },
+      {
+        name: "token_env",
+        label: "Token env var",
+        type: "text",
+        required: true,
+        placeholder: "FABRICATE_REMOTE_TOKEN",
+      },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// remote hosts (s48b)
+// ---------------------------------------------------------------------------
+
+/**
+ * The top-bar Remote Host Switcher view model. `remotesResult` is one
+ * gui_list_remotes result ({path, remotes[]}), `activeRemote` the
+ * selected remote name (null/"" = local), `testStatus` the last
+ * gui_test_remote outcome ({ok, version} or {ok: false, error}) or
+ * null when the active remote is untested.
+ */
+export function remoteHostModel(remotesResult, activeRemote, testStatus) {
+  const remotes =
+    remotesResult && Array.isArray(remotesResult.remotes) ? remotesResult.remotes : [];
+  const active =
+    activeRemote === null || activeRemote === undefined ? "" : String(activeRemote);
+  const isRemote = active !== "";
+  const activeEntry = isRemote
+    ? remotes.find((r) => r && r.name === active) ?? null
+    : null;
+
+  let statusLabel;
+  let statusKind;
+  if (!isRemote) {
+    statusLabel = "Local";
+    statusKind = "local";
+  } else if (testStatus && testStatus.ok === true) {
+    const version = testStatus.version;
+    statusLabel =
+      version === null || version === undefined || version === ""
+        ? "Connected"
+        : `Connected v${version}`;
+    statusKind = "ok";
+  } else if (testStatus && testStatus.ok === false) {
+    statusLabel = "Unreachable";
+    statusKind = "err";
+  } else if (activeEntry && activeEntry.token_set === false) {
+    statusLabel = "Token unset";
+    statusKind = "warn";
+  } else {
+    statusLabel = "Remote";
+    statusKind = "remote";
+  }
+
+  return {
+    options: [
+      { value: "", label: "Local" },
+      ...remotes.map((r) => ({
+        value: r && typeof r.name === "string" ? r.name : "",
+        label: r && typeof r.name === "string" ? r.name : "",
+      })),
+    ],
+    active,
+    isRemote,
+    activeEntry,
+    statusLabel,
+    statusKind,
+  };
+}
+
+/** Commands that always run against the local daemon, never routed. */
+export const LOCAL_ONLY_COMMANDS = new Set([
+  "gui_list_remotes",
+  "gui_add_remote",
+  "gui_remove_remote",
+  "gui_test_remote",
+  "gui_remote_call",
+  "gui_open_external_url",
+  "gui_registry_path",
+]);
+
+/**
+ * Route one command for the active host. With an active remote, every
+ * "gui_*" command that is not local-only goes over the wire as
+ * gui_remote_call with the remote name, the method (the command
+ * without the "gui_" prefix) and the original args as params.
+ * Everything else is returned unchanged.
+ */
+export function routeCommand(activeRemote, cmd, args = {}) {
+  if (
+    activeRemote === null ||
+    activeRemote === undefined ||
+    activeRemote === "" ||
+    LOCAL_ONLY_COMMANDS.has(cmd) ||
+    typeof cmd !== "string" ||
+    !cmd.startsWith("gui_")
+  ) {
+    return { cmd, args };
+  }
+  return {
+    cmd: "gui_remote_call",
+    args: { remote: activeRemote, method: cmd.slice(4), params: args },
+  };
+}
+
+/**
+ * Clear the state scoped to one project (or one host): the unsaved
+ * Config form edits and the in-flight review selection. Returns the
+ * same state object.
+ */
+export function resetProjectScopedState(state) {
+  if (state && typeof state === "object") {
+    state.configEdits = {};
+    state.review = null;
+  }
+  return state;
+}
+
 // ---------------------------------------------------------------------------
 // GitHub links
 // ---------------------------------------------------------------------------
 
 const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
+const GITHUB_URL_PREFIX = "https://github.com/";
+// ASCII whitespace (0x09-0x0d, 0x20), ASCII control characters
+// (0x00-0x1f, 0x7f) and the backslash.
+const GITHUB_URL_BAD_CHAR = /[\u0000-\u0020\u007f\\]/;
 
-function isGithubUrl(s) {
-  return typeof s === "string" && s.startsWith("https://github.com/");
+/**
+ * True iff s is a GitHub URL: a string starting with
+ * "https://github.com/" with a non-empty remainder and no ASCII
+ * whitespace, ASCII control or backslash characters anywhere.
+ */
+export function isGithubUrl(s) {
+  if (typeof s !== "string" || !s.startsWith(GITHUB_URL_PREFIX)) return false;
+  if (s.length === GITHUB_URL_PREFIX.length) return false;
+  return !GITHUB_URL_BAD_CHAR.test(s);
 }
 
 function positiveInt(n) {

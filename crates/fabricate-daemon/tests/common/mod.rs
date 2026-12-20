@@ -1,6 +1,7 @@
 //! Shared helpers for flow scenarios that drive the real `fabricated`.
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -35,7 +36,7 @@ pub fn run(cfg: &Path, args: &[&str]) -> String {
 /// environment, and wait for it, whatever the exit status. A command that
 /// has not finished after 30s is killed and the test fails: that bound is a
 /// harness watchdog (it catches a command that blocks when it must not).
-fn spawn_wait(cwd: Option<&Path>, env: &[(&str, &Path)], args: &[&str]) -> Output {
+fn spawn_wait(cwd: Option<&Path>, env: &[(&str, &OsStr)], args: &[&str]) -> Output {
     let mut cmd = Command::new(BIN);
     if let Some(c) = cwd {
         cmd.current_dir(c);
@@ -73,7 +74,31 @@ pub fn run_raw(cfg: &Path, args: &[&str]) -> Output {
 /// Run `fabricated` from `cwd` with `FABRICATE_PROJECTS` set to `registry`,
 /// whatever the exit status (the s31b project-registry scenarios).
 pub fn run_projects(cwd: &Path, registry: &Path, args: &[&str]) -> Output {
-    spawn_wait(Some(cwd), &[("FABRICATE_PROJECTS", registry)], args)
+    spawn_wait(
+        Some(cwd),
+        &[("FABRICATE_PROJECTS", registry.as_os_str())],
+        args,
+    )
+}
+
+/// Run `fabricated` from `cwd` with `FABRICATE_PROJECTS` set to `registry`
+/// and `token_env` set to `token`, whatever the exit status (the s48a
+/// remote scenarios, where the token value must reach the child).
+pub fn run_remote(
+    cwd: &Path,
+    registry: &Path,
+    token_env: &str,
+    token: &str,
+    args: &[&str],
+) -> Output {
+    spawn_wait(
+        Some(cwd),
+        &[
+            ("FABRICATE_PROJECTS", registry.as_os_str()),
+            (token_env, OsStr::new(token)),
+        ],
+        args,
+    )
 }
 
 /// Run `fabricated mcp` with the given stdin lines and extra environment
