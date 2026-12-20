@@ -177,6 +177,106 @@ fn install_dry_run_is_side_effect_free() {
 
 #[cfg(unix)]
 #[test]
+fn install_dry_run_strips_leading_v_from_version() {
+    if !is_linux() {
+        eprintln!("SKIP: install.sh only supports Linux");
+        return;
+    }
+    let out = run_sh(["packaging/install.sh", "--version", "v0.2.0", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "install.sh --version v0.2.0 --dry-run failed: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("/v0.2.0/fabricate-0.2.0-"),
+        "release URL does not use the stripped version: {text}"
+    );
+    assert!(
+        !text.contains("vv0.2.0"),
+        "release URL doubled the version prefix: {text}"
+    );
+
+    // An empty version ("" or a bare "v") is rejected with exit 2.
+    for v in ["", "v"] {
+        let out = run_sh(["packaging/install.sh", "--version", v, "--dry-run"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "install.sh --version {v:?} --dry-run should exit 2: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rejects_empty_prefix() {
+    if !is_linux() {
+        eprintln!("SKIP: install.sh only supports Linux");
+        return;
+    }
+    let out = run_sh(["packaging/install.sh", "--prefix", "", "--dry-run"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "install.sh --prefix \"\" --dry-run should exit 2: {}",
+        stderr(&out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_reinstalls_over_existing_binaries_without_stray_tmp_files() {
+    if !is_linux() {
+        eprintln!("SKIP: install.sh only supports Linux");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (tarball, hex) = build_test_tarball(tmp.path());
+
+    let prefix = tmp.path().join("p");
+    // Install twice: the second run goes over the existing binaries.
+    for run in 1..=2 {
+        let out = run_sh([
+            "packaging/install.sh",
+            "--from-archive",
+            tarball.to_str().unwrap(),
+            "--sha256",
+            hex.as_str(),
+            "--prefix",
+            prefix.to_str().unwrap(),
+        ]);
+        assert!(
+            out.status.success(),
+            "install.sh run {run} failed: {}",
+            stderr(&out)
+        );
+    }
+
+    for name in ["fabricated", "fabricate-watchdog"] {
+        assert!(
+            prefix.join("bin").join(name).is_file(),
+            "{name} missing after reinstall"
+        );
+    }
+    let bin_dir = prefix.join("bin");
+    let stray: Vec<String> = std::fs::read_dir(&bin_dir)
+        .expect("read bin dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "stray temp files in {}: {stray:?}",
+        bin_dir.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn build_and_install_roundtrip() {
     if !is_linux() {
         eprintln!("SKIP: install.sh only supports Linux");

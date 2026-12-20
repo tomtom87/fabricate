@@ -112,12 +112,23 @@ while [ $# -gt 0 ]; do
         err "--version requires a value"
         exit 2
       fi
-      version="$2"
+      # Strip one leading `v` so `--version v0.2.0` and `--version 0.2.0`
+      # address the same release tag and asset name.
+      version="${2#v}"
+      if [ -z "$version" ]; then
+        err "--version must not be empty"
+        exit 2
+      fi
       shift 2
       ;;
     --prefix)
       if [ $# -lt 2 ]; then
         err "--prefix requires a value"
+        exit 2
+      fi
+      # An empty prefix would install into /bin: refuse it.
+      if [ -z "$2" ]; then
+        err "--prefix must not be empty"
         exit 2
       fi
       prefix="$2"
@@ -226,9 +237,14 @@ fi
 install_dir="$prefix/bin"
 mkdir -p "$install_dir"
 
+# Install $1 as $install_dir/$2 atomically: stage in a temp file, then
+# rename over the target, so reinstalling over an existing (even running)
+# binary succeeds cleanly.
 install_one() {
-  cp "$1" "$install_dir/$2"
-  chmod 0755 "$install_dir/$2"
+  tmp="$install_dir/.$2.tmp.$$"
+  cp "$1" "$tmp"
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "$install_dir/$2"
 }
 install_one "$bin_fabricated" "fabricated"
 install_one "$bin_watchdog" "fabricate-watchdog"

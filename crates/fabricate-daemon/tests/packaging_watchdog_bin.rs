@@ -140,6 +140,34 @@ fn watchdog_binary_rejects_foreign_subcommands_and_unknown_flags() {
     );
 }
 
+#[test]
+fn watchdog_binary_rejects_unknown_flag_without_a_config() {
+    // In a directory without `fabricate.toml`, an unknown flag must fail
+    // with an unknown-option/usage error, not a config load error.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = Command::new(WATCHDOG)
+        .arg("--bogus")
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn fabricate-watchdog");
+    assert!(
+        !out.status.success(),
+        "fabricate-watchdog --bogus succeeded: {}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("unknown option") || err.contains("usage"),
+        "stderr does not mention the unknown option or usage: {err}"
+    );
+    assert!(
+        !err.contains("cannot read") && !err.contains("No such file"),
+        "stderr is a config load error, not an argument error: {err}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn release_tarball_contains_watchdog_and_installs_it() {

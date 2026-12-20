@@ -212,14 +212,44 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
 }
 
 /// The watchdog command shared by `fabricated watchdog` and the
-/// `fabricate-watchdog` binary. It resolves the config exactly the way
-/// `fabricated` does (`--config` wins, then `--project`, then the local
-/// `fabricate.toml`), loads it, and runs the one-shot watchdog check, which
-/// parses the watchdog flags, prints its report, and returns the exit status.
+/// `fabricate-watchdog` binary. It parses the watchdog flags first, so an
+/// unknown option is rejected with a usage error even when no
+/// `fabricate.toml` exists in the current directory; then it resolves the
+/// config exactly the way `fabricated` does (`--config` wins, then
+/// `--project`, then the local `fabricate.toml`), loads it, and runs the
+/// one-shot watchdog check, which prints its report and returns the exit
+/// status.
 pub fn run_watchdog(config: Option<PathBuf>, project: Option<String>, args: &[String]) -> Res<()> {
+    parse_watchdog_args(args)?;
     let config = choose_config_path(config, project.as_deref())?;
     let cfg = load_config(&config)?;
     watchdog(&cfg, args)
+}
+
+/// Parse the watchdog flags: `--requeue`, `--max-age SECS` and
+/// `--pending-grace SECS`. A `None` seconds value means "use the config
+/// default"; any other argument is an unknown option.
+fn parse_watchdog_args(args: &[String]) -> Res<(bool, Option<u64>, Option<u64>)> {
+    let (mut requeue, mut max_age, mut pending_grace) = (false, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--requeue" => requeue = true,
+            "--max-age" => {
+                max_age =
+                    Some(it.next().and_then(|v| v.parse().ok()).ok_or(
+                        "--max-age needs a number of seconds (0 turns the age check off)",
+                    )?);
+            }
+            "--pending-grace" => {
+                pending_grace = Some(it.next().and_then(|v| v.parse().ok()).ok_or(
+                    "--pending-grace needs a number of seconds (0 turns the pending check off)",
+                )?);
+            }
+            _ => return Err(format!("unknown option: {a}\n{USAGE}").into()),
+        }
+    }
+    Ok((requeue, max_age, pending_grace))
 }
 
 fn real_main(args: &[String]) -> Res<()> {
@@ -1451,34 +1481,14 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
 
 /// The outside watchdog (docs/watchdog.md): one check, then exit.
 fn watchdog(cfg: &Config, args: &[String]) -> Res<()> {
-    let (mut requeue, mut max, mut grace) = (
-        false,
-        cfg.watchdog.max_active_secs(),
-        cfg.watchdog.pending_grace_secs(),
-    );
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--requeue" => requeue = true,
-            "--max-age" => {
-                max = it
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--max-age needs a number of seconds (0 turns the age check off)")?;
-            }
-            "--pending-grace" => {
-                grace = it.next().and_then(|v| v.parse().ok()).ok_or(
-                    "--pending-grace needs a number of seconds (0 turns the pending check off)",
-                )?;
-            }
-            _ => return Err(USAGE.into()),
-        }
-    }
+    let (requeue, max_age, pending_grace) = parse_watchdog_args(args)?;
     let report = fabricate_watchdog::check(
         &cfg.factory.state_root,
         &fabricate_watchdog::Options {
-            max_active_secs: Some(max),
-            pending_grace_secs: Some(grace),
+            max_active_secs: Some(max_age.unwrap_or_else(|| cfg.watchdog.max_active_secs())),
+            pending_grace_secs: Some(
+                pending_grace.unwrap_or_else(|| cfg.watchdog.pending_grace_secs()),
+            ),
             requeue,
             now: std::time::SystemTime::now(),
         },
