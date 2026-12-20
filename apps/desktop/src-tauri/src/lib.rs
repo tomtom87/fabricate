@@ -157,8 +157,37 @@ fn list_remotes(registry: &Path) -> Result<Value, String> {
     fabricate_core::gui_api::list_remotes(registry)
 }
 
-fn add_remote(registry: &Path, name: &str, url: &str, token_env: &str) -> Result<Value, String> {
-    fabricate_core::gui_api::add_remote(registry, name, url, token_env)
+fn add_remote(
+    registry: &Path,
+    name: &str,
+    url: &str,
+    auth_mode: fabricate_core::remotes::AuthMode,
+    token_env: &str,
+    basic_user_env: Option<&str>,
+) -> Result<Value, String> {
+    fabricate_core::gui_api::add_remote_with_auth(
+        registry,
+        name,
+        url,
+        auth_mode,
+        token_env,
+        basic_user_env,
+    )
+}
+
+/// One auth mode from the GUI's lowercase strings: `bearer` (the
+/// default), `basic` or `none`.
+fn parse_auth_mode(mode: Option<&str>) -> Result<fabricate_core::remotes::AuthMode, String> {
+    Ok(match mode {
+        None | Some("bearer") => fabricate_core::remotes::AuthMode::Bearer,
+        Some("basic") => fabricate_core::remotes::AuthMode::Basic,
+        Some("none") => fabricate_core::remotes::AuthMode::None,
+        Some(other) => {
+            return Err(format!(
+                "unknown auth mode {other:?}; use bearer, basic or none"
+            ))
+        }
+    })
 }
 
 fn remove_remote(registry: &Path, name: &str) -> Result<Value, String> {
@@ -438,8 +467,20 @@ fn gui_add_remote(
     name: String,
     url: String,
     token_env: String,
+    auth_mode: Option<String>,
+    basic_user_env: Option<String>,
 ) -> Result<Value, String> {
-    reg(&state).and_then(|registry| add_remote(registry, &name, &url, &token_env))
+    let mode = parse_auth_mode(auth_mode.as_deref())?;
+    reg(&state).and_then(|registry| {
+        add_remote(
+            registry,
+            &name,
+            &url,
+            mode,
+            &token_env,
+            basic_user_env.as_deref(),
+        )
+    })
 }
 
 #[tauri::command]
@@ -450,6 +491,22 @@ fn gui_remove_remote(state: State<'_, Registry>, name: String) -> Result<Value, 
 #[tauri::command]
 fn gui_test_remote(state: State<'_, Registry>, name: String) -> Result<Value, String> {
     reg(&state).and_then(|registry| test_remote(registry, &name))
+}
+
+#[tauri::command]
+fn gui_test_remote_draft(
+    url: String,
+    auth_mode: Option<String>,
+    token_env: Option<String>,
+    basic_user_env: Option<String>,
+) -> Result<Value, String> {
+    let mode = parse_auth_mode(auth_mode.as_deref())?;
+    fabricate_core::gui_api::test_remote_draft(
+        &url,
+        mode,
+        token_env.as_deref().unwrap_or(""),
+        basic_user_env.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -499,6 +556,7 @@ pub fn run() {
             gui_add_remote,
             gui_remove_remote,
             gui_test_remote,
+            gui_test_remote_draft,
             gui_remote_call,
             gui_open_external_url
         ])
@@ -608,7 +666,9 @@ mod tests {
             &registry,
             "staging",
             "http://100.1.2.3:7742",
+            fabricate_core::remotes::AuthMode::Bearer,
             "FABRICATE_REMOTE_TOKEN",
+            None,
         )
         .expect("add_remote");
         assert_eq!(added["added"]["name"], json!("staging"));
@@ -618,9 +678,13 @@ mod tests {
         assert_eq!(remotes.len(), 1);
         assert_eq!(remotes[0]["name"], json!("staging"));
         assert_eq!(remotes[0]["url"], json!("http://100.1.2.3:7742"));
+        assert_eq!(remotes[0]["auth_mode"], json!("bearer"));
         assert_eq!(remotes[0]["token_env"], json!("FABRICATE_REMOTE_TOKEN"));
-        // The entry carries the variable name and a boolean, never a
-        // secret value: exactly the four documented keys.
+        assert_eq!(remotes[0]["basic_user_env"], json!(null));
+        // 100.1.x is outside the Tailscale CGNAT range 100.64-127.x.
+        assert_eq!(remotes[0]["private_route"], json!(false));
+        // The entry carries the variable names and booleans, never a
+        // secret value: exactly the seven documented keys.
         let mut keys: Vec<&str> = remotes[0]
             .as_object()
             .expect("an entry object")
@@ -630,7 +694,15 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["name", "token_env", "token_set", "url"],
+            [
+                "auth_mode",
+                "basic_user_env",
+                "name",
+                "private_route",
+                "token_env",
+                "token_set",
+                "url"
+            ],
             "no secret value may be listed"
         );
         assert!(matches!(remotes[0]["token_set"], Value::Bool(_)));

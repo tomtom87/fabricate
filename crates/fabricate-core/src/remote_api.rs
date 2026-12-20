@@ -10,23 +10,33 @@
 //! finishing its request is closed instead of holding its handler thread
 //! forever.
 //!
-//! [`call_remote`] is the built-in client: it connects with
-//! `std::net::TcpStream`, sends one request, and reads one response. It
-//! speaks `http://` only; `https://` is refused with a pointer to Tailscale
-//! or a tunnel, because this crate has no TLS.
+//! [`call_remote`] / [`call_remote_with_auth`] are the built-in clients:
+//! `http://` is spoken directly over `std::net::TcpStream` (one request,
+//! one response); `https://` is spoken by shelling out to `curl`, with
+//! the `Authorization` header passed on stdin through `--config -` so
+//! the secret never appears in `argv`.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::gui_api;
+use crate::remotes;
 
 /// How long an accepted connection may stall before it is closed: the
 /// socket-boundary read/write timeout (docs/RULES.md §1).
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::new(30, 0);
+
+/// How long the built-in client may wait for a connect to complete: the
+/// socket-boundary connect timeout (docs/RULES.md §1).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::new(5, 0);
+
+/// A response longer than this is refused: the read is capped at one byte
+/// past the limit, so an oversized answer is detected, not buffered.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A request body longer than this is refused (413) before a single body
 /// byte is read.
@@ -147,17 +157,18 @@ fn read_request(conn: &mut BufReader<TcpStream>) -> Result<Request, RequestError
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
-    let raw = headers
-        .iter()
-        .rev()
-        .find(|(n, _)| n == "content-length")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
-    let len = if raw.is_empty() {
-        0
-    } else {
-        raw.parse::<u64>().map_err(|_| RequestError::Bad)?
-    };
+    // Every `content-length` header must parse, and all of them must
+    // agree: a conflicting pair is a malformed request (400).
+    let mut len = 0u64;
+    let mut seen = false;
+    for (_, value) in headers.iter().filter(|(n, _)| n == "content-length") {
+        let l = value.parse::<u64>().map_err(|_| RequestError::Bad)?;
+        if seen && l != len {
+            return Err(RequestError::Bad);
+        }
+        len = l;
+        seen = true;
+    }
     if len > MAX_BODY_BYTES as u64 {
         return Err(RequestError::TooLarge);
     }
@@ -182,6 +193,9 @@ fn read_line(conn: &mut BufReader<TcpStream>, max: usize) -> Result<String, Requ
         }
         match buf.iter().position(|&b| b == b'\n') {
             Some(i) => {
+                if line.len() + i > max {
+                    return Err(RequestError::TooLarge);
+                }
                 line.extend_from_slice(&buf[..i]);
                 conn.consume(i + 1);
                 if line.last() == Some(&b'\r') {
@@ -211,7 +225,9 @@ fn handle_request(req: &Request, registry: &Path, token: &str) -> (u16, Value) {
         .header("authorization")
         .strip_prefix("Bearer ")
         .unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+    // An empty server token refuses every request: a misconfigured
+    // daemon must not open an unauthenticated control API.
+    if token.is_empty() || !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
         return (401, json!({ "error": "unauthorized" }));
     }
     let path = req.target.split('?').next().unwrap_or("");
@@ -383,18 +399,89 @@ fn reason(status: u16) -> &'static str {
 
 /// The built-in client: one `POST <prefix>/api/v1/call` to `url` with the
 /// bearer `token`, `params` as the JSON-RPC params, and the JSON body of
-/// the answer. `https://` is refused: this crate has no TLS, so a remote
-/// must be reached over `http://` on a trusted link (Tailscale, an SSH
-/// tunnel or a local reverse proxy).
+/// the answer.
 pub fn call_remote(url: &str, token: &str, method: &str, params: Value) -> Result<Value, String> {
-    let (authority, host, port, prefix) = parse_url(url)?;
-    let addr = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
+    call_remote_with_auth(
+        url,
+        &remotes::ResolvedAuth::Bearer(token.to_owned()),
+        method,
+        params,
+    )
+}
+
+/// The built-in client with explicit credentials: `http://` is spoken
+/// directly over `std::net` (this crate has no TLS); `https://` is spoken
+/// by shelling out to `curl`, with the `Authorization` header passed on
+/// stdin through `--config -` so the secret never appears in `argv`.
+/// Control characters in the URL or the credentials are refused before
+/// anything is sent, so a value cannot inject a header.
+pub fn call_remote_with_auth(
+    url: &str,
+    auth: &remotes::ResolvedAuth,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    if url.chars().any(|c| c.is_control()) {
+        return Err("the url must not contain control characters".to_owned());
+    }
+    reject_control_chars(auth)?;
+    if url.starts_with("https://") {
+        return call_remote_https(url, auth, method, params);
+    }
+    call_remote_http(url, auth, method, params)
+}
+
+/// Control characters in the credentials would inject headers on the
+/// wire; refuse them, naming the value, never echoing it.
+fn reject_control_chars(auth: &remotes::ResolvedAuth) -> Result<(), String> {
+    let check = |what: &str, value: &str| {
+        if value.chars().any(|c| c.is_control()) {
+            Err(format!("{what} must not contain control characters"))
+        } else {
+            Ok(())
+        }
     };
+    match auth {
+        remotes::ResolvedAuth::None => Ok(()),
+        remotes::ResolvedAuth::Bearer(token) => check("the bearer token", token),
+        remotes::ResolvedAuth::Basic { user, password } => {
+            check("the basic user", user)?;
+            check("the basic password", password)
+        }
+    }
+}
+
+/// The `http://` leg: validate and resolve the authority, connect with
+/// the socket-boundary connect timeout, send one request, and read one
+/// response capped at `MAX_RESPONSE_BYTES`.
+fn call_remote_http(
+    url: &str,
+    auth: &remotes::ResolvedAuth,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let (authority, host, port, prefix) = parse_url(url)?;
+    // The port is validated as 1..=65535 by `validate_authority`, so
+    // this parse cannot fail for a validated url.
+    let port: u16 = port
+        .parse()
+        .map_err(|e| format!("the port of {authority} is invalid: {e}"))?;
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {authority}: {e}"))?;
+    let mut connected = None;
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, DEFAULT_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
     let mut stream =
-        TcpStream::connect(&addr).map_err(|e| format!("cannot connect to {authority}: {e}"))?;
+        connected.ok_or_else(|| format!("cannot connect to {authority}: {last_err}"))?;
     stream
         .set_read_timeout(Some(DEFAULT_READ_TIMEOUT))
         .map_err(|e| format!("cannot set the read timeout: {e}"))?;
@@ -403,30 +490,141 @@ pub fn call_remote(url: &str, token: &str, method: &str, params: Value) -> Resul
         .map_err(|e| format!("cannot set the write timeout: {e}"))?;
     let body = json!({ "method": method, "params": params }).to_string();
     let request = format!(
-        "POST {prefix}/api/v1/call HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {prefix}/api/v1/call HTTP/1.1\r\nHost: {authority}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        authorization_header(auth),
         body.len()
     );
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("cannot send the request to {authority}: {e}"))?;
+    // The read is capped one byte past the limit, so an oversized answer
+    // is detected, not buffered.
     let mut buf = Vec::new();
-    stream
+    let mut capped = stream.take(MAX_RESPONSE_BYTES as u64 + 1);
+    capped
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read the response from {authority}: {e}"))?;
+    if buf.len() > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "the response from {authority} is larger than {MAX_RESPONSE_BYTES} bytes"
+        ));
+    }
     parse_response(&buf)
+}
+
+/// The `Authorization` header line (with its CRLF) for `auth`; empty when
+/// the mode is `none`, so no `Authorization` header is sent at all.
+fn authorization_header(auth: &remotes::ResolvedAuth) -> String {
+    match auth {
+        remotes::ResolvedAuth::None => String::new(),
+        remotes::ResolvedAuth::Bearer(token) => format!("Authorization: Bearer {token}\r\n"),
+        remotes::ResolvedAuth::Basic { user, password } => {
+            let b64 = base64_encode(format!("{user}:{password}").as_bytes());
+            format!("Authorization: Basic {b64}\r\n")
+        }
+    }
+}
+
+/// The `https://` leg: shell out to `curl` (this crate has no TLS). The
+/// JSON body goes on the command line via `--data-raw`; the
+/// `Authorization` header goes ONLY on stdin through `--config -`, so
+/// the secret never appears in `argv`.
+fn call_remote_https(
+    url: &str,
+    auth: &remotes::ResolvedAuth,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let url = remotes::validate_url(url).map_err(|e| format!("the url is invalid: {e}"))?;
+    let body = json!({ "method": method, "params": params }).to_string();
+    let config = match auth {
+        remotes::ResolvedAuth::None => None,
+        remotes::ResolvedAuth::Bearer(token) => {
+            Some(format!("header = \"Authorization: Bearer {token}\"\n"))
+        }
+        remotes::ResolvedAuth::Basic { user, password } => {
+            let b64 = base64_encode(format!("{user}:{password}").as_bytes());
+            Some(format!("header = \"Authorization: Basic {b64}\"\n"))
+        }
+    };
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS")
+        .arg("--connect-timeout")
+        .arg("5")
+        .arg("--max-time")
+        .arg("30")
+        .arg("-i")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("--data-raw")
+        .arg(&body);
+    if config.is_some() {
+        cmd.arg("--config").arg("-");
+    }
+    cmd.arg(&url);
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "https remotes require curl, which was not found on PATH".to_owned()
+            } else {
+                format!("cannot run curl: {e}")
+            }
+        })?;
+    if let Some(config) = config {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(config.as_bytes())
+                .map_err(|e| format!("cannot pass the header to curl: {e}"))?;
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("curl failed: {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    parse_response(stdout.as_bytes())
+}
+
+/// Base64 (standard alphabet, with `=` padding) over `input`, from the
+/// standard library only.
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6 & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Split `url` into the authority (as written, for the `Host` header), the
 /// host, the port (default 80) and the path prefix (trailing `/` trimmed).
-/// Bracketed IPv6 hosts (`[::1]:8080`) are supported.
+/// Bracketed IPv6 hosts (`[::1]:8080`) are supported; the authority is
+/// validated by `remotes::validate_authority`.
 fn parse_url(url: &str) -> Result<(String, String, String, String), String> {
-    if url.starts_with("https://") {
-        return Err(
-            "https:// is not supported directly by the built-in client; connect over Tailscale, \
-             an SSH tunnel, or a local reverse proxy using http://"
-                .to_owned(),
-        );
-    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| "the url must start with http://".to_owned())?;
@@ -437,24 +635,9 @@ fn parse_url(url: &str) -> Result<(String, String, String, String), String> {
     if authority.is_empty() {
         return Err("the url must name a host".to_owned());
     }
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (h, p) = inner
-            .split_once(']')
-            .ok_or_else(|| "the url has an unterminated [ipv6] host".to_owned())?;
-        let port = p
-            .strip_prefix(':')
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| "80".to_owned());
-        (h.to_owned(), port)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-                (h.to_owned(), p.to_owned())
-            }
-            _ => (authority.to_owned(), "80".to_owned()),
-        }
-    };
+    remotes::validate_authority(authority)
+        .map_err(|e| format!("the url has an invalid authority: {e}"))?;
+    let (host, port) = remotes::split_authority(authority);
     if host.is_empty() {
         return Err("the url must name a host".to_owned());
     }

@@ -205,12 +205,152 @@ fn unknown_method_wrong_path_get_and_bad_json() {
 }
 
 #[test]
-fn call_remote_refuses_https_with_a_tunnel_hint() {
+fn an_oversized_header_line_is_413() {
+    let r = Rig::new();
+    let padding = "a".repeat(9 * 1024);
+    let resp = raw_request(
+        r.addr,
+        &format!("POST /api/v1/call HTTP/1.1\r\nHost: localhost\r\nX-Big: {padding}\r\n\r\n"),
+    );
+    assert_eq!(status_of(&resp), 413);
+}
+
+#[test]
+fn conflicting_content_length_headers_are_400() {
+    let r = Rig::new();
+    let body = r#"{"method":"ping","params":{}}"#;
+    let resp = raw_request(
+        r.addr,
+        &format!(
+            "POST /api/v1/call HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(status_of(&resp), 400);
+}
+
+#[test]
+fn an_empty_server_token_refuses_every_request() {
+    let dir = tempdir().unwrap();
+    let registry = dir.path().join("projects.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        remote_api::serve_http(listener, registry, String::new(), Duration::from_secs(10));
+    });
+    let resp = post_call(addr, Some("anything"), r#"{"method":"ping","params":{}}"#);
+    assert_eq!(status_of(&resp), 401);
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+}
+
+#[test]
+fn call_remote_rejects_a_crlf_bearer_token() {
+    let err = remote_api::call_remote(
+        "http://127.0.0.1:1",
+        "tok\r\nX-Injected: 1",
+        "ping",
+        json!({}),
+    )
+    .unwrap_err();
+    assert!(err.contains("control character"), "{err}");
+}
+
+/// A mock server: accepts one connection, reads the full request
+/// (headers and the declared body, so the close does not RST), answers
+/// with a fixed 200 body, and returns the captured request text.
+fn mock_server_once() -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if stream.read(&mut byte).unwrap() == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header_end = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("the end of the headers")
+            + 4;
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let len = headers
+            .lines()
+            .filter_map(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .next()
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        let request = String::from_utf8_lossy(&buf).into_owned();
+        let answer = r#"{"ok":true,"version":"mock"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        request
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn basic_auth_sends_a_base64_authorization_header() {
+    let (url, handle) = mock_server_once();
+    let auth = fabricate_core::remotes::ResolvedAuth::Basic {
+        user: "alice".to_owned(),
+        password: "s3cr3t".to_owned(),
+    };
+    let v = remote_api::call_remote_with_auth(&url, &auth, "ping", json!({})).unwrap();
+    assert_eq!(v["ok"], true);
+    let request = handle.join().unwrap();
+    // base64("alice:s3cr3t")
+    assert!(
+        request.contains("Authorization: Basic YWxpY2U6czNjcjN0"),
+        "{request}"
+    );
+}
+
+#[test]
+fn none_auth_omits_the_authorization_header() {
+    let (url, handle) = mock_server_once();
+    let v = remote_api::call_remote_with_auth(
+        &url,
+        &fabricate_core::remotes::ResolvedAuth::None,
+        "ping",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(v["ok"], true);
+    let request = handle.join().unwrap();
+    assert!(!request.contains("Authorization"), "{request}");
+}
+
+#[test]
+fn https_is_routed_through_curl() {
+    // A plain TCP listener speaks no TLS: curl must run and fail (or
+    // report itself missing) — never the old tunnel refusal.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
     let err =
-        remote_api::call_remote("https://remote.example", "tok", "ping", json!({})).unwrap_err();
-    assert!(err.contains("Tailscale"), "{err}");
-    assert!(err.contains("SSH tunnel"), "{err}");
-    assert!(err.contains("reverse proxy"), "{err}");
+        remote_api::call_remote(&format!("https://{addr}"), "tok", "ping", json!({})).unwrap_err();
+    assert!(!err.contains("Tailscale"), "{err}");
+    assert!(err.contains("curl"), "the error names curl: {err}");
+    acceptor.join().unwrap();
 }
 
 #[test]

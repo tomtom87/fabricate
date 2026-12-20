@@ -560,15 +560,33 @@ pub fn onboard_repo(
     }))
 }
 
-/// One listed remote as JSON: the name, URL and `token_env` (the variable
-/// name, never the value) plus `token_set`, whether that variable is
-/// currently set and non-empty.
+/// Whether the environment variables a remote needs are currently set
+/// and non-empty: always true for `auth_mode none`, `token_env` for
+/// `bearer`, and both `token_env` and `basic_user_env` for `basic`.
+fn entry_token_set(r: &crate::remotes::RemoteEntry) -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    match r.auth_mode {
+        crate::remotes::AuthMode::None => true,
+        crate::remotes::AuthMode::Bearer => set(&r.token_env),
+        crate::remotes::AuthMode::Basic => {
+            set(&r.token_env) && r.basic_user_env.as_deref().is_some_and(set)
+        }
+    }
+}
+
+/// One listed remote as JSON: the name, URL, auth mode and the variable
+/// names (never the values) plus `token_set`, whether the variables the
+/// mode needs are currently set and non-empty, and `private_route`,
+/// whether the URL stays on the operator's own network.
 fn remote_entry_json(r: &crate::remotes::RemoteEntry) -> Value {
     json!({
         "name": r.name,
         "url": r.url,
+        "auth_mode": r.auth_mode,
         "token_env": r.token_env,
-        "token_set": std::env::var(&r.token_env).is_ok_and(|v| !v.is_empty()),
+        "basic_user_env": r.basic_user_env,
+        "token_set": entry_token_set(r),
+        "private_route": crate::remotes::is_private_url(&r.url),
     })
 }
 
@@ -583,16 +601,45 @@ pub fn list_remotes(registry: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Wraps `remotes::add_remote`: add a remote to `remotes.toml` beside the
-/// registry and return the added entry with the full list.
+/// Wraps `remotes::add_remote`: add a bearer-auth remote to
+/// `remotes.toml` beside the registry and return the added entry with
+/// the full list.
 pub fn add_remote(
     registry: &Path,
     name: &str,
     url: &str,
     token_env: &str,
 ) -> Result<Value, String> {
+    add_remote_with_auth(
+        registry,
+        name,
+        url,
+        crate::remotes::AuthMode::Bearer,
+        token_env,
+        None,
+    )
+}
+
+/// Wraps `remotes::add_remote_with_auth`: add a remote with an explicit
+/// auth mode to `remotes.toml` beside the registry and return the added
+/// entry with the full list.
+pub fn add_remote_with_auth(
+    registry: &Path,
+    name: &str,
+    url: &str,
+    auth_mode: crate::remotes::AuthMode,
+    token_env: &str,
+    basic_user_env: Option<&str>,
+) -> Result<Value, String> {
     let path = crate::remotes::remotes_path_for_registry(registry);
-    let entry = crate::remotes::add_remote(&path, name, url, token_env)?;
+    let entry = crate::remotes::add_remote_with_auth(
+        &path,
+        name,
+        url,
+        auth_mode,
+        token_env,
+        basic_user_env,
+    )?;
     let remotes = crate::remotes::list_remotes(&path)?;
     Ok(json!({
         "added": remote_entry_json(&entry),
@@ -612,14 +659,15 @@ pub fn remove_remote(registry: &Path, name: &str) -> Result<Value, String> {
     }))
 }
 
-/// Wraps `remotes::get_remote` + `remotes::resolve_token` +
-/// `remote_api::call_remote`: ping the named remote and report its
-/// version. The token is read from the environment and never returned.
+/// Wraps `remotes::get_remote` + `remotes::resolve_auth` +
+/// `remote_api::call_remote_with_auth`: ping the named remote and
+/// report its version. The credentials are read from the environment
+/// and never returned.
 pub fn test_remote(registry: &Path, name: &str) -> Result<Value, String> {
     let path = crate::remotes::remotes_path_for_registry(registry);
     let entry = crate::remotes::get_remote(&path, name)?;
-    let token = crate::remotes::resolve_token(&entry)?;
-    let ping = crate::remote_api::call_remote(&entry.url, &token, "ping", json!({}))?;
+    let auth = crate::remotes::resolve_auth(&entry)?;
+    let ping = crate::remote_api::call_remote_with_auth(&entry.url, &auth, "ping", json!({}))?;
     Ok(json!({
         "ok": true,
         "name": entry.name,
@@ -628,9 +676,10 @@ pub fn test_remote(registry: &Path, name: &str) -> Result<Value, String> {
     }))
 }
 
-/// Wraps `remotes::get_remote` + `remotes::resolve_token` +
-/// `remote_api::call_remote`: call one method on the named remote with
-/// `params`. The token is read from the environment and never returned.
+/// Wraps `remotes::get_remote` + `remotes::resolve_auth` +
+/// `remote_api::call_remote_with_auth`: call one method on the named
+/// remote with `params`. The credentials are read from the environment
+/// and never returned.
 pub fn remote_call(
     registry: &Path,
     remote: &str,
@@ -639,6 +688,44 @@ pub fn remote_call(
 ) -> Result<Value, String> {
     let path = crate::remotes::remotes_path_for_registry(registry);
     let entry = crate::remotes::get_remote(&path, remote)?;
-    let token = crate::remotes::resolve_token(&entry)?;
-    crate::remote_api::call_remote(&entry.url, &token, method, params)
+    let auth = crate::remotes::resolve_auth(&entry)?;
+    crate::remote_api::call_remote_with_auth(&entry.url, &auth, method, params)
+}
+
+/// Test a remote that is not registered yet: validate the URL and the
+/// credential variable names, resolve the credentials from the
+/// environment, ping the URL, and report its version. Nothing is
+/// written to `remotes.toml`.
+pub fn test_remote_draft(
+    url: &str,
+    auth_mode: crate::remotes::AuthMode,
+    token_env: &str,
+    basic_user_env: Option<&str>,
+) -> Result<Value, String> {
+    let url = crate::remotes::validate_url(url).map_err(|e| format!("invalid url: {e}"))?;
+    if auth_mode != crate::remotes::AuthMode::None {
+        crate::remotes::validate_token_env(token_env)
+            .map_err(|e| format!("invalid token_env: {e}"))?;
+    }
+    if auth_mode == crate::remotes::AuthMode::Basic {
+        let user_env =
+            basic_user_env.ok_or_else(|| "auth_mode basic requires a basic_user_env".to_owned())?;
+        crate::remotes::validate_token_env(user_env)
+            .map_err(|e| format!("invalid basic_user_env: {e}"))?;
+    }
+    let entry = crate::remotes::RemoteEntry {
+        name: "draft".to_owned(),
+        url: url.clone(),
+        token_env: token_env.to_owned(),
+        auth_mode,
+        basic_user_env: basic_user_env.map(str::to_owned),
+    };
+    let auth = crate::remotes::resolve_auth(&entry)?;
+    let ping = crate::remote_api::call_remote_with_auth(&url, &auth, "ping", json!({}))?;
+    Ok(json!({
+        "ok": true,
+        "url": url,
+        "version": ping["version"],
+        "private_route": crate::remotes::is_private_url(&url),
+    }))
 }
