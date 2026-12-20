@@ -1,0 +1,23 @@
+class Fabricate < Formula
+  desc "Agent factory: daemons, gates, and a desktop control room for software production"
+  homepage "https://github.com/tomtom87/fabricate"
+  version "{{VERSION}}"
+  license "MIT"
+  on_macos do
+    on_arm do
+      url "{{URL_ARM64}}"
+      sha256 "{{SHA256_ARM64}}"
+    end
+    on_intel do
+      url "{{URL_X86_64}}"
+      sha256 "{{SHA256_X86_64}}"
+    end
+  end
+  def install
+    bin.install "fabricated"
+    bin.install "fabricate-watchdog"
+  end
+  test do
+    assert_match "fabricated", shell_output("#{bin}/fabricated --help")
+  end
+end

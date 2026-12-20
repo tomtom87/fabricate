@@ -638,8 +638,13 @@ Still open:
 ### Distribution target (confirmed by Tom, 2026-12-13)
 
 How Fabricate is to be installed once the repository is public and a release
-is cut. This is a target, not something built: nothing here is published, and
-making the repository public is still open decision 1.
+is cut. The packaging config and scripts for these channels were prepared in s49
+(see [packaging.md](packaging.md)): Tauri `.deb`/`.rpm`/`.AppImage` bundle
+config, the headless Linux `install.sh`, the release tarball builder, the
+Homebrew formula template, `cargo-binstall` metadata, and a standalone
+`fabricate-watchdog` binary. They are ready for when Tom decides to
+publish. The repository remains private and nothing is tagged, released or
+published; making the repository public is still open decision 1.
 
 | Platform | Channel |
 |---|---|
