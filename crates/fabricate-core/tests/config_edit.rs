@@ -312,3 +312,53 @@ fn a_missing_file_is_an_error() {
     let e = config_edit::set_config(&path, "factory.name", &json!("x"), false).unwrap_err();
     assert!(e.contains("cannot read config"), "{e}");
 }
+
+#[test]
+fn form_fields_carry_distinct_lane_labels_and_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fabricate.toml");
+    write(
+        &path,
+        "[factory]\nname = \"demo\"\nstate_root = \"state\"\n\n\
+         [[lanes]]\nname = \"coder\"\nslots = 2\n\n\
+         [[lanes]]\nname = \"grill\"\nslots = 1\n",
+    );
+    let cfg = Config::load(&path).unwrap();
+    let fields = config_edit::config_form_fields(&cfg);
+    assert!(!fields.is_empty(), "the form has fields");
+
+    // Every field carries a non-empty plain-English description.
+    for f in &fields {
+        assert!(
+            f["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "field {} has no description: {f}",
+            f["key"]
+        );
+    }
+
+    // Every workers.lanes.*.slots field has a distinct, human-readable
+    // label; none is the bare "Lane slots".
+    let slots: Vec<&Value> = fields
+        .iter()
+        .filter(|f| {
+            f["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("workers.lanes.") && k.ends_with(".slots"))
+        })
+        .collect();
+    assert_eq!(slots.len(), 2, "one slots field per lane");
+    let mut labels: Vec<&str> = slots
+        .iter()
+        .map(|f| f["label"].as_str().unwrap_or(""))
+        .collect();
+    for label in &labels {
+        assert_ne!(*label, "Lane slots", "a bare lane label survived: {label}");
+    }
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(
+        labels.len(),
+        slots.len(),
+        "lane labels are distinct: {labels:?}"
+    );
+}

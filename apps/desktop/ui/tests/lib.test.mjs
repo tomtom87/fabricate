@@ -40,6 +40,10 @@ import {
   configFormModel,
   configFieldValue,
   configFormChanges,
+  isPrivateHostUrl,
+  remoteDraftWarning,
+  validateRemoteDraft,
+  networkProbeModel,
 } from "../lib.js";
 
 const fixture = (name) =>
@@ -565,6 +569,79 @@ test("probeModel: null input gives safe defaults, never a crash", () => {
   assert.equal(byLabel.get("Disk"), "—");
   assert.equal(byLabel.get("GPU"), "0 / not detected");
   assert.equal(byLabel.get("Local model"), "—");
+  assert.equal(byLabel.get("LAN interfaces"), "—");
+  assert.deepEqual(m.lan, []);
+  assert.equal(m.lanQuickFill, "");
+});
+
+test("probeModel: hardware.lan fills the LAN row and lanQuickFill", () => {
+  const lan = [
+    { name: "eth0", ip: "192.168.1.42", prefix_len: 24, network_cidr: "192.168.1.0/24" },
+    { name: "tailscale0", ip: "100.64.0.5", prefix_len: 32, network_cidr: "100.64.0.5/32" },
+  ];
+  const m = probeModel({ ...probe, hardware: { ...probe.hardware, lan } });
+  const byLabel = new Map(m.rows.map((r) => [r.label, r.value]));
+  assert.equal(
+    byLabel.get("LAN interfaces"),
+    "eth0 192.168.1.42/24 (network 192.168.1.0/24), tailscale0 100.64.0.5/32 (network 100.64.0.5/32)",
+  );
+  assert.deepEqual(m.lan, lan);
+  assert.equal(m.lanQuickFill, "192.168.1.0/24, 100.64.0.5/32");
+});
+
+test("probeModel: machine.lan is the fallback and non-objects are dropped", () => {
+  const m = probeModel({
+    hardware: {},
+    machine: {
+      lan: [
+        null,
+        "nope",
+        { name: "wlan0", ip: "10.0.0.9", prefix_len: 8, network_cidr: "10.0.0.0/8" },
+      ],
+    },
+  });
+  const byLabel = new Map(m.rows.map((r) => [r.label, r.value]));
+  assert.equal(byLabel.get("LAN interfaces"), "wlan0 10.0.0.9/8 (network 10.0.0.0/8)");
+  assert.equal(m.lan.length, 1);
+  assert.equal(m.lanQuickFill, "10.0.0.0/8");
+});
+
+test("networkProbeModel: reachable services, LAN interfaces and counts", () => {
+  const m = networkProbeModel({
+    targets_spec: "192.168.1.0/24",
+    hosts_scanned: 254,
+    ports_probed: 254,
+    lan_interfaces: [
+      { name: "eth0", ip: "192.168.1.42", prefix_len: 24, network_cidr: "192.168.1.0/24" },
+    ],
+    reachable: [
+      { host: "192.168.1.10", port: 7742, service: "fabricate" },
+      { host: "192.168.1.11", port: 7742, service: "fabricate" },
+    ],
+    note: "254 hosts scanned",
+  });
+  assert.equal(m.hostsScanned, 254);
+  assert.equal(m.portsProbed, 254);
+  assert.deepEqual(m.reachable, [
+    { host: "192.168.1.10", port: 7742, service: "fabricate" },
+    { host: "192.168.1.11", port: 7742, service: "fabricate" },
+  ]);
+  assert.equal(m.lanInterfaces.length, 1);
+  assert.equal(m.lanInterfaces[0].name, "eth0");
+  assert.equal(m.note, "254 hosts scanned");
+});
+
+test("networkProbeModel: null and partial input give safe defaults", () => {
+  assert.deepEqual(networkProbeModel(null), {
+    hostsScanned: 0,
+    portsProbed: 0,
+    reachable: [],
+    lanInterfaces: [],
+    note: "",
+  });
+  const m = networkProbeModel({ reachable: [null, { host: "1.2.3.4", port: "7742", service: "" }] });
+  assert.deepEqual(m.reachable, [{ host: "1.2.3.4", port: 7742, service: "" }]);
+  assert.equal(m.note, "");
 });
 
 const checkResult = {
@@ -977,6 +1054,62 @@ test("configFormModel: missing or non-array fields give no sections", () => {
   assert.deepEqual(configFormModel({ fields: "nope" }), []);
 });
 
+test("configFormModel: preserves descriptions and distinct worker lane labels", () => {
+  const fields = [
+    {
+      key: "factory.name",
+      section: "factory",
+      label: "Factory name",
+      type: "string",
+      value: "alpha-factory",
+      editable: true,
+      options: null,
+      description: "Display name of this factory, shown in the UI and in reports.",
+    },
+    {
+      key: "workers.lanes.coder.slots",
+      section: "workers",
+      label: "Coder workers",
+      type: "number",
+      value: 2,
+      editable: true,
+      options: null,
+      description: "Maximum concurrent jobs for the Coder lane (0 pauses this lane).",
+    },
+    {
+      key: "workers.lanes.grill.slots",
+      section: "workers",
+      label: "Grill (plan review) workers",
+      type: "number",
+      value: 1,
+      editable: true,
+      options: null,
+      description: "Maximum concurrent jobs for the Grill (plan review) lane (0 pauses this lane).",
+    },
+    {
+      key: "webhook.path",
+      section: "webhook",
+      label: "Webhook path",
+      type: "string",
+      value: "/hook",
+      editable: true,
+      options: null,
+    },
+  ];
+  const all = configFormModel({ fields }).flatMap((s) => s.fields);
+  assert.equal(
+    all[0].description,
+    "Display name of this factory, shown in the UI and in reports.",
+  );
+  // A missing description becomes the empty string.
+  assert.equal(all[3].description, "");
+  const laneLabels = all
+    .filter((f) => f.key.startsWith("workers.lanes."))
+    .map((f) => f.label);
+  assert.deepEqual(laneLabels, ["Coder workers", "Grill (plan review) workers"]);
+  assert.notEqual(laneLabels[0], laneLabels[1]);
+});
+
 test("configFieldValue: type-aware conversion", () => {
   assert.equal(configFieldValue({ type: "boolean" }, true), true);
   assert.equal(configFieldValue({ type: "boolean" }, false), false);
@@ -1044,32 +1177,170 @@ test("addRemoteModal: the documented fields and their validation", () => {
     [
       ["name", "text", true],
       ["url", "text", true],
-      ["token_env", "text", true],
+      ["auth_mode", "select", false],
+      ["token_env", "text", false],
+      ["basic_user_env", "text", false],
     ],
   );
-  assert.equal(m.fields[0].placeholder, "staging");
-  assert.equal(m.fields[1].placeholder, "http://100.x.y.z:7742");
-  assert.equal(m.fields[2].label, "Token env var");
-  assert.equal(m.fields[2].placeholder, "FABRICATE_REMOTE_TOKEN");
+  assert.equal(m.fields[0].placeholder, "gpu-box");
+  assert.equal(m.fields[1].label, "Daemon URL");
+  assert.equal(m.fields[2].value, "bearer");
+  assert.equal(m.fields[3].label, "Token / password env var");
+  assert.equal(m.fields[3].placeholder, "FABRICATE_REMOTE_TOKEN");
+  assert.equal(m.fields[4].label, "Basic username env var");
+  assert.equal(m.fields[4].placeholder, "FABRICATE_REMOTE_USER");
 
-  const bad = validateModal(m, { name: "   ", url: "", token_env: "" });
+  // Only name and url are generically required; the env vars are
+  // required per auth mode by validateRemoteDraft.
+  const bad = validateModal(m, { name: "   ", url: "", auth_mode: "bearer" });
   assert.equal(bad.ok, false);
   assert.deepEqual(bad.errors, {
     name: "Name is required",
-    url: "URL is required",
-    token_env: "Token env var is required",
+    url: "Daemon URL is required",
   });
   const good = validateModal(m, {
-    name: " staging ",
+    name: " gpu-box ",
     url: "http://100.1.2.3:7742",
+    auth_mode: "bearer",
     token_env: "FABRICATE_REMOTE_TOKEN",
   });
   assert.equal(good.ok, true);
   assert.deepEqual(good.values, {
-    name: "staging",
+    name: "gpu-box",
     url: "http://100.1.2.3:7742",
+    auth_mode: "bearer",
     token_env: "FABRICATE_REMOTE_TOKEN",
+    basic_user_env: "",
   });
+});
+
+test("addRemoteModal: every field carries a plain-English hint", () => {
+  const m = addRemoteModal();
+  for (const f of m.fields) {
+    assert.ok(f.hint.length > 10, `field ${f.name} has a plain-English hint`);
+  }
+  assert.deepEqual(
+    m.fields.find((f) => f.name === "auth_mode").options,
+    [
+      { value: "bearer", label: "Bearer token (recommended)" },
+      { value: "basic", label: "HTTP Basic (public route / reverse proxy)" },
+      { value: "none", label: "None (trusted private network only)" },
+    ],
+  );
+});
+
+test("gui_test_remote_draft is a local-only command", () => {
+  assert.ok(LOCAL_ONLY_COMMANDS.has("gui_test_remote_draft"));
+  assert.deepEqual(routeCommand("staging", "gui_test_remote_draft", { url: "u" }), {
+    cmd: "gui_test_remote_draft",
+    args: { url: "u" },
+  });
+});
+
+test("isPrivateHostUrl: private hosts are true, public hosts are false", () => {
+  assert.equal(isPrivateHostUrl("http://localhost:7742"), true);
+  assert.equal(isPrivateHostUrl("http://127.0.0.1:7742"), true);
+  assert.equal(isPrivateHostUrl("http://10.0.0.5"), true);
+  assert.equal(isPrivateHostUrl("http://192.168.1.42/"), true);
+  assert.equal(isPrivateHostUrl("http://172.16.0.1"), true);
+  assert.equal(isPrivateHostUrl("http://172.31.255.254"), true);
+  assert.equal(isPrivateHostUrl("http://100.64.0.10"), true);
+  assert.equal(isPrivateHostUrl("http://100.127.9.9"), true);
+  assert.equal(isPrivateHostUrl("http://[::1]:7742"), true);
+  assert.equal(isPrivateHostUrl("http://gpu-box.local"), true);
+  assert.equal(isPrivateHostUrl("http://gpu-box.ts.net:7742"), true);
+  assert.equal(isPrivateHostUrl("https://fabricate.example.com"), false);
+  assert.equal(isPrivateHostUrl("http://172.15.0.1"), false);
+  assert.equal(isPrivateHostUrl("http://172.32.0.1"), false);
+  assert.equal(isPrivateHostUrl("http://100.63.0.1"), false);
+  assert.equal(isPrivateHostUrl("http://100.128.0.1"), false);
+  assert.equal(isPrivateHostUrl("http://8.8.8.8"), false);
+  assert.equal(isPrivateHostUrl("not a url"), false);
+  assert.equal(isPrivateHostUrl(""), false);
+  assert.equal(isPrivateHostUrl(null), false);
+});
+
+test("remoteDraftWarning: warns on http:// plus public host only", () => {
+  const bearer = remoteDraftWarning({
+    url: "http://fabricate.example.com",
+    auth_mode: "bearer",
+  });
+  assert.ok(bearer.includes("unencrypted"), bearer);
+  assert.ok(bearer.includes("https://"), bearer);
+  const none = remoteDraftWarning({
+    url: "http://fabricate.example.com",
+    auth_mode: "none",
+  });
+  assert.ok(none.includes("no TLS"), none);
+  assert.ok(none.includes("no authentication"), none);
+  // https:// is silent even with no auth.
+  assert.equal(remoteDraftWarning({ url: "https://fabricate.example.com", auth_mode: "none" }), "");
+  // Private Tailscale and LAN hosts are silent.
+  assert.equal(remoteDraftWarning({ url: "http://100.64.0.5:7742", auth_mode: "none" }), "");
+  assert.equal(remoteDraftWarning({ url: "http://192.168.1.10:7742", auth_mode: "bearer" }), "");
+  assert.equal(remoteDraftWarning({ url: "http://localhost:7742", auth_mode: "none" }), "");
+  // Not http at all.
+  assert.equal(remoteDraftWarning({ url: "ftp://fabricate.example.com", auth_mode: "none" }), "");
+  assert.equal(remoteDraftWarning({}), "");
+});
+
+test("validateRemoteDraft: per-auth-mode requirements", () => {
+  const bearer = validateRemoteDraft({
+    name: "box",
+    url: "http://10.0.0.5:7742",
+    auth_mode: "bearer",
+    token_env: "",
+    basic_user_env: "",
+  });
+  assert.equal(bearer.ok, false);
+  assert.deepEqual(bearer.errors, { token_env: "Token / password env var is required" });
+
+  const basic = validateRemoteDraft({
+    name: "box",
+    url: "https://fabricate.example.com",
+    auth_mode: "basic",
+    token_env: "FABRICATE_REMOTE_TOKEN",
+    basic_user_env: "",
+  });
+  assert.equal(basic.ok, false);
+  assert.deepEqual(basic.errors, { basic_user_env: "Basic username env var is required" });
+
+  const none = validateRemoteDraft({
+    name: "box",
+    url: "http://192.168.1.5:7742",
+    auth_mode: "none",
+    token_env: "",
+    basic_user_env: "",
+  });
+  assert.equal(none.ok, true);
+  assert.deepEqual(none.errors, {});
+
+  const good = validateRemoteDraft({
+    name: " box ",
+    url: "  http://10.0.0.5:7742 ",
+    auth_mode: "basic",
+    token_env: "T",
+    basic_user_env: "U",
+  });
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.values, {
+    name: "box",
+    url: "http://10.0.0.5:7742",
+    auth_mode: "basic",
+    token_env: "T",
+    basic_user_env: "U",
+  });
+
+  const badUrl = validateRemoteDraft({ name: "box", url: "ftp://x", auth_mode: "none" });
+  assert.equal(badUrl.ok, false);
+  assert.equal(badUrl.errors.url, "Daemon URL must start with http:// or https://");
+
+  const noName = validateRemoteDraft({ name: "  ", url: "http://10.0.0.5:7742", auth_mode: "none" });
+  assert.deepEqual(noName.errors, { name: "Name is required" });
+
+  // A missing auth_mode defaults to bearer, which requires a token env.
+  const noMode = validateRemoteDraft({ name: "box", url: "http://10.0.0.5:7742" });
+  assert.deepEqual(noMode.errors, { token_env: "Token / password env var is required" });
 });
 
 test("remoteHostModel: local default with no remotes", () => {

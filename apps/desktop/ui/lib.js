@@ -452,6 +452,29 @@ export function probeModel(result) {
   const tier = r.tier && typeof r.tier === "object" ? r.tier : {};
   const machine = r.machine && typeof r.machine === "object" ? r.machine : {};
   const tools = Array.isArray(r.tools) ? r.tools : [];
+  const lanRaw = Array.isArray(hw.lan)
+    ? hw.lan
+    : Array.isArray(machine.lan)
+      ? machine.lan
+      : [];
+  const lan = lanRaw.filter((i) => i && typeof i === "object");
+  const lanText = (i) => {
+    const name = typeof i.name === "string" ? i.name : "";
+    const ip = typeof i.ip === "string" ? i.ip : "";
+    const prefix = typeof i.prefix_len === "number" ? `/${i.prefix_len}` : "";
+    const net =
+      typeof i.network_cidr === "string" && i.network_cidr !== ""
+        ? ` (network ${i.network_cidr})`
+        : "";
+    return `${name} ${ip}${prefix}${net}`.trim();
+  };
+  const lanQuickFill = [
+    ...new Set(
+      lan
+        .map((i) => (typeof i.network_cidr === "string" ? i.network_cidr : ""))
+        .filter((c) => c !== ""),
+    ),
+  ].join(", ");
 
   const text = (v) =>
     v === null || v === undefined || v === "" ? "—" : String(v);
@@ -480,6 +503,10 @@ export function probeModel(result) {
       { label: "Git", value: text(machine.git_version) },
       { label: "Filesystem", value: text(machine.fs_type) },
       { label: "Backend", value: text(machine.backend) },
+      {
+        label: "LAN interfaces",
+        value: lan.length === 0 ? "—" : lan.map(lanText).join(", "),
+      },
     ],
     tools: tools.map((t) => ({
       name: t && typeof t.name === "string" ? t.name : "",
@@ -489,6 +516,41 @@ export function probeModel(result) {
     warnings: Array.isArray(tier.warnings)
       ? tier.warnings.filter((w) => typeof w === "string")
       : [],
+    lan,
+    lanQuickFill,
+  };
+}
+
+/**
+ * The Wizard network probe of one gui_probe_network result
+ * ({targets_spec, hosts_scanned, ports_probed, lan_interfaces[],
+ * reachable[], note}): the scan counts, the reachable services, the
+ * detected LAN interfaces and the note ("" when absent).
+ */
+export function networkProbeModel(result) {
+  const r = result && typeof result === "object" ? result : {};
+  const reachableRaw = Array.isArray(r.reachable) ? r.reachable : [];
+  const lanRaw = Array.isArray(r.lan_interfaces) ? r.lan_interfaces : [];
+  return {
+    hostsScanned: num(r.hosts_scanned),
+    portsProbed: num(r.ports_probed),
+    reachable: reachableRaw
+      .filter((x) => x && typeof x === "object")
+      .map((x) => {
+        const port =
+          typeof x.port === "number"
+            ? x.port
+            : typeof x.port === "string" && x.port !== ""
+              ? Number(x.port)
+              : null;
+        return {
+          host: typeof x.host === "string" ? x.host : "",
+          port: port !== null && Number.isFinite(port) ? port : null,
+          service: typeof x.service === "string" ? x.service : "",
+        };
+      }),
+    lanInterfaces: lanRaw.filter((i) => i && typeof i === "object"),
+    note: typeof r.note === "string" ? r.note : "",
   };
 }
 
@@ -740,24 +802,159 @@ export function addRemoteModal() {
         label: "Name",
         type: "text",
         required: true,
-        placeholder: "staging",
+        placeholder: "gpu-box",
+        hint: "Short nickname shown in the top-bar host switcher.",
       },
       {
         name: "url",
-        label: "URL",
+        label: "Daemon URL",
         type: "text",
         required: true,
-        placeholder: "http://100.x.y.z:7742",
+        placeholder: "http://100.x.y.z:7742 or https://fabricate.example.com",
+        hint: "Use http:// over Tailscale/LAN/SSH tunnel, or https:// for a public route.",
+      },
+      {
+        name: "auth_mode",
+        label: "Authentication",
+        type: "select",
+        value: "bearer",
+        options: [
+          { value: "bearer", label: "Bearer token (recommended)" },
+          { value: "basic", label: "HTTP Basic (public route / reverse proxy)" },
+          { value: "none", label: "None (trusted private network only)" },
+        ],
+        hint: "How this desktop app authenticates to the remote daemon or reverse proxy.",
       },
       {
         name: "token_env",
-        label: "Token env var",
+        label: "Token / password env var",
         type: "text",
-        required: true,
+        required: false,
         placeholder: "FABRICATE_REMOTE_TOKEN",
+        hint: "Local environment variable NAME holding the shared secret (not the secret itself). Stored by reference only in remotes.toml.",
+      },
+      {
+        name: "basic_user_env",
+        label: "Basic username env var",
+        type: "text",
+        required: false,
+        placeholder: "FABRICATE_REMOTE_USER",
+        hint: "Local environment variable NAME holding the HTTP Basic username (only used when Authentication is Basic).",
       },
     ],
   });
+}
+
+/**
+ * The host part of a URL: scheme, path, port and IPv6 brackets
+ * stripped, lower-cased. Non-strings give "".
+ */
+function urlHost(url) {
+  if (typeof url !== "string") return "";
+  let h = url.trim();
+  const scheme = h.indexOf("://");
+  if (scheme !== -1) h = h.slice(scheme + 3);
+  const slash = h.indexOf("/");
+  if (slash !== -1) h = h.slice(0, slash);
+  if (h.startsWith("[")) {
+    // An IPv6 literal: the port follows the closing bracket.
+    const close = h.indexOf("]");
+    h = close !== -1 ? h.slice(1, close) : h.slice(1);
+  } else {
+    const colon = h.indexOf(":");
+    if (colon !== -1) h = h.slice(0, colon);
+  }
+  return h.toLowerCase();
+}
+
+/**
+ * True when the URL's host is private: localhost, 127.*, 10.*,
+ * 192.168.*, 172.16-31.*, 100.64-127.* (Tailscale CGNAT), ::1,
+ * *.local (mDNS) or *.ts.net (Tailscale). False otherwise, including
+ * for unparseable input.
+ */
+export function isPrivateHostUrl(url) {
+  const host = urlHost(url);
+  if (host === "") return false;
+  if (host === "localhost" || host === "::1") return true;
+  if (host.endsWith(".local") || host.endsWith(".ts.net")) return true;
+  if (
+    host.startsWith("127.") ||
+    host.startsWith("10.") ||
+    host.startsWith("192.168.")
+  ) {
+    return true;
+  }
+  const parts = host.split(".");
+  if (parts.length >= 2) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (a === 172 && Number.isInteger(b) && b >= 16 && b <= 31) return true;
+    if (a === 100 && Number.isInteger(b) && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+/**
+ * A plain-English warning for an Add-remote draft: non-empty when the
+ * URL is plain http:// on a public (non-private) host. With auth mode
+ * "none" it warns the endpoint has no TLS and no authentication;
+ * otherwise it warns the credentials would travel unencrypted. "" for
+ * https:// URLs and for private hosts.
+ */
+export function remoteDraftWarning(values) {
+  const v = values && typeof values === "object" ? values : {};
+  const url = typeof v.url === "string" ? v.url.trim() : "";
+  if (!url.startsWith("http://")) return "";
+  if (isPrivateHostUrl(url)) return "";
+  if (v.auth_mode === "none") {
+    return "This is a public endpoint with no TLS and no authentication — anyone on the network could read traffic or reach the daemon. Use a private network, a tunnel, or https:// with authentication.";
+  }
+  return "This is a public endpoint over plain http:// — your credentials would travel unencrypted. Use https:// for a public route.";
+}
+
+/**
+ * Validate an Add-remote-daemon draft. Name is required; the URL is
+ * required and must start with http:// or https://; token_env is
+ * required for bearer and basic; basic_user_env is required for basic;
+ * none requires neither. Returns {ok, errors, values} with trimmed
+ * values and a default auth_mode of "bearer".
+ */
+export function validateRemoteDraft(values) {
+  const v = values && typeof values === "object" ? values : {};
+  const name = typeof v.name === "string" ? v.name.trim() : "";
+  const url = typeof v.url === "string" ? v.url.trim() : "";
+  const authMode =
+    typeof v.auth_mode === "string" && v.auth_mode !== "" ? v.auth_mode : "bearer";
+  const tokenEnv = typeof v.token_env === "string" ? v.token_env.trim() : "";
+  const basicUserEnv =
+    typeof v.basic_user_env === "string" ? v.basic_user_env.trim() : "";
+
+  const errors = {};
+  if (name === "") errors.name = "Name is required";
+  if (url === "") {
+    errors.url = "Daemon URL is required";
+  } else if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    errors.url = "Daemon URL must start with http:// or https://";
+  }
+  if ((authMode === "bearer" || authMode === "basic") && tokenEnv === "") {
+    errors.token_env = "Token / password env var is required";
+  }
+  if (authMode === "basic" && basicUserEnv === "") {
+    errors.basic_user_env = "Basic username env var is required";
+  }
+
+  return {
+    ok: Object.keys(errors).length === 0,
+    errors,
+    values: {
+      name,
+      url,
+      auth_mode: authMode,
+      token_env: tokenEnv,
+      basic_user_env: basicUserEnv,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -826,6 +1023,7 @@ export const LOCAL_ONLY_COMMANDS = new Set([
   "gui_add_remote",
   "gui_remove_remote",
   "gui_test_remote",
+  "gui_test_remote_draft",
   "gui_remote_call",
   "gui_open_external_url",
   "gui_registry_path",
@@ -1025,10 +1223,11 @@ function humanize(s) {
 /**
  * Group one config view's fields into sections in order of first
  * appearance: [{section, label, fields: [{key, label, type, value,
- * editable, options, inputType}]}]. inputType maps boolean ->
- * "checkbox", number -> "number", enum -> "select", secret_ref ->
- * "badge", anything else -> "text". Missing or non-array fields give
- * no sections.
+ * editable, description, options, inputType}]}]. inputType maps
+ * boolean -> "checkbox", number -> "number", enum -> "select",
+ * secret_ref -> "badge", anything else -> "text". description is the
+ * field's plain-English helper text ("" when absent). Missing or
+ * non-array fields give no sections.
  */
 export function configFormModel(config) {
   const fields = config && Array.isArray(config.fields) ? config.fields : [];
@@ -1051,6 +1250,7 @@ export function configFormModel(config) {
       type,
       value: f.value,
       editable: f.editable === true,
+      description: typeof f.description === "string" ? f.description : "",
       options: Array.isArray(f.options) ? f.options : null,
       inputType: CONFIG_INPUT_TYPE[type] ?? "text",
     });

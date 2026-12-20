@@ -28,6 +28,9 @@ import {
   remoteHostModel,
   routeCommand,
   resetProjectScopedState,
+  remoteDraftWarning,
+  validateRemoteDraft,
+  networkProbeModel,
 } from "./lib.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -48,7 +51,7 @@ const state = {
   plugins: null,
   review: null, // {ticket, kind, brief, shareable, note, result, loaded}
   configEdits: {}, // field key -> raw edited value
-  wizard: { probe: null, onboard: null, onboarded: false, check: null },
+  wizard: { probe: null, onboard: null, onboarded: false, check: null, networkProbe: null },
 };
 
 // ---------------------------------------------------------------------------
@@ -168,6 +171,10 @@ function openModal(input, onSubmit) {
   const overlay = document.getElementById("modal-overlay");
   const fieldsWrap = document.getElementById("modal-fields");
   const errorLine = document.getElementById("modal-error");
+  // Extras appended by a previous flow (the remote-draft warning box
+  // and test row) are removed so other modals stay clean.
+  const form = document.getElementById("modal-form");
+  for (const extra of form.querySelectorAll(".modal-extra")) extra.remove();
   document.getElementById("modal-title").textContent = model.title;
   document.getElementById("modal-submit").textContent = model.submitLabel;
   document.getElementById("modal-cancel").textContent = model.cancelLabel;
@@ -323,14 +330,125 @@ function openAddPluginModal() {
 
 function openAddRemoteModal() {
   openModal(addRemoteModal(), async (v) => {
+    const check = validateRemoteDraft(v);
+    if (!check.ok) {
+      showFieldErrors(check.errors);
+      return Object.values(check.errors)[0];
+    }
+    const { name, url, auth_mode, token_env, basic_user_env } = check.values;
     const res = await call("gui_add_remote", {
-      name: v.name,
-      url: v.url,
-      tokenEnv: v.token_env,
+      name,
+      url,
+      tokenEnv: token_env || "",
+      authMode: auth_mode,
+      // The backend rejects basic_user_env for bearer/none modes.
+      basicUserEnv: auth_mode === "basic" ? basic_user_env || null : null,
     });
     if (res === null) return "Could not add the remote — see the error banner.";
     await loadRemotes();
   });
+  wireRemoteDraftModal();
+}
+
+/**
+ * The Add-remote extras: the live public-endpoint warning, the
+ * auth-mode-dependent field visibility, and the inline
+ * "Test connection" button with its result line. The extras carry the
+ * "modal-extra" class so openModal removes them for other flows.
+ */
+function wireRemoteDraftModal() {
+  if (!modalState) return;
+  const { controls } = modalState;
+  const authSel = controls.get("auth_mode");
+  if (!authSel) return;
+  const tokenField = controls.get("token_env")?.closest("label");
+  const basicField = controls.get("basic_user_env")?.closest("label");
+
+  const warningBox = el("div", {
+    id: "remote-draft-warning",
+    class: "modal-warning modal-extra hidden",
+  });
+  const testBtn = el(
+    "button",
+    { id: "modal-test-remote", class: "btn btn-sm modal-extra", type: "button" },
+    "Test connection",
+  );
+  const resultBox = el("div", {
+    id: "remote-test-result",
+    class: "modal-test-result modal-extra hidden",
+  });
+  const testRow = el("div", { class: "modal-test-row modal-extra" }, testBtn, resultBox);
+
+  const readValues = () => {
+    const out = {};
+    for (const [name, c] of controls) {
+      out[name] = c.type === "checkbox" ? c.checked : c.value;
+    }
+    return out;
+  };
+
+  const updateWarning = () => {
+    const warning = remoteDraftWarning(readValues());
+    warningBox.textContent = warning;
+    warningBox.classList.toggle("hidden", warning === "");
+  };
+
+  const syncAuthFields = () => {
+    const mode = authSel.value;
+    if (basicField) basicField.classList.toggle("hidden", mode !== "basic");
+    if (tokenField) tokenField.classList.toggle("hidden", mode === "none");
+  };
+
+  authSel.addEventListener("change", () => {
+    syncAuthFields();
+    updateWarning();
+  });
+  for (const name of ["url", "token_env", "basic_user_env"]) {
+    const c = controls.get(name);
+    if (!c) continue;
+    c.addEventListener("input", updateWarning);
+    c.addEventListener("change", updateWarning);
+  }
+
+  testBtn.addEventListener("click", async () => {
+    const v = readValues();
+    testBtn.disabled = true;
+    testBtn.textContent = "Testing…";
+    resultBox.classList.add("hidden");
+    try {
+      const res = await call("gui_test_remote_draft", {
+        url: v.url,
+        authMode: v.auth_mode,
+        tokenEnv: v.token_env || null,
+        basicUserEnv: v.auth_mode === "basic" ? v.basic_user_env || null : null,
+      });
+      if (res !== null && res.ok === true) {
+        const version = typeof res.version === "string" ? res.version : "";
+        resultBox.textContent = version
+          ? `Connected — daemon version ${version}`
+          : "Connected";
+        resultBox.className = "modal-test-result modal-extra ok";
+      } else {
+        const banner = document.getElementById("error-text");
+        resultBox.textContent =
+          banner && banner.textContent !== ""
+            ? banner.textContent
+            : "Could not reach the daemon — check the URL and credentials.";
+        resultBox.className = "modal-test-result modal-extra bad";
+      }
+    } finally {
+      testBtn.disabled = false;
+      testBtn.textContent = "Test connection";
+    }
+    resultBox.classList.remove("hidden");
+  });
+
+  syncAuthFields();
+  updateWarning();
+
+  const fieldsWrap = document.getElementById("modal-fields");
+  fieldsWrap.insertAdjacentElement("afterend", warningBox);
+  fieldsWrap.insertAdjacentElement("afterend", testRow);
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,7 +1165,10 @@ function configFieldControl(f) {
     updateConfigButtons();
   };
   if (f.inputType === "checkbox") {
-    const c = el("input", { type: "checkbox", checked: f.value === true });
+    const c = el("input", {
+      type: "checkbox",
+      checked: hasEdit ? edited === true : f.value === true,
+    });
     c.addEventListener("change", () => onEdit(c.checked));
     return c;
   }
@@ -1083,6 +1204,7 @@ function configFieldControl(f) {
         ? ""
         : String(f.value),
   });
+  c.addEventListener("input", () => onEdit(c.value));
   c.addEventListener("change", () => onEdit(c.value));
   return c;
 }
@@ -1092,8 +1214,28 @@ function renderConfigSection(sec) {
   fs.append(el("legend", {}, sec.label));
   for (const f of sec.fields) {
     const row = el("div", { class: "config-field" });
-    row.append(el("span", { class: "config-field-label" }, f.label));
+    const meta = el("div", { class: "config-field-meta" });
+    meta.append(el("span", { class: "config-field-label" }, f.label));
+    if (f.description) {
+      meta.append(
+        el(
+          "span",
+          {
+            class: "help-tip",
+            tabindex: "0",
+            role: "note",
+            "aria-label": f.description,
+            "data-tip": f.description,
+          },
+          "?",
+        ),
+      );
+    }
+    row.append(meta);
     row.append(configFieldControl(f));
+    if (f.description) {
+      row.append(el("div", { class: "config-field-help" }, f.description));
+    }
     fs.append(row);
   }
   return fs;
@@ -1431,8 +1573,107 @@ function renderWizardCheck() {
 }
 
 async function runProbe() {
-  state.wizard.probe = await call("gui_probe_hardware", {});
+  const btn = document.getElementById("wiz-probe-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Probing…";
+  }
+  try {
+    state.wizard.probe = await call("gui_probe_hardware", {});
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Probe hardware";
+    }
+  }
   renderWizardProbe();
+}
+
+async function runNetworkProbe() {
+  const btn = document.getElementById("wiz-net-btn");
+  const targets = document.getElementById("wiz-net-targets").value.trim();
+  const includeLan = document.getElementById("wiz-net-lan").checked;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Probing network…";
+  }
+  try {
+    state.wizard.networkProbe = await call("gui_probe_network", {
+      targets: targets || null,
+      includeLan,
+    });
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Probe network";
+    }
+  }
+  renderNetworkProbe();
+}
+
+function renderNetworkProbe() {
+  const wrap = document.getElementById("wiz-net-results");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  if (!state.wizard.networkProbe) {
+    wrap.append(
+      el(
+        "p",
+        { class: "empty" },
+        "Probe the network to find running daemons on this LAN.",
+      ),
+    );
+    return;
+  }
+  const m = networkProbeModel(state.wizard.networkProbe);
+  wrap.append(
+    el("p", {}, `Scanned ${m.hostsScanned} host(s), ${m.portsProbed} port(s).`),
+  );
+  if (m.lanInterfaces.length > 0) {
+    const lanText = m.lanInterfaces
+      .map((i) => {
+        const name = typeof i.name === "string" ? i.name : "";
+        const ip = typeof i.ip === "string" ? i.ip : "";
+        const prefix = typeof i.prefix_len === "number" ? `/${i.prefix_len}` : "";
+        return `${name} ${ip}${prefix}`.trim();
+      })
+      .join(", ");
+    wrap.append(el("p", { class: "view-sub" }, `Detected LAN interfaces: ${lanText}`));
+  }
+  if (m.note) wrap.append(el("div", { class: "attention" }, m.note));
+  if (m.reachable.length === 0) {
+    wrap.append(el("p", { class: "empty" }, "No reachable services found."));
+  } else {
+    const table = el(
+      "table",
+      {},
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          el("th", {}, "Host"),
+          el("th", {}, "Port"),
+          el("th", {}, "Service"),
+        ),
+      ),
+    );
+    const tbody = el("tbody");
+    for (const r of m.reachable) {
+      tbody.append(
+        el(
+          "tr",
+          {},
+          el("td", {}, r.host),
+          el("td", {}, r.port === null ? "—" : String(r.port)),
+          el("td", {}, r.service),
+        ),
+      );
+    }
+    table.append(tbody);
+    wrap.append(table);
+  }
 }
 
 async function runOnboard(dryRun) {
@@ -1482,6 +1723,49 @@ function renderWizard() {
     ),
   );
   document.getElementById("wiz-probe-btn").addEventListener("click", runProbe);
+
+  main.append(
+    el(
+      "div",
+      { class: "config-section" },
+      el("h3", {}, "2. Network probe"),
+      el(
+        "label",
+        { class: "field" },
+        "Targets",
+        el("textarea", {
+          id: "wiz-net-targets",
+          placeholder: "192.168.1.0/24, 192.168.1.10-20, 100.64.0.5:7742",
+          rows: "3",
+        }),
+      ),
+      el(
+        "label",
+        { class: "field" },
+        el("input", { id: "wiz-net-lan", type: "checkbox" }),
+        "Include detected local LAN subnets",
+      ),
+      el(
+        "div",
+        { class: "actions" },
+        el(
+          "button",
+          { class: "btn", id: "wiz-net-fill-lan", type: "button" },
+          "Fill from detected LAN",
+        ),
+        el("button", { class: "btn", id: "wiz-net-btn", type: "button" }, "Probe network"),
+      ),
+      el("div", { id: "wiz-net-results" }),
+    ),
+  );
+  document.getElementById("wiz-net-fill-lan").addEventListener("click", () => {
+    if (!state.wizard.probe) return;
+    const m = probeModel(state.wizard.probe);
+    if (m.lanQuickFill !== "") {
+      document.getElementById("wiz-net-targets").value = m.lanQuickFill;
+    }
+  });
+  document.getElementById("wiz-net-btn").addEventListener("click", runNetworkProbe);
 
   const form = el(
     "div",
@@ -1533,7 +1817,7 @@ function renderWizard() {
     el(
       "div",
       { class: "config-section" },
-      el("h3", {}, "2. Onboard a repo"),
+      el("h3", {}, "3. Onboard a repo"),
       form,
       el("div", { id: "wiz-onboard" }),
     ),
@@ -1543,7 +1827,7 @@ function renderWizard() {
     el(
       "div",
       { class: "config-section" },
-      el("h3", {}, "3. Readiness check"),
+      el("h3", {}, "4. Readiness check"),
       el(
         "div",
         { class: "actions" },
@@ -1555,6 +1839,7 @@ function renderWizard() {
   document.getElementById("wiz-check-btn").addEventListener("click", runChecks);
 
   renderWizardProbe();
+  renderNetworkProbe();
   renderWizardOnboard();
   renderWizardCheck();
 }

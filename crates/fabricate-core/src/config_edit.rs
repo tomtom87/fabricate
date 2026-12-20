@@ -778,13 +778,44 @@ const STAGES: &[&str] = &[
     "plant-manager",
 ];
 
-/// The form metadata for one `KEYS` base key: its field type, label and,
-/// for `enum` fields, the fixed options.
+/// The form metadata for one `KEYS` base key: its field type, label,
+/// plain-English helper text and, for `enum` fields, the fixed options.
 #[derive(Clone, Copy)]
 struct FieldMeta {
     ty: &'static str,
     label: &'static str,
+    description: &'static str,
     options: Option<&'static [&'static str]>,
+}
+
+/// The human-readable label of a lane name: the known lane names map to
+/// clear words, anything else is humanized — `_` and `-` become spaces
+/// and the first ASCII letter is capitalized.
+fn lane_display_name(name: &str) -> String {
+    match name {
+        "coder" => "Coder".to_owned(),
+        "grill" => "Grill (plan review)".to_owned(),
+        "planner" => "Planner".to_owned(),
+        "plan_writer" | "plan-writer" => "Plan writer".to_owned(),
+        "spec_lint" | "spec-lint" => "Spec lint".to_owned(),
+        "merge" => "Merge".to_owned(),
+        "readiness" => "Readiness".to_owned(),
+        "gate" => "Gate".to_owned(),
+        "wizard" => "Wizard".to_owned(),
+        "issue_source" | "issue-source" => "Issue source".to_owned(),
+        "plant_manager" | "plant-manager" => "Plant manager".to_owned(),
+        "recipe" => "Recipe".to_owned(),
+        other => {
+            let spaced = other.replace(['_', '-'], " ");
+            let mut chars = spaced.chars();
+            let mut out = String::with_capacity(other.len());
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.extend(chars);
+            }
+            out
+        }
+    }
 }
 
 /// The form metadata for a `KEYS` base key. `None` for array-valued keys
@@ -794,241 +825,289 @@ fn field_meta(base_key: &str) -> Option<FieldMeta> {
         "factory.name" => FieldMeta {
             ty: "string",
             label: "Factory name",
+            description: "Display name of this factory, shown in the UI and in reports.",
             options: None,
         },
         "factory.state_root" => FieldMeta {
             ty: "string",
             label: "State root",
+            description: "Directory where the factory keeps its state: inbox, lanes, tickets and the machine profile.",
             options: None,
         },
         "repo.forge" => FieldMeta {
             ty: "enum",
             label: "Forge",
+            description: "The code forge this factory works against. Only GitHub is supported today.",
             options: Some(&["github"]),
         },
         "repo.owner" => FieldMeta {
             ty: "string",
             label: "Repo owner",
+            description: "The GitHub account or organization that owns the repo.",
             options: None,
         },
         "repo.name" => FieldMeta {
             ty: "string",
             label: "Repo name",
+            description: "The name of the GitHub repo the factory codes.",
             options: None,
         },
         "repo.checkout" => FieldMeta {
             ty: "string",
             label: "Repo checkout",
+            description: "Local git clone of the repo the factory reads specs and code from.",
             options: None,
         },
         "paths.worktrees_root" => FieldMeta {
             ty: "string",
             label: "Worktrees root",
+            description: "Root directory where the factory creates one git worktree per ticket.",
             options: None,
         },
         "paths.specs_dir" => FieldMeta {
             ty: "string",
             label: "Specs dir",
+            description: "Directory inside the checkout where accepted specs are saved.",
             options: None,
         },
         "paths.plans_dir" => FieldMeta {
             ty: "string",
             label: "Plans dir",
+            description: "Directory inside the checkout where plans are saved.",
             options: None,
         },
         "workers.lanes.<lane>.slots" => FieldMeta {
             ty: "number",
             label: "Lane slots",
+            description: "Maximum concurrent jobs for this lane (0 pauses the lane).",
             options: None,
         },
         "workers.lanes.<lane>.stage" => FieldMeta {
             ty: "enum",
             label: "Lane stage",
+            description: "Pipeline stage handled by this worker lane.",
             options: Some(STAGES),
         },
         "workers.watchdog.max_active_secs" => FieldMeta {
             ty: "number",
             label: "Max active secs",
+            description: "How long a job may stay active before the watchdog marks it stalled.",
             options: None,
         },
         "workers.watchdog.pending_grace_secs" => FieldMeta {
             ty: "number",
             label: "Pending grace secs",
+            description: "Grace period after a job is claimed before the watchdog marks it pending too long.",
             options: None,
         },
         "coders.coder.max_attempts" => FieldMeta {
             ty: "number",
             label: "Coder max attempts",
+            description: "How many times the coder may retry a ticket before it is escalated.",
             options: None,
         },
         "coders.planner.max_attempts" => FieldMeta {
             ty: "number",
             label: "Planner max attempts",
+            description: "How many times the planner may retry a spec before it is escalated.",
             options: None,
         },
         "coders.plan_writer.max_attempts" => FieldMeta {
             ty: "number",
             label: "Plan writer max attempts",
+            description: "How many times the plan writer may retry a plan before it is escalated.",
             options: None,
         },
         "coders.plan_writer.author" => FieldMeta {
             ty: "string",
             label: "Plan writer author",
+            description: "Author name written into plans the plan writer produces.",
             options: None,
         },
         "coders.grill.reviewer_name" => FieldMeta {
             ty: "string",
             label: "Grill reviewer name",
+            description: "Name of the reviewer that grills the plan before it passes.",
             options: None,
         },
         "coders.grill.max_rounds" => FieldMeta {
             ty: "number",
             label: "Grill max rounds",
+            description: "Maximum grill rounds between planner and reviewer before the plan passes.",
             options: None,
         },
         "coders.grill.max_prompt_tokens" => FieldMeta {
             ty: "number",
             label: "Grill max prompt tokens",
+            description: "Token budget for one grill prompt; longer prompts are refused.",
             options: None,
         },
         "ci.checks.<check>.report" => FieldMeta {
             ty: "string",
             label: "Check report",
+            description: "Path of the report file this check writes, relative to the worktree.",
             options: None,
         },
         "ci.checks.<check>.min_percent" => FieldMeta {
             ty: "number",
             label: "Check min percent",
+            description: "Minimum percent the check report must reach for the gate to pass.",
             options: None,
         },
         "ci.checks.<check>.max_files" => FieldMeta {
             ty: "number",
             label: "Check max files",
+            description: "Maximum number of files this check may touch before the gate fails.",
             options: None,
         },
         "ci.checks.<check>.max_code_files" => FieldMeta {
             ty: "number",
             label: "Check max code files",
+            description: "Maximum number of code files this check may touch before the gate fails.",
             options: None,
         },
         "ci.max_failures" => FieldMeta {
             ty: "number",
             label: "Max failures",
+            description: "How many gate failures a ticket may accumulate before it is escalated.",
             options: None,
         },
         "ci.base" => FieldMeta {
             ty: "string",
             label: "Gate base",
+            description: "The git ref gates compare the ticket's changes against.",
             options: None,
         },
         "ci.readiness.require_ready" => FieldMeta {
             ty: "boolean",
             label: "Require ready",
+            description: "Whether the readiness gate requires the repo to report ready.",
             options: None,
         },
         "ci.readiness.require_lint" => FieldMeta {
             ty: "boolean",
             label: "Require lint",
+            description: "Whether the readiness gate requires the lint step to pass.",
             options: None,
         },
         "ci.readiness.language" => FieldMeta {
             ty: "enum",
             label: "Readiness language",
+            description: "The repo's primary language; it picks the readiness probes.",
             options: Some(&["rust", "go", "node", "python", "make"]),
         },
         "ci.readiness.max_probes" => FieldMeta {
             ty: "number",
             label: "Max probes",
+            description: "Maximum readiness probes run per check before the gate gives up.",
             options: None,
         },
         "ci.readiness.min_caught_percent" => FieldMeta {
             ty: "number",
             label: "Min caught percent",
+            description: "Minimum percent of planted faults the readiness probes must catch.",
             options: None,
         },
         "ci.merge.remote" => FieldMeta {
             ty: "string",
             label: "Merge remote",
+            description: "Git remote the merge lane pushes the merged branch to.",
             options: None,
         },
         "ci.merge.base" => FieldMeta {
             ty: "string",
             label: "Merge base",
+            description: "Git ref the merge lane merges the ticket's branch into.",
             options: None,
         },
         "ci.merge.author_name" => FieldMeta {
             ty: "string",
             label: "Merge author name",
+            description: "Author name used for merge commits.",
             options: None,
         },
         "ci.merge.author_email" => FieldMeta {
             ty: "string",
             label: "Merge author email",
+            description: "Author email used for merge commits.",
             options: None,
         },
         "system1.adapter" => FieldMeta {
             ty: "enum",
             label: "System 1 adapter",
+            description: "How System 1 reacts to events: built-in rules or an external command.",
             options: Some(&["rules", "command"]),
         },
         "system1.hold_over_lines" => FieldMeta {
             ty: "number",
             label: "Hold over lines",
+            description: "Hold a ticket for review when its change touches more lines than this.",
             options: None,
         },
         "system1.on_error_fails" => FieldMeta {
             ty: "boolean",
             label: "On error fails",
+            description: "Whether a System 1 error fails the gate instead of holding the ticket.",
             options: None,
         },
         "specs.limits.max_code_files" => FieldMeta {
             ty: "number",
             label: "Max code files",
+            description: "Maximum code files one spec may list; larger specs fail the lint.",
             options: None,
         },
         "specs.limits.max_listed_files" => FieldMeta {
             ty: "number",
             label: "Max listed files",
+            description: "Maximum total files one spec may list; larger specs fail the lint.",
             options: None,
         },
         "specs.limits.max_wiring_code_files" => FieldMeta {
             ty: "number",
             label: "Max wiring code files",
+            description: "Maximum code files a wiring spec may list; larger wiring specs fail the lint.",
             options: None,
         },
         "specs.limits.max_wiring_listed_files" => FieldMeta {
             ty: "number",
             label: "Max wiring listed files",
+            description: "Maximum total files a wiring spec may list; larger wiring specs fail the lint.",
             options: None,
         },
         "webhook.listen" => FieldMeta {
             ty: "string",
             label: "Webhook listen",
+            description: "Address the webhook listener binds to. Changing it needs a daemon restart.",
             options: None,
         },
         "webhook.path" => FieldMeta {
             ty: "string",
             label: "Webhook path",
+            description: "HTTP path the webhook listener answers on.",
             options: None,
         },
         "webhook.read_timeout_ms" => FieldMeta {
             ty: "number",
             label: "Webhook read timeout (ms)",
+            description: "How long the webhook listener waits for a full request body, in milliseconds.",
             options: None,
         },
         "webhook.seen_limit" => FieldMeta {
             ty: "number",
             label: "Webhook seen limit",
+            description: "How many recently seen webhook event ids to keep for deduplication.",
             options: None,
         },
         "plant_manager.post_decisions" => FieldMeta {
             ty: "boolean",
             label: "Post decisions",
+            description: "Whether plant manager decisions are posted as GitHub comments.",
             options: None,
         },
         "plant_manager.template" => FieldMeta {
             ty: "string",
             label: "Plant manager template",
+            description: "Template file for the plant manager's decision comments.",
             options: None,
         },
         // Array-valued keys: no single form field.
@@ -1036,11 +1115,25 @@ fn field_meta(base_key: &str) -> Option<FieldMeta> {
     })
 }
 
-/// The read-only secret references: their key and label.
-const SECRET_FIELDS: &[(&str, &str)] = &[
-    ("ci.merge.token_configured", "Merge token configured"),
-    ("webhook.secret_configured", "Webhook secret configured"),
-    ("secrets.count", "Secrets count"),
+/// The read-only secret references: their key, label and helper text.
+/// The descriptions say what is stored: the environment variable name
+/// only, never the secret value.
+const SECRET_FIELDS: &[(&str, &str, &str)] = &[
+    (
+        "ci.merge.token_configured",
+        "Merge token configured",
+        "Whether the merge token environment variable is set on this machine. Only the variable name is stored, never the secret value.",
+    ),
+    (
+        "webhook.secret_configured",
+        "Webhook secret configured",
+        "Whether the webhook secret environment variable is set on this machine. Only the variable name is stored, never the secret value.",
+    ),
+    (
+        "secrets.count",
+        "Secrets count",
+        "How many secret references this config declares. Only the environment variable names are stored, never the secret values.",
+    ),
 ];
 
 /// The structured config form (s47a): one field per editable scalar
@@ -1058,32 +1151,53 @@ pub fn config_form_fields(cfg: &Config) -> Vec<Value> {
         };
         match target {
             Target::Path { .. } => {
-                fields.push(form_field(base_key, meta, &view));
+                fields.push(form_field(
+                    base_key,
+                    meta,
+                    meta.label,
+                    meta.description,
+                    &view,
+                ));
             }
             Target::Lane { field } => {
                 for lane in &cfg.lanes {
                     let key = format!("workers.lanes.{}.{}", lane.name, field);
-                    fields.push(form_field(&key, meta, &view));
+                    let name = lane_display_name(&lane.name);
+                    let (label, description) = if *field == "slots" {
+                        (
+                            format!("{name} workers"),
+                            format!(
+                                "Maximum concurrent jobs for the {name} lane (0 pauses this lane)."
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("{name} lane stage"),
+                            format!("Pipeline stage handled by the {name} worker lane."),
+                        )
+                    };
+                    fields.push(form_field(&key, meta, &label, &description, &view));
                 }
             }
             Target::Check { field } => {
                 for check in cfg.gates.checks() {
                     let key = format!("ci.checks.{}.{}", check.name(), field);
-                    fields.push(form_field(&key, meta, &view));
+                    let label = format!("{}: {}", check.name(), meta.label);
+                    fields.push(form_field(&key, meta, &label, meta.description, &view));
                 }
             }
         }
     }
-    for (key, label) in SECRET_FIELDS {
-        fields.push(secret_field(key, label, &view));
+    for (key, label, description) in SECRET_FIELDS {
+        fields.push(secret_field(key, label, description, &view));
     }
     fields
 }
 
 /// One editable form field: the key, its section (first dotted segment),
-/// label, type, the current value from the config view, and its enum
-/// options (null for non-enum fields).
-fn form_field(key: &str, meta: FieldMeta, view: &Value) -> Value {
+/// label, type, the current value from the config view, its helper text
+/// and its enum options (null for non-enum fields).
+fn form_field(key: &str, meta: FieldMeta, label: &str, description: &str, view: &Value) -> Value {
     let options = meta.options.map(|opts| {
         Value::Array(
             opts.iter()
@@ -1094,7 +1208,8 @@ fn form_field(key: &str, meta: FieldMeta, view: &Value) -> Value {
     json!({
         "key": key,
         "section": key.split('.').next().unwrap_or(""),
-        "label": meta.label,
+        "label": label,
+        "description": description,
         "type": meta.ty,
         "value": view_value(view, key),
         "editable": true,
@@ -1103,11 +1218,12 @@ fn form_field(key: &str, meta: FieldMeta, view: &Value) -> Value {
 }
 
 /// One read-only secret reference field.
-fn secret_field(key: &str, label: &str, view: &Value) -> Value {
+fn secret_field(key: &str, label: &str, description: &str, view: &Value) -> Value {
     json!({
         "key": key,
         "section": key.split('.').next().unwrap_or(""),
         "label": label,
+        "description": description,
         "type": "secret_ref",
         "value": view_value(view, key),
         "editable": false,
