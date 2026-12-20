@@ -91,6 +91,14 @@ pub struct Gpu {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LanInterface {
+    pub name: String,
+    pub ip: String,
+    pub prefix_len: u8,
+    pub network_cidr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Hardware {
     pub os: String,
     pub arch: String,
@@ -98,6 +106,8 @@ pub struct Hardware {
     pub ram: Ram,
     pub disk: Disk,
     pub gpu: Gpu,
+    #[serde(default)]
+    pub lan: Vec<LanInterface>,
 }
 
 // ---- parsers ---------------------------------------------------------
@@ -151,6 +161,170 @@ pub fn parse_df(text: &str) -> Option<(u64, u64)> {
         }
         Some((f[1].parse().ok()?, f[3].parse().ok()?))
     })
+}
+
+// ---- LAN interfaces (s51) --------------------------------------------
+
+/// A dotted-quad IPv4 address to its 32-bit value.
+pub fn parse_ipv4(s: &str) -> Option<u32> {
+    let mut n = 0u32;
+    let mut octets = 0usize;
+    for part in s.split('.') {
+        let o: u32 = part.parse().ok()?;
+        if o > 255 {
+            return None;
+        }
+        n = (n << 8) | o;
+        octets += 1;
+    }
+    (octets == 4).then_some(n)
+}
+
+/// A 32-bit value to its dotted-quad IPv4 address.
+pub fn format_ipv4(n: u32) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        n >> 24,
+        (n >> 16) & 0xff,
+        (n >> 8) & 0xff,
+        n & 0xff
+    )
+}
+
+/// The network address of `ip` with the top `prefix` bits kept.
+pub fn network_of(ip: u32, prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        ip & (0xFFFF_FFFF_u32 << (32 - prefix as u32))
+    }
+}
+
+/// The usable host count of a subnet: `/32` is its one address, `/31`
+/// both, and anything wider excludes the network and broadcast.
+pub fn subnet_host_count(prefix: u8) -> u64 {
+    match prefix {
+        32 => 1,
+        31 => 2,
+        p => (1u64 << (32 - p)) - 2,
+    }
+}
+
+/// `ip -4 -o addr show` to the non-loopback interfaces: the name, the
+/// IPv4 address, its prefix length and the network it sits in.
+pub fn parse_ip_addr_output(text: &str) -> Vec<LanInterface> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        // `<ifindex>: <ifname> inet <addr>/<prefix> ...`
+        let Some((name, rest)) = t.split_first().and_then(|(_, r)| r.split_first()) else {
+            continue;
+        };
+        if *name == "lo" || *name == "lo0" {
+            continue;
+        }
+        let Some(i) = rest.iter().position(|w| *w == "inet") else {
+            continue;
+        };
+        let Some(addr) = rest.get(i + 1) else {
+            continue;
+        };
+        let Some((ip, prefix)) = addr.split_once('/') else {
+            continue;
+        };
+        let Some(ip_n) = parse_ipv4(ip) else {
+            continue;
+        };
+        if ip_n >> 24 == 127 {
+            continue;
+        }
+        let Some(prefix) = prefix.parse::<u8>().ok().filter(|p| *p <= 32) else {
+            continue;
+        };
+        let net = network_of(ip_n, prefix);
+        out.push(LanInterface {
+            name: (*name).to_owned(),
+            ip: ip.to_owned(),
+            prefix_len: prefix,
+            network_cidr: format!("{}/{}", format_ipv4(net), prefix),
+        });
+    }
+    out
+}
+
+/// A netmask in hex (`0xffffff00`) or dotted-quad (`255.255.255.0`) form
+/// to its prefix length.
+fn mask_prefix(mask: &str) -> Option<u8> {
+    let n = if let Some(hex) = mask.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        parse_ipv4(mask)?
+    };
+    Some(n.count_ones() as u8)
+}
+
+/// `ifconfig` (Linux, BSD, macOS) to the non-loopback interfaces: the
+/// `inet` address with its netmask as a prefix length.
+pub fn parse_ifconfig_output(text: &str) -> Vec<LanInterface> {
+    let mut out = Vec::new();
+    let mut name: Option<String> = None;
+    for line in text.lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if let Some(first) = t.first() {
+            if first.ends_with(':') && t.iter().any(|w| w.starts_with("flags=")) {
+                name = Some(first.trim_end_matches(':').to_owned());
+                continue;
+            }
+        }
+        let Some(name) = name.clone() else {
+            continue;
+        };
+        if name == "lo" || name == "lo0" {
+            continue;
+        }
+        // `inet <addr> netmask <mask> ...`
+        let Some(i) = t.iter().position(|w| *w == "inet") else {
+            continue;
+        };
+        let (Some(ip), Some(kw), Some(mask)) = (t.get(i + 1), t.get(i + 2), t.get(i + 3)) else {
+            continue;
+        };
+        if *kw != "netmask" {
+            continue;
+        }
+        let Some(ip_n) = parse_ipv4(ip) else {
+            continue;
+        };
+        if ip_n >> 24 == 127 {
+            continue;
+        }
+        let Some(prefix) = mask_prefix(mask) else {
+            continue;
+        };
+        let net = network_of(ip_n, prefix);
+        out.push(LanInterface {
+            name,
+            ip: (*ip).to_owned(),
+            prefix_len: prefix,
+            network_cidr: format!("{}/{}", format_ipv4(net), prefix),
+        });
+    }
+    out
+}
+
+/// The non-loopback LAN interfaces of this machine: `ip -4 -o addr show`
+/// where it exists, `ifconfig` where it does not; empty when neither
+/// reports any.
+pub fn detect_lan_interfaces() -> Vec<LanInterface> {
+    if let Some(t) = stdout_of("ip", &["-4", "-o", "addr", "show"]) {
+        let v = parse_ip_addr_output(&t);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    stdout_of("ifconfig", &[])
+        .map(|t| parse_ifconfig_output(&t))
+        .unwrap_or_default()
 }
 
 fn vendor_of(name: &str) -> &'static str {
@@ -471,6 +645,7 @@ pub fn measure_hardware(cfg: &Config, scratch: &Path) -> Result<Hardware, String
         ram: bench_ram(w.ram_buffer_mb()),
         disk: bench_disk(scratch, w.disk_bench_mb(), w.small_files())?,
         gpu: detect_gpu(cfg),
+        lan: detect_lan_interfaces(),
     })
 }
 

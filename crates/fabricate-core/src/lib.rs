@@ -27,6 +27,7 @@ pub mod lock;
 pub mod mcp;
 pub mod merge;
 pub mod metrics;
+pub mod network_probe;
 pub mod planner;
 pub mod planwriter;
 pub mod plugins;

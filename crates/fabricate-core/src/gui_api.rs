@@ -270,6 +270,47 @@ pub fn probe_hardware() -> Result<Value, String> {
     result
 }
 
+/// Probe the network for reachable services (s51): the named `targets`
+/// (a host, `host:port`, CIDR or range) and, when `include_lan`, the
+/// detected LAN interfaces (wide subnets clamped to the host's `/24`).
+/// A LAN-only probe with no LAN interface answers a valid empty report;
+/// a probe with neither targets nor LAN is an error.
+pub fn probe_network(targets: Option<&str>, include_lan: bool) -> Result<Value, String> {
+    use crate::network_probe::{self, MAX_PROBE_HOSTS, PROBE_CONNECT_TIMEOUT};
+    let lan = crate::hardware::detect_lan_interfaces();
+    let targets = targets.map(str::trim).filter(|t| !t.is_empty());
+    if targets.is_none() && !include_lan {
+        return Err(
+            "pass targets (a host, host:port, CIDR or range) or enable the LAN scan".to_owned(),
+        );
+    }
+    if targets.is_none() && include_lan && lan.is_empty() {
+        return Ok(json!({
+            "hosts_scanned": 0,
+            "ports_probed": 0,
+            "reachable": [],
+            "lan_interfaces": [],
+            "note": "No non-loopback LAN interfaces detected.",
+        }));
+    }
+    let mut spec = String::new();
+    if let Some(t) = targets {
+        spec.push_str(t);
+    }
+    if include_lan {
+        if let Some(lan_spec) = network_probe::lan_target_spec(&lan, MAX_PROBE_HOSTS) {
+            if !spec.is_empty() {
+                spec.push(',');
+            }
+            spec.push_str(&lan_spec);
+        }
+    }
+    let parsed = network_probe::parse_targets(&spec, MAX_PROBE_HOSTS)?;
+    let mut report = network_probe::probe_targets(&parsed, PROBE_CONNECT_TIMEOUT);
+    report.lan_interfaces = lan;
+    serde_json::to_value(report).map_err(|e| format!("cannot encode the probe report: {e}"))
+}
+
 /// One wizard check: its id, label, status (`pass`, `warn` or `fail`),
 /// detail and hint.
 fn check(id: &str, label: &str, status: &str, detail: String, hint: &str) -> Value {

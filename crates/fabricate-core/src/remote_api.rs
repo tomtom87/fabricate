@@ -355,6 +355,13 @@ fn dispatch_method(registry: &Path, method: &str, params: &Value) -> Result<Valu
             os("note"),
         ))?,
         "probe_hardware" => call(gui_api::probe_hardware())?,
+        "probe_network" => call(gui_api::probe_network(
+            os("targets"),
+            params
+                .get("include_lan")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ))?,
         "wizard_check" => call(gui_api::wizard_check(registry, os("project")))?,
         "onboard_repo" => call(gui_api::onboard_repo(
             registry,

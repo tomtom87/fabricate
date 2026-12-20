@@ -7,7 +7,9 @@ mod common;
 use common::script;
 
 use fabricate_core::config::Config;
-use fabricate_core::hardware::{self, assign_tier, Cpu, Disk, Gpu, GpuDevice, Hardware, Ram};
+use fabricate_core::hardware::{
+    self, assign_tier, Cpu, Disk, Gpu, GpuDevice, Hardware, LanInterface, Ram,
+};
 
 #[test]
 fn meminfo_gives_total_and_available_in_mib() {
@@ -78,6 +80,52 @@ fn lspci_lists_display_adapters_only() {
             "NVIDIA Corporation GP107 [GeForce GTX 1050]".to_owned()
         ]
     );
+}
+
+#[test]
+fn ip_addr_output_gives_the_lan_interfaces_and_skips_loopback() {
+    let t = "1: lo    inet 127.0.0.1/8 scope host lo\\\n\
+             \tvalid_lft forever preferred_lft forever\n\
+             2: eth0    inet 192.168.1.42/24 brd 192.168.1.255 scope global eth0\\\n\
+             \tvalid_lft forever preferred_lft forever\n";
+    let v = hardware::parse_ip_addr_output(t);
+    assert_eq!(
+        v,
+        vec![LanInterface {
+            name: "eth0".to_owned(),
+            ip: "192.168.1.42".to_owned(),
+            prefix_len: 24,
+            network_cidr: "192.168.1.0/24".to_owned(),
+        }]
+    );
+    assert!(hardware::parse_ip_addr_output("").is_empty());
+}
+
+#[test]
+fn ifconfig_output_gives_the_lan_interfaces_and_skips_loopback() {
+    let t = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
+             \tinet 127.0.0.1 netmask 0xff000000\n\
+             en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+             \tinet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255\n\
+             \tether 3a:4b:5c:6d:7e:8f\n";
+    let v = hardware::parse_ifconfig_output(t);
+    assert_eq!(
+        v,
+        vec![LanInterface {
+            name: "en0".to_owned(),
+            ip: "192.168.1.42".to_owned(),
+            prefix_len: 24,
+            network_cidr: "192.168.1.0/24".to_owned(),
+        }]
+    );
+    // The dotted-quad netmask form parses to the same prefix.
+    let v = hardware::parse_ifconfig_output(
+        "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n\
+         \tinet 10.1.2.3  netmask 255.255.255.0  broadcast 10.1.2.255\n",
+    );
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].prefix_len, 24);
+    assert_eq!(v[0].network_cidr, "10.1.2.0/24");
 }
 
 fn cfg(tools: &str) -> Config {

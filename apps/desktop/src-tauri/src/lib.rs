@@ -139,6 +139,10 @@ fn probe_hardware() -> Result<Value, String> {
     fabricate_core::gui_api::probe_hardware()
 }
 
+fn probe_network(targets: Option<String>, include_lan: Option<bool>) -> Result<Value, String> {
+    fabricate_core::gui_api::probe_network(targets.as_deref(), include_lan.unwrap_or(false))
+}
+
 fn wizard_check(registry: &Path, project: Option<&str>) -> Result<Value, String> {
     fabricate_core::gui_api::wizard_check(registry, project)
 }
@@ -432,6 +436,11 @@ fn gui_probe_hardware() -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn gui_probe_network(targets: Option<String>, include_lan: Option<bool>) -> Result<Value, String> {
+    probe_network(targets, include_lan)
+}
+
+#[tauri::command]
 fn gui_wizard_check(state: State<'_, Registry>, project: Option<String>) -> Result<Value, String> {
     reg(&state).and_then(|registry| wizard_check(registry, project.as_deref()))
 }
@@ -550,6 +559,7 @@ pub fn run() {
             gui_pm_decide,
             gui_gate_resolve,
             gui_probe_hardware,
+            gui_probe_network,
             gui_wizard_check,
             gui_onboard_repo,
             gui_list_remotes,

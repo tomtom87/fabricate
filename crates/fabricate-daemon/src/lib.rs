@@ -21,14 +21,14 @@
 //! fabricated --config fabricate.toml project-status
 //! fabricated --config fabricate.toml graph
 //! fabricated --config fabricate.toml log [--last N] [--kind K]
-//! fabricated --config fabricate.toml probe
+//! fabricated --config fabricate.toml probe [--lan] [--targets <spec>]
 //! fabricated --config fabricate.toml lint <spec.md>
 //! fabricated --config fabricate.toml work <lane> [--drain]
 //! fabricated --config fabricate.toml webhook
 //! fabricated --config fabricate.toml control
 //! fabricated control --http <addr> --token-env <VAR>
 //! fabricated remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>]
-//! fabricated --remote <name> <call <method> [<json-params>] | projects [list] | project-status | tickets | ticket <id> | config | plugins [list] | graph | probe | wizard | state>
+//! fabricated --remote <name> <call <method> [<json-params>] | projects [list] | project-status | tickets | ticket <id> | config | plugins [list] | graph | probe [--lan] [--targets <spec>] | wizard | state>
 //! fabricated --config fabricate.toml mcp
 //! fabricated --config fabricate.toml wizard
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
@@ -66,7 +66,10 @@
 //! same backend and drops the ticket record. A dirty worktree is refused
 //! and the branch is left in the repository.
 //! `probe` prints what this machine supports and what backend would be used;
-//! it takes no lock and creates nothing.
+//! it takes no lock and creates nothing. With `--lan` and/or
+//! `--targets <spec>` it probes the network for reachable services instead
+//! (s51): the named targets and, with `--lan`, the detected LAN interfaces
+//! (wide subnets clamped to the host's own /24).
 //!
 //! A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`, `plant-manager`) hands each
 //! claimed job to its workers as a work order. `work <lane>` is a worker: a
@@ -196,7 +199,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -337,7 +340,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "project-status" => project_status_cmd(&cfg, tail),
         "graph" => graph_cmd(&cfg, tail),
         "log" => log(&cfg, tail),
-        "probe" => probe(&cfg),
+        "probe" => probe(&cfg, tail),
         "lint" => lint_spec(&cfg, tail),
         "work" => work(&cfg, tail),
         "webhook" => webhook(&cfg),
@@ -647,10 +650,15 @@ fn remote_cmd(remote_name: &str, project: Option<&str>, cmd: &str, tail: &[Strin
             )
         }
         "probe" => {
-            if !tail.is_empty() {
-                return Err(USAGE.into());
+            let (lan, targets) = probe_flags(tail)?;
+            if lan || targets.is_some() {
+                call(
+                    "probe_network",
+                    json!({ "targets": targets, "include_lan": lan }),
+                )
+            } else {
+                call("probe_hardware", json!({}))
             }
-            call("probe_hardware", json!({}))
         }
         "wizard" => {
             if !tail.is_empty() {
@@ -1810,9 +1818,32 @@ fn recipe_run(
     }
 }
 
-/// Read-only: probes this machine now. No lock, no files created.
-fn probe(cfg: &Config) -> Res<()> {
-    print(&serde_json::to_value(probe_machine(cfg))?)
+/// The `probe` network flags (s51): `--lan` and `--targets <spec>`.
+fn probe_flags(tail: &[String]) -> Res<(bool, Option<String>)> {
+    let (mut lan, mut targets) = (false, None);
+    let mut it = tail.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lan" => lan = true,
+            "--targets" => targets = Some(it.next().ok_or(USAGE)?.clone()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok((lan, targets))
+}
+
+/// Read-only: probes this machine now. No lock, no files created. With
+/// `--lan` and/or `--targets <spec>` it probes the network for reachable
+/// services instead (s51).
+fn probe(cfg: &Config, tail: &[String]) -> Res<()> {
+    let (lan, targets) = probe_flags(tail)?;
+    if !lan && targets.is_none() {
+        return print(&serde_json::to_value(probe_machine(cfg))?);
+    }
+    print(&fabricate_core::gui_api::probe_network(
+        targets.as_deref(),
+        lan,
+    )?)
 }
 
 /// One event file the watcher reported: a `config.changed` is applied to
