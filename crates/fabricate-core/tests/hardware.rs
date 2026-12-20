@@ -128,6 +128,43 @@ fn ifconfig_output_gives_the_lan_interfaces_and_skips_loopback() {
     assert_eq!(v[0].network_cidr, "10.1.2.0/24");
 }
 
+#[test]
+fn an_empty_lan_list_is_omitted_from_the_json_and_a_missing_lan_reads_as_empty() {
+    // Reports written before s51 have no `lan` key; an empty list must
+    // serialize without one, or the seal of such a report no longer matches.
+    let v = serde_json::to_value(Hardware::default()).unwrap();
+    assert!(
+        !v.as_object().unwrap().contains_key("lan"),
+        "an empty lan list must not appear in the JSON: {v}"
+    );
+
+    let h = Hardware {
+        lan: vec![LanInterface {
+            name: "eth0".to_owned(),
+            ip: "192.168.1.42".to_owned(),
+            prefix_len: 24,
+            network_cidr: "192.168.1.0/24".to_owned(),
+        }],
+        ..Hardware::default()
+    };
+    let v = serde_json::to_value(&h).unwrap();
+    assert_eq!(
+        v["lan"].as_array().map(Vec::len),
+        Some(1),
+        "a non-empty lan list must stay in the JSON: {v}"
+    );
+
+    // JSON without a `lan` key deserializes to an empty list.
+    let mut o = serde_json::to_value(Hardware::default())
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    o.remove("lan");
+    let h: Hardware = serde_json::from_value(serde_json::Value::Object(o)).unwrap();
+    assert!(h.lan.is_empty());
+}
+
 fn cfg(tools: &str) -> Config {
     Config::from_toml_str(&format!(
         "[factory]\nname=\"hw\"\nstate_root=\"s\"\n[tools]\n{tools}\n"

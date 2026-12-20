@@ -106,7 +106,10 @@ pub struct Hardware {
     pub ram: Ram,
     pub disk: Disk,
     pub gpu: Gpu,
-    #[serde(default)]
+    // `skip_serializing_if` keeps an empty list out of the JSON, so reports
+    // written before s51 (no `lan` key) still seal over their re-serialized
+    // form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lan: Vec<LanInterface>,
 }
 
