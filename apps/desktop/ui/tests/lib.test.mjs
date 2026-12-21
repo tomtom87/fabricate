@@ -43,6 +43,12 @@ import {
   isPrivateHostUrl,
   remoteDraftWarning,
   validateRemoteDraft,
+  isValidEnvVarName,
+  ENV_VAR_NAME_WARNING,
+  remoteEnvVarFieldModel,
+  remoteEnvSetupGuide,
+  remoteEnvVarNameErrors,
+  remoteTestErrorHint,
   networkProbeModel,
 } from "../lib.js";
 
@@ -1185,9 +1191,13 @@ test("addRemoteModal: the documented fields and their validation", () => {
   assert.equal(m.fields[0].placeholder, "gpu-box");
   assert.equal(m.fields[1].label, "Daemon URL");
   assert.equal(m.fields[2].value, "bearer");
-  assert.equal(m.fields[3].label, "Token / password env var");
+  assert.equal(m.fields[3].label, "Environment variable holding the token");
   assert.equal(m.fields[3].placeholder, "FABRICATE_REMOTE_TOKEN");
-  assert.equal(m.fields[4].label, "Basic username env var");
+  assert.equal(
+    m.fields[3].hint,
+    "Type the NAME of a variable you set in your shell, e.g. FABRICATE_REMOTE_TOKEN — never the token itself.",
+  );
+  assert.equal(m.fields[4].label, "Environment variable holding the username");
   assert.equal(m.fields[4].placeholder, "FABRICATE_REMOTE_USER");
 
   // Only name and url are generically required; the env vars are
@@ -1343,6 +1353,194 @@ test("validateRemoteDraft: per-auth-mode requirements", () => {
   assert.deepEqual(noMode.errors, { token_env: "Token / password env var is required" });
 });
 
+test("isValidEnvVarName: shell variable names only", () => {
+  for (const ok of ["FABRICATE_REMOTE_TOKEN", "_x", "a1"]) {
+    assert.equal(isValidEnvVarName(ok), true, ok);
+  }
+  for (const bad of ["1abc", "a:b", "a=b", "a b", '"tok"', "x/y", "", "user:pass", "sk-abc", null, 42]) {
+    assert.equal(isValidEnvVarName(bad), false, String(bad));
+  }
+});
+
+test("ENV_VAR_NAME_WARNING names the expected format", () => {
+  assert.equal(
+    ENV_VAR_NAME_WARNING,
+    "Enter an environment variable name (letters, numbers, underscores, e.g. FABRICATE_REMOTE_TOKEN) — do not paste the secret value itself.",
+  );
+});
+
+test("remoteEnvVarFieldModel: bearer, basic and none per mode", () => {
+  assert.deepEqual(remoteEnvVarFieldModel("bearer"), {
+    visible: true,
+    label: "Environment variable holding the token",
+    placeholder: "FABRICATE_REMOTE_TOKEN",
+    tip: "The name of a shell environment variable that holds the remote daemon's token. Fabricate reads the token from it when connecting; only the name is saved in remotes.toml.",
+  });
+  // Unknown and empty modes behave like bearer.
+  assert.deepEqual(remoteEnvVarFieldModel(""), remoteEnvVarFieldModel("bearer"));
+  assert.deepEqual(remoteEnvVarFieldModel("weird"), remoteEnvVarFieldModel("bearer"));
+  // Basic: the field holds the password; the username has its own variable.
+  assert.deepEqual(remoteEnvVarFieldModel("basic"), {
+    visible: true,
+    label: "Environment variable holding the password",
+    placeholder: "FABRICATE_REMOTE_PASSWORD",
+    tip: "The name of a shell environment variable that holds the HTTP Basic password. The username goes in its own variable below. Only the names are saved in remotes.toml.",
+  });
+  assert.deepEqual(remoteEnvVarFieldModel("none"), { visible: false, label: "", placeholder: "", tip: "" });
+});
+
+test("remoteEnvSetupGuide: bearer defaults to FABRICATE_REMOTE_TOKEN when blank", () => {
+  const g = remoteEnvSetupGuide({ auth_mode: "bearer", token_env: "", basic_user_env: "" });
+  assert.equal(g.title, "How to set this up");
+  assert.deepEqual(g.commands, ['export FABRICATE_REMOTE_TOKEN="your-secret-token"']);
+  assert.equal(g.note, "Must match the token configured on the remote fabricated daemon.");
+  assert.equal(g.steps[0], "Set the secret in your shell before launching Fabricate:");
+  assert.equal(
+    g.steps[1],
+    "Type only the variable name (FABRICATE_REMOTE_TOKEN) in the box above — never paste the secret itself. Fabricate reads the secret from your environment when connecting and only saves the variable name in remotes.toml.",
+  );
+});
+
+test("remoteEnvSetupGuide: bearer uses a valid typed name, never an invalid one", () => {
+  const typed = remoteEnvSetupGuide({ auth_mode: "bearer", token_env: "  MY_TOKEN " });
+  assert.deepEqual(typed.commands, ['export MY_TOKEN="your-secret-token"']);
+  assert.ok(typed.steps[1].includes("(MY_TOKEN)"), typed.steps[1]);
+  // A pasted secret falls back to the default name in the command.
+  const invalid = remoteEnvSetupGuide({ auth_mode: "bearer", token_env: "sk-abc:def" });
+  assert.deepEqual(invalid.commands, ['export FABRICATE_REMOTE_TOKEN="your-secret-token"']);
+  assert.ok(!invalid.commands[0].includes("sk-abc"), "never echo a pasted secret");
+});
+
+test("remoteEnvSetupGuide: basic shows one export per variable with defaults", () => {
+  const g = remoteEnvSetupGuide({ auth_mode: "basic", token_env: "", basic_user_env: "" });
+  assert.deepEqual(g.commands, [
+    'export FABRICATE_REMOTE_USER="username"',
+    'export FABRICATE_REMOTE_PASSWORD="password"',
+  ]);
+  assert.equal(g.note, "Must match your reverse proxy's HTTP Basic credentials.");
+  assert.equal(g.steps[0], "Set the secret in your shell before launching Fabricate:");
+  assert.equal(
+    g.steps[1],
+    "Type only each variable name (FABRICATE_REMOTE_USER, FABRICATE_REMOTE_PASSWORD) in the boxes above — never paste the secret itself. Fabricate reads the secrets from your environment when connecting and only saves the variable names in remotes.toml.",
+  );
+});
+
+test("remoteEnvSetupGuide: basic uses valid typed names, falls back per field", () => {
+  const g = remoteEnvSetupGuide({
+    auth_mode: "basic",
+    token_env: "PROXY_PASS",
+    basic_user_env: "PROXY_USER",
+  });
+  assert.deepEqual(g.commands, ['export PROXY_USER="username"', 'export PROXY_PASS="password"']);
+  const g2 = remoteEnvSetupGuide({
+    auth_mode: "basic",
+    token_env: "user:pass",
+    basic_user_env: "PROXY_USER",
+  });
+  assert.deepEqual(g2.commands, [
+    'export PROXY_USER="username"',
+    'export FABRICATE_REMOTE_PASSWORD="password"',
+  ]);
+});
+
+test("remoteEnvSetupGuide: none gives no guide", () => {
+  assert.equal(
+    remoteEnvSetupGuide({ auth_mode: "none", token_env: "T", basic_user_env: "U" }),
+    null,
+  );
+  assert.equal(remoteEnvSetupGuide({ auth_mode: "none" }), null);
+});
+
+test("remoteEnvVarNameErrors: per-mode relevance, only non-empty invalid names", () => {
+  assert.deepEqual(
+    remoteEnvVarNameErrors({ auth_mode: "bearer", token_env: "abc:def" }),
+    { token_env: ENV_VAR_NAME_WARNING },
+  );
+  assert.deepEqual(
+    remoteEnvVarNameErrors({ auth_mode: "basic", token_env: "a b", basic_user_env: "x=y" }),
+    { token_env: ENV_VAR_NAME_WARNING, basic_user_env: ENV_VAR_NAME_WARNING },
+  );
+  // Valid or empty names produce no entry.
+  assert.deepEqual(
+    remoteEnvVarNameErrors({
+      auth_mode: "basic",
+      token_env: "FABRICATE_REMOTE_PASSWORD",
+      basic_user_env: "",
+    }),
+    {},
+  );
+  // basic_user_env is not relevant in bearer mode.
+  assert.deepEqual(
+    remoteEnvVarNameErrors({ auth_mode: "bearer", token_env: "T", basic_user_env: "a:b" }),
+    {},
+  );
+  // none is silent, and missing values are safe.
+  assert.deepEqual(
+    remoteEnvVarNameErrors({ auth_mode: "none", token_env: "a:b", basic_user_env: "c:d" }),
+    {},
+  );
+  assert.deepEqual(remoteEnvVarNameErrors(null), {});
+});
+
+test("validateRemoteDraft: invalid env var names are rejected with the warning", () => {
+  const bad = validateRemoteDraft({
+    name: "box",
+    url: "http://10.0.0.5:7742",
+    auth_mode: "bearer",
+    token_env: "abc:def",
+  });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.errors, { token_env: ENV_VAR_NAME_WARNING });
+
+  const badBasic = validateRemoteDraft({
+    name: "box",
+    url: "http://10.0.0.5:7742",
+    auth_mode: "basic",
+    token_env: "FABRICATE_REMOTE_PASSWORD",
+    basic_user_env: "user:pass",
+  });
+  assert.equal(badBasic.ok, false);
+  assert.deepEqual(badBasic.errors, { basic_user_env: ENV_VAR_NAME_WARNING });
+
+  // Valid names still pass.
+  const good = validateRemoteDraft({
+    name: "box",
+    url: "http://10.0.0.5:7742",
+    auth_mode: "basic",
+    token_env: "FABRICATE_REMOTE_PASSWORD",
+    basic_user_env: "FABRICATE_REMOTE_USER",
+  });
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.errors, {});
+});
+
+test("remoteTestErrorHint: appends the export fix for unset or empty env vars", () => {
+  const unset =
+    "the environment variable FABRICATE_REMOTE_TOKEN named by remote gpu-box is not set";
+  assert.equal(
+    remoteTestErrorHint(unset),
+    unset +
+      ' — Fix: run export FABRICATE_REMOTE_TOKEN="<secret>" in your shell, then restart Fabricate from that shell.',
+  );
+  const backticked = "the environment variable `PROD_TOKEN` named by remote draft is empty";
+  assert.equal(
+    remoteTestErrorHint(backticked),
+    backticked +
+      ' — Fix: run export PROD_TOKEN="<secret>" in your shell, then restart Fabricate from that shell.',
+  );
+});
+
+test("remoteTestErrorHint: other messages pass through, non-strings are empty", () => {
+  assert.equal(remoteTestErrorHint("connection refused"), "connection refused");
+  assert.equal(
+    remoteTestErrorHint("the environment variable X is unset"),
+    "the environment variable X is unset",
+  );
+  assert.equal(remoteTestErrorHint(""), "");
+  assert.equal(remoteTestErrorHint(null), "");
+  assert.equal(remoteTestErrorHint(42), "");
+});
+
 test("remoteHostModel: local default with no remotes", () => {
   const m = remoteHostModel({ remotes: [] }, null, null);
   assert.deepEqual(m.options, [{ value: "", label: "Local" }]);
@@ -1457,4 +1655,10 @@ test("resetProjectScopedState: clears unsaved config edits and the review", () =
   assert.equal(state.review, null);
   // Project identity and other state survive the reset.
   assert.equal(state.activeProject, "alpha");
+});
+
+test("app.js uses no timers", () => {
+  const src = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+  assert.ok(!src.includes("setTimeout"), "app.js must not use setTimeout");
+  assert.ok(!src.includes("setInterval"), "app.js must not use setInterval");
 });

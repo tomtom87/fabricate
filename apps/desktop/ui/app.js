@@ -30,6 +30,10 @@ import {
   resetProjectScopedState,
   remoteDraftWarning,
   validateRemoteDraft,
+  remoteEnvVarFieldModel,
+  remoteEnvSetupGuide,
+  remoteEnvVarNameErrors,
+  remoteTestErrorHint,
   networkProbeModel,
 } from "./lib.js";
 
@@ -350,15 +354,51 @@ function openAddRemoteModal() {
   wireRemoteDraftModal();
 }
 
+/** The ? badge tip for the basic_user_env field (token_env's tip is mode-driven). */
+const BASIC_USER_ENV_TIP =
+  "The name of a shell environment variable that holds the HTTP Basic username. The password goes in the variable above. Only the names are saved in remotes.toml.";
+
+/**
+ * Put a ? help badge (the .help-tip mechanism from the config form)
+ * next to a modal field's label text. Returns the badge so the caller
+ * can update its data-tip later; null when the label has no text node.
+ */
+function attachHelpTip(label, tip) {
+  if (!label || !label.firstChild || label.firstChild.nodeType !== Node.TEXT_NODE) {
+    return null;
+  }
+  const row = el("span", { class: "field-label-row" });
+  const textNode = label.firstChild;
+  row.append(textNode);
+  const badge = el("span", { class: "help-tip", tabindex: "0", "data-tip": tip }, "?");
+  row.append(badge);
+  label.replaceChild(row, textNode);
+  return badge;
+}
+
+/** Replace a modal field's label text, keeping the control and error span in place. */
+function setFieldLabelText(label, text) {
+  if (!label) return;
+  const row = label.querySelector(".field-label-row");
+  const target =
+    row && row.firstChild && row.firstChild.nodeType === Node.TEXT_NODE
+      ? row.firstChild
+      : label.firstChild && label.firstChild.nodeType === Node.TEXT_NODE
+        ? label.firstChild
+        : null;
+  if (target) target.nodeValue = text;
+}
+
 /**
  * The Add-remote extras: the live public-endpoint warning, the
- * auth-mode-dependent field visibility, and the inline
- * "Test connection" button with its result line. The extras carry the
- * "modal-extra" class so openModal removes them for other flows.
+ * auth-mode-dependent field visibility and labels, the "How to set
+ * this up" env var guide, and the inline "Test connection" button with
+ * its result line. The extras carry the "modal-extra" class so
+ * openModal removes them for other flows.
  */
 function wireRemoteDraftModal() {
   if (!modalState) return;
-  const { controls } = modalState;
+  const { controls, fieldErrors } = modalState;
   const authSel = controls.get("auth_mode");
   if (!authSel) return;
   const tokenField = controls.get("token_env")?.closest("label");
@@ -378,6 +418,13 @@ function wireRemoteDraftModal() {
     class: "modal-test-result modal-extra hidden",
   });
   const testRow = el("div", { class: "modal-test-row modal-extra" }, testBtn, resultBox);
+  const guideBox = el("div", {
+    id: "remote-env-guide",
+    class: "remote-env-guide modal-extra",
+  });
+
+  const tokenTip = attachHelpTip(tokenField, remoteEnvVarFieldModel(authSel.value).tip);
+  attachHelpTip(basicField, BASIC_USER_ENV_TIP);
 
   const readValues = () => {
     const out = {};
@@ -393,15 +440,55 @@ function wireRemoteDraftModal() {
     warningBox.classList.toggle("hidden", warning === "");
   };
 
+  const renderGuide = () => {
+    const guide = remoteEnvSetupGuide(readValues());
+    guideBox.replaceChildren();
+    if (!guide) {
+      guideBox.classList.add("hidden");
+      return;
+    }
+    guideBox.classList.remove("hidden");
+    guideBox.append(
+      el("div", { class: "remote-env-guide-title" }, guide.title),
+      el("div", {}, "Step 1: ", guide.steps[0]),
+      el("pre", { class: "remote-env-cmd" }, guide.commands.join("\n")),
+      el("div", { class: "remote-env-note" }, guide.note),
+      el("div", {}, "Step 2: ", guide.steps[1]),
+    );
+  };
+
   const syncAuthFields = () => {
     const mode = authSel.value;
+    const fm = remoteEnvVarFieldModel(mode);
+    if (tokenField) {
+      tokenField.classList.toggle("hidden", !fm.visible);
+      setFieldLabelText(tokenField, fm.label);
+      const input = controls.get("token_env");
+      if (input) input.placeholder = fm.placeholder;
+    }
+    if (tokenTip) tokenTip.setAttribute("data-tip", fm.tip);
     if (basicField) basicField.classList.toggle("hidden", mode !== "basic");
-    if (tokenField) tokenField.classList.toggle("hidden", mode === "none");
+    renderGuide();
+  };
+
+  // Live guardrail: a pasted secret (an invalid env var name) is
+  // flagged in the field and keeps "Test connection" disabled.
+  const updateEnvGuardrail = () => {
+    const errors = remoteEnvVarNameErrors(readValues());
+    for (const field of ["token_env", "basic_user_env"]) {
+      const span = fieldErrors.get(field);
+      if (!span) continue;
+      const msg = errors[field];
+      span.textContent = msg ?? "";
+      span.classList.toggle("hidden", msg === undefined);
+    }
+    testBtn.disabled = Object.keys(errors).length > 0;
   };
 
   authSel.addEventListener("change", () => {
     syncAuthFields();
     updateWarning();
+    updateEnvGuardrail();
   });
   for (const name of ["url", "token_env", "basic_user_env"]) {
     const c = controls.get(name);
@@ -409,9 +496,20 @@ function wireRemoteDraftModal() {
     c.addEventListener("input", updateWarning);
     c.addEventListener("change", updateWarning);
   }
+  for (const name of ["token_env", "basic_user_env"]) {
+    const c = controls.get(name);
+    if (!c) continue;
+    c.addEventListener("input", renderGuide);
+    c.addEventListener("input", updateEnvGuardrail);
+  }
 
   testBtn.addEventListener("click", async () => {
     const v = readValues();
+    // An invalid env var name (a pasted secret) never reaches the backend.
+    if (Object.keys(remoteEnvVarNameErrors(v)).length > 0) {
+      updateEnvGuardrail();
+      return;
+    }
     testBtn.disabled = true;
     testBtn.textContent = "Testing…";
     resultBox.classList.add("hidden");
@@ -430,23 +528,30 @@ function wireRemoteDraftModal() {
         resultBox.className = "modal-test-result modal-extra ok";
       } else {
         const banner = document.getElementById("error-text");
-        resultBox.textContent =
+        const errorText =
           banner && banner.textContent !== ""
             ? banner.textContent
             : "Could not reach the daemon — check the URL and credentials.";
+        resultBox.textContent = remoteTestErrorHint(errorText);
         resultBox.className = "modal-test-result modal-extra bad";
       }
     } finally {
-      testBtn.disabled = false;
       testBtn.textContent = "Test connection";
+      updateEnvGuardrail();
     }
     resultBox.classList.remove("hidden");
   });
 
   syncAuthFields();
   updateWarning();
+  updateEnvGuardrail();
 
   const fieldsWrap = document.getElementById("modal-fields");
+  // Right under the env var inputs: basic_user_env is the last field
+  // (hidden in bearer mode, so the guide then sits under token_env).
+  if (basicField) basicField.insertAdjacentElement("afterend", guideBox);
+  else if (tokenField) tokenField.insertAdjacentElement("afterend", guideBox);
+  else fieldsWrap.append(guideBox);
   fieldsWrap.insertAdjacentElement("afterend", warningBox);
   fieldsWrap.insertAdjacentElement("afterend", testRow);
 }

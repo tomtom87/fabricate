@@ -827,15 +827,15 @@ export function addRemoteModal() {
       },
       {
         name: "token_env",
-        label: "Token / password env var",
+        label: "Environment variable holding the token",
         type: "text",
         required: false,
         placeholder: "FABRICATE_REMOTE_TOKEN",
-        hint: "Local environment variable NAME holding the shared secret (not the secret itself). Stored by reference only in remotes.toml.",
+        hint: "Type the NAME of a variable you set in your shell, e.g. FABRICATE_REMOTE_TOKEN — never the token itself.",
       },
       {
         name: "basic_user_env",
-        label: "Basic username env var",
+        label: "Environment variable holding the username",
         type: "text",
         required: false,
         placeholder: "FABRICATE_REMOTE_USER",
@@ -913,12 +913,134 @@ export function remoteDraftWarning(values) {
   return "This is a public endpoint over plain http:// — your credentials would travel unencrypted. Use https:// for a public route.";
 }
 
+/** True iff s is a valid shell environment variable name. */
+export function isValidEnvVarName(s) {
+  return typeof s === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(s);
+}
+
+/** The field error for an env var field holding a pasted secret, not a name. */
+export const ENV_VAR_NAME_WARNING =
+  "Enter an environment variable name (letters, numbers, underscores, e.g. FABRICATE_REMOTE_TOKEN) — do not paste the secret value itself.";
+
+/**
+ * The token_env field's label/placeholder per auth mode. In basic mode
+ * the field holds the HTTP Basic PASSWORD (the username lives in its
+ * own variable, basic_user_env); bearer and unknown modes hold the
+ * token. "none" hides the field.
+ */
+export function remoteEnvVarFieldModel(authMode) {
+  if (authMode === "basic") {
+    return {
+      visible: true,
+      label: "Environment variable holding the password",
+      placeholder: "FABRICATE_REMOTE_PASSWORD",
+      tip: "The name of a shell environment variable that holds the HTTP Basic password. The username goes in its own variable below. Only the names are saved in remotes.toml.",
+    };
+  }
+  if (authMode === "none") {
+    return { visible: false, label: "", placeholder: "", tip: "" };
+  }
+  return {
+    visible: true,
+    label: "Environment variable holding the token",
+    placeholder: "FABRICATE_REMOTE_TOKEN",
+    tip: "The name of a shell environment variable that holds the remote daemon's token. Fabricate reads the token from it when connecting; only the name is saved in remotes.toml.",
+  };
+}
+
+const ENV_GUIDE_STEP1 = "Set the secret in your shell before launching Fabricate:";
+
+/**
+ * The "How to set this up" guide for the Add-remote env var fields.
+ * null for auth mode "none". A typed name is used in the export
+ * commands only when it is a valid env var name; a blank or invalid
+ * (e.g. pasted-secret) value falls back to the default name, so the
+ * guide never echoes a secret.
+ */
+export function remoteEnvSetupGuide(values) {
+  const v = values && typeof values === "object" ? values : {};
+  const mode = typeof v.auth_mode === "string" ? v.auth_mode : "";
+  if (mode === "none") return null;
+  const pick = (raw, fallback) => {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    return s !== "" && isValidEnvVarName(s) ? s : fallback;
+  };
+  if (mode === "basic") {
+    const userVar = pick(v.basic_user_env, "FABRICATE_REMOTE_USER");
+    const passVar = pick(v.token_env, "FABRICATE_REMOTE_PASSWORD");
+    return {
+      title: "How to set this up",
+      commands: [
+        `export ${userVar}="username"`,
+        `export ${passVar}="password"`,
+      ],
+      note: "Must match your reverse proxy's HTTP Basic credentials.",
+      steps: [
+        ENV_GUIDE_STEP1,
+        `Type only each variable name (${userVar}, ${passVar}) in the boxes above — never paste the secret itself. Fabricate reads the secrets from your environment when connecting and only saves the variable names in remotes.toml.`,
+      ],
+    };
+  }
+  const tokenVar = pick(v.token_env, "FABRICATE_REMOTE_TOKEN");
+  return {
+    title: "How to set this up",
+    commands: [`export ${tokenVar}="your-secret-token"`],
+    note: "Must match the token configured on the remote fabricated daemon.",
+    steps: [
+      ENV_GUIDE_STEP1,
+      `Type only the variable name (${tokenVar}) in the box above — never paste the secret itself. Fabricate reads the secret from your environment when connecting and only saves the variable name in remotes.toml.`,
+    ],
+  };
+}
+
+/**
+ * ENV_VAR_NAME_WARNING for each env var field that is relevant to the
+ * auth mode, non-empty after trimming, and not a valid env var name.
+ * bearer: token_env; basic: token_env and basic_user_env; none: {}.
+ * Empty fields produce no entry.
+ */
+export function remoteEnvVarNameErrors(values) {
+  const v = values && typeof values === "object" ? values : {};
+  const mode = typeof v.auth_mode === "string" ? v.auth_mode : "";
+  const relevant = {
+    token_env: mode !== "none",
+    basic_user_env: mode === "basic",
+  };
+  const errors = {};
+  for (const field of ["token_env", "basic_user_env"]) {
+    if (!relevant[field]) continue;
+    const s = typeof v[field] === "string" ? v[field].trim() : "";
+    if (s !== "" && !isValidEnvVarName(s)) errors[field] = ENV_VAR_NAME_WARNING;
+  }
+  return errors;
+}
+
+/**
+ * The error text shown after "Test connection", with a plain-English
+ * fix appended when the daemon reports an environment variable that is
+ * not set or empty. Other strings pass through unchanged; non-strings
+ * give "".
+ */
+export function remoteTestErrorHint(message) {
+  if (typeof message !== "string") return "";
+  const m = message.match(
+    /environment variable (`?)([A-Za-z_][A-Za-z0-9_]*)\1? .*is (not set|empty)/,
+  );
+  if (!m) return message;
+  return (
+    message +
+    ` — Fix: run export ${m[2]}="<secret>" in your shell, then restart Fabricate from that shell.`
+  );
+}
+
 /**
  * Validate an Add-remote-daemon draft. Name is required; the URL is
  * required and must start with http:// or https://; token_env is
  * required for bearer and basic; basic_user_env is required for basic;
- * none requires neither. Returns {ok, errors, values} with trimmed
- * values and a default auth_mode of "bearer".
+ * none requires neither. A relevant env var field that is non-empty
+ * but not a valid env var name is rejected with ENV_VAR_NAME_WARNING.
+ * Returns {ok, errors, values} with trimmed values and a default
+ * auth_mode of "bearer".
  */
 export function validateRemoteDraft(values) {
   const v = values && typeof values === "object" ? values : {};
@@ -942,6 +1064,15 @@ export function validateRemoteDraft(values) {
   }
   if (authMode === "basic" && basicUserEnv === "") {
     errors.basic_user_env = "Basic username env var is required";
+  }
+  for (const [field, msg] of Object.entries(
+    remoteEnvVarNameErrors({
+      auth_mode: authMode,
+      token_env: tokenEnv,
+      basic_user_env: basicUserEnv,
+    }),
+  )) {
+    errors[field] = msg;
   }
 
   return {
