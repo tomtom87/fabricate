@@ -2,6 +2,10 @@
 
 ![Fabricate logo: a pixel-art 10-Sefirot tree beside the 8-bit FABRICATE wordmark](assets/fabricate-logo.png)
 
+![Fabricate desktop app walkthrough](assets/fabricate-demo.gif)
+
+*The desktop app moving through the Factory Floor, Review & Gates, Code Graph, Config & Plugins, the Wizard, and the Add Remote Daemon dialog.*
+
 Fabricate is a self-hosted, autonomous, event-driven, local-first software
 factory, written in Rust. A headless daemon (`fabricated`) routes events onto
 lanes and runs the stages — planner, plan writer, grill, coder, gate, merge
