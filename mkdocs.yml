@@ -3,7 +3,7 @@ site_description: A self-hosted, autonomous, event-driven, local-first software 
 repo_url: https://github.com/tomtom87/fabricate
 repo_name: tomtom87/fabricate
 docs_dir: docs
-site_url: https://fabricate.readthedocs.io/en/stable/
+site_url: https://fabricate.readthedocs.io/en/latest/
 
 hooks:
   - docs/hooks/repo_links.py

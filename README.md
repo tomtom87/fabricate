@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%20or%20newer-orange.svg)](https://www.rust-lang.org)
 [![Status](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0)
-[![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](https://fabricate.readthedocs.io/en/stable/)
+[![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](https://fabricate.readthedocs.io/en/latest/)
 
 [Quickstart](#quickstart) · [Features](#features) · [Architecture](#architecture) · [Desktop](#desktop) · [Docs](#docs) · [Roadmap](#roadmap)
 
@@ -212,7 +212,7 @@ proven, and what is not, is in [docs/proven.md](docs/proven.md).
 ## Docs
 
 The full documentation is published at
-[Read the Docs](https://fabricate.readthedocs.io/en/stable/) and is also in
+[Read the Docs](https://fabricate.readthedocs.io/en/latest/) and is also in
 [docs/](docs/index.md). Start with
 [What is proven, and what is not](docs/proven.md).
 
