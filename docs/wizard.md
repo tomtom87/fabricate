@@ -1,10 +1,15 @@
-# The hardware wizard (M3, CLI)
+# The hardware wizard
 
 The wizard answers three questions about a machine before the factory runs on
 it: **what is it** (CPU, RAM, disk, GPU, and a tier), **will coworktree save
 space here**, and **does the factory run stably on it** (a flow check and a
-canary, as a pass or fail report). This is the CLI side. The wizard screen
-waits for the GUI (M2).
+canary, as a pass or fail report). This page describes the CLI
+(`fabricated wizard`). The desktop app also has a Wizard tab (hardware
+probe, onboard a repo, readiness check, network probe); see [gui.md](gui.md).
+
+![Wizard tab of the Fabricate desktop app after a hardware probe: the summary line and tables of tier, CPU, RAM, disk, GPU, filesystem, backend, LAN interfaces and detected tools](assets/screen-wizard.png)
+
+*The desktop Wizard tab after running the hardware probe.*
 
 It is event driven (RULES.md §1) and runs as a worker stage, like the others
 ([workers.md](workers.md)):
@@ -145,8 +150,7 @@ reason shows in `fabricated state` under `autonomy`.
 
 ## Not built
 
-- The wizard screen (M2), and any tuning of lane slots from the tier: the tier
-  only suggests.
+- Any tuning of lane slots from the tier: the tier only suggests.
 - A GPU benchmark; AMD and Intel GPUs on Linux (named by `lspci`, not counted).
 - Windows hardware detection (the benchmarks run, the OS-level numbers do not).
 - Measured tier thresholds. They are defaults until there is data.

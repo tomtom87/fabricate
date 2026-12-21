@@ -112,7 +112,7 @@ Route those on in `fabricate.toml`, for example `plan.revise` and
 ## Not built yet
 
 - Fabricate does not write specs or plans, or commit them: a planner does
-  that (M6 harness). The grill edits the plan's history section in the
+  that (coder harness). The grill edits the plan's history section in the
   working tree; committing it is the planner's or steward's job.
 - The reviewer runs in a worker process (`fabricated work grill`, see
   [workers.md](workers.md)), so a slow one holds only its own lane. An

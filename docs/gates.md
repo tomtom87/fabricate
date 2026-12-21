@@ -145,8 +145,8 @@ fabricated --config fabricate.toml resolve T-12 fail --reason "split this"
 gate stage releases it (`gate.passed`, with `resolved_by`) or fails it
 (`gate.failed`, counted towards escalation). Resolving a change that is not
 held is refused, and the worker finishes the job failed with that reason. The
-GUI will resolve held changes the same way, by emitting this event (M10's
-exit, waiting on M2).
+desktop app's Review & Gates tab resolves held changes the same way
+(Pass / Fail), by emitting this event; see [gui.md](gui.md).
 
 ## State
 
@@ -157,8 +157,6 @@ lists them under `gates`.
 
 ## Not built
 
-- The GUI: holding is visible in `state`, and resolving is by `fabricated
-  resolve` until M2.
 - Coverage formats other than LCOV, and per-line coverage of only the changed
   lines (the gate works per changed file).
 - Blast radius beyond the files themselves (callers, dependants).

@@ -3,7 +3,8 @@
 **Status:** foundation, 2026-12-03 ICT. This is the agreed plan for the
 new repository, not an implementation.
 **Licence:** MIT. Copyright (c) 2026 Tom Whitbread. See [LICENSE](../LICENSE).
-**Visibility:** this repository stays private until Tom decides otherwise.
+**Visibility:** the repository was private during development and is public
+since 21 December 2026, with v0.1.0 released.
 **Supersedes:** the 2026-11-20 packaging design log in Thicket
 (`docs/design/fabricate-packaging.md` in `tomtom87/countrycoyote`). That
 document proposed extracting the live Python pipeline into a package. The
@@ -284,14 +285,22 @@ Carried forward from that log:
 - Do not overclaim autonomy until the factory has completed real tickets
   unaided. Frame early releases honestly.
 
-## 7. Milestone plan
+## 7. Build plan and status
 
 Path from this empty repository to a usable v1. Dates are not committed.
-A milestone is not done until it meets its exit, including a flow-test
-scenario where one is named.
+A part of the plan is not done until it meets its exit, including a
+flow-test scenario where one is named.
 
 Implementation of the daemon and GUI is **out of scope for this foundation
 slice**. The slice ends when this plan is on `main`.
+
+**v0.1.0 shipped** on 21 December 2026 with everything in the status table
+below marked built (the headless daemon and CLI, the Tauri v2 desktop app
+with Factory Floor, Review & Gates, Code Graph, Config & Plugins and Wizard,
+remote daemon connections, the MCP server, recipes and packaging scripts).
+**Post-v0.1 roadmap:** the items still open are listed in the "Waiting on"
+column and in §8, for example macOS and Windows desktop builds, telemetry,
+a bundled System 1 engine and live GUI updates.
 
 ### Status at a glance (2026-12-03)
 
@@ -299,33 +308,33 @@ slice**. The slice ends when this plan is on `main`.
 exit as written still needs the GUI. What each result does and does not show
 is on [proven.md](proven.md).
 
-| | Milestone | Status | Flow | Waiting on |
-|---|---|---|---|---|
-| M0 | Plan and skeleton | Done | | |
-| M1 | Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, a crash between the event and its dedupe record can still duplicate one; a stalled connection is closed after a read timeout since 2026-12-13) |
-| M2 | Desktop shell | Built (Tauri v2, s45, [gui.md](gui.md)); remote daemon connections built in s48 (HTTP control API, CLI remotes, GUI host switcher) | Linux x86_64 binary built & verified live | macOS/Windows packaging; TLS in the built-in client (today: Tailscale/SSH tunnel/reverse proxy); live GUI updates |
-| M3 | Hardware wizard | Built (CLI) | [F10](flow/F10-wizard.md) | the wizard screen (M2); GPU benchmark; measured tiers |
-| M4 | Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem; lane UI (M2) |
-| M5 | Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md); one issue end to end with real Qwen ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)) | one issue only (#4, 2026-12-11): real Qwen as planner, plan writer and grill reviewer, and real `gh` read the issue, but the pull request was answered by a fake `gh` and the remote was a local bare repository; spec and plan each needed two attempts; the webhook source is built ([F18](flow/F18-webhook.md)), and an `issue-source` stage now turns its `forge.issue.opened` into the issue file, `ticket.opened` and `issue.fetched` for the planner ([F20](flow/F20-issue-webhook.md)), shown with signed POSTs from the test and a fake `gh`; a half-done fetch (file without `issue.fetched`) is completed by the next job, shown with hand-written leftovers, not a real crash; still no real GitHub delivery |
-| M6 | Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
-| M7 | Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
-| M8 | Floor view | Built (s45, [gui.md](gui.md)) | Verified in Tauri desktop app | live push updates (currently manual refresh) |
-| M9 | Plant Manager | Built (CLI + GUI review screen in s45, [gui.md](gui.md)) | [F13](flow/F13-plant-manager.md) | a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
-| M10 | Gates and System 1 | Built (CLI + GUI gate resolution in s45, [gui.md](gui.md)), adapter only | [F11](flow/F11-gates.md) | an engine (none is bundled) |
-| M11 | Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
-| M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | a recorded clean-machine GUI run of the exit |
-| | Outside watchdog (RULES §1) | Built | [F14](flow/F14-watchdog.md) | Windows |
+| Feature | Status | Flow | Waiting on |
+|---|---|---|---|
+| Plan and skeleton | Done | | |
+| Daemon core | Built | [F1](flow/F1-event-routed.md), [F2](flow/F2-job-lifecycle.md), [F3](flow/F3-single-writer.md); webhook source [F18](flow/F18-webhook.md) and control channel [F19](flow/F19-control.md) added 2026-12-11 | a real GitHub delivery through the webhook (loopback-only HTTP, a crash between the event and its dedupe record can still duplicate one; a stalled connection is closed after a read timeout since 2026-12-13) |
+| Desktop shell | Built (Tauri v2, s45, [gui.md](gui.md)); remote daemon connections built in s48 (HTTP control API, CLI remotes, GUI host switcher) | Linux x86_64 binary built & verified live | macOS/Windows packaging; TLS in the built-in client (today: Tailscale/SSH tunnel/reverse proxy); live GUI updates |
+| Hardware wizard | Built (CLI + Wizard tab in the desktop app, s46) | [F10](flow/F10-wizard.md) | GPU benchmark; measured tiers |
+| Worktrees | Built | [F4](flow/F4-ticket-worktree.md), [F5](flow/F5-ticket-closed.md) | a real `git-coworktree` run on a copy-on-write filesystem |
+| Specs, plans, grill | Built; issue source (`fabricated issue`) and planner stage added 2026-12-10 ([F16](flow/F16-planner.md)) | [F6](flow/F6-spec-plan-grill.md); one issue end to end with real Qwen ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)) | one issue only (#4, 2026-12-11): real Qwen as planner, plan writer and grill reviewer, and real `gh` read the issue, but the pull request was answered by a fake `gh` and the remote was a local bare repository; spec and plan each needed two attempts; the webhook source is built ([F18](flow/F18-webhook.md)), and an `issue-source` stage now turns its `forge.issue.opened` into the issue file, `ticket.opened` and `issue.fetched` for the planner ([F20](flow/F20-issue-webhook.md)), shown with signed POSTs from the test and a fake `gh`; a half-done fetch (file without `issue.fetched`) is completed by the next job, shown with hand-written leftovers, not a real crash; still no real GitHub delivery |
+| Coder harness, hooks, merge | Built; the GitHub adapter was run twice against the real `gh`, including `[merge] token` ([forge probe](forge-probe.md)); the flows use a fake; one real Qwen Code run through the whole chain ([qwen-coder](qwen-coder.md)) | [F7](flow/F7-coder-hooks.md), [F8](flow/F8-merge-pr.md) | a real coder CLI; a token that can create a scratch repo; the env-reference path against real `gh` |
+| Repo readiness | Built | [F9](flow/F9-repo-readiness.md) | more languages |
+| Floor view | Built (s45, [gui.md](gui.md)) | Verified in Tauri desktop app | live push updates (currently manual refresh) |
+| Plant Manager | Built (CLI + Review & Gates tab in s45, [gui.md](gui.md)) | [F13](flow/F13-plant-manager.md) | a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
+| Gates and System 1 | Built (CLI + GUI gate resolution in s45, [gui.md](gui.md)), adapter only | [F11](flow/F11-gates.md) | an engine (none is bundled) |
+| Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
+| Usable v1 | Built (docs side and desktop app shipped in v0.1.0) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | a recorded clean-machine GUI run of the exit |
+| Outside watchdog (RULES §1) | Built | [F14](flow/F14-watchdog.md) | Windows |
 
-### Phase 0 — Foundation
+### Foundation
 
-**M0. Plan and skeleton (this slice).** README, this plan, [RULES.md](RULES.md),
+**Plan and skeleton (foundation slice).** README, this plan, [RULES.md](RULES.md),
 MIT `LICENSE`, contributing notes, `recipes/` placeholder, and a
-`.gitignore` that keeps secrets out. The repository remains private.
+`.gitignore` that keeps secrets out. The repository was private at that point.
 **Exit:** this commit is on `main`. **Status:** done (`a3ce8c9`).
 
-### Phase 1 — Core plant
+### Core plant
 
-**M1. Daemon core.** Rust workspace, event bus, `fabricate.toml`, secrets
+**Daemon core.** Rust workspace, event bus, `fabricate.toml`, secrets
 by reference, an inbox contract, and routing onto at least one lane. No
 timers in the core.
 **Exit:** unit tests plus a first flow scenario: an event is emitted, routed,
@@ -336,7 +345,8 @@ crates are on `main`, with flow scenarios [F1](flow/F1-event-routed.md)
 into a lane slot, finished, and the next one claimed) and a no-timers guard
 all passing locally. CI runs locally through
 `scripts/check.sh` until the workflow in `docs/ci/` is enabled. Workers that
-run claimed jobs came with M6 ([workers.md](workers.md)).
+run claimed jobs came with the workers and coder harness
+([workers.md](workers.md)).
 Added 2026-12-11: the forge webhook source ([webhook.md](webhook.md),
 [F18](flow/F18-webhook.md)) and the control channel ([control.md](control.md),
 [F19](flow/F19-control.md)). Not yet covered for them: a real GitHub delivery
@@ -384,7 +394,7 @@ Added 2026-12-14: hot config reload ([mcp.md](mcp.md)): a running `fabricated ru
 Added 2026-12-14: ETAs account for time already spent (s29, [mcp.md](mcp.md)): each open ticket's `eta_ms` in `project_status.timing` now counts only the time left in its current stage, `max(0, stage median - in_stage_ms)`, plus the medians of the later stages, and each ticket carries an `overdue` flag, true when it has spent longer than its current stage's median.
 Added 2026-12-14: module-level code graph (s30, [mcp.md](mcp.md)): `code_graph` takes an optional `level` (`crate` by default, or `module`; also `fabricated graph --modules`), and the module level adds each crate's modules as nodes with `contains` and `uses` edges alongside the crate graph. Module files come from following `mod NAME;` declarations; `#[path]`, `include!`, macros and `cfg` are not followed, and `mod` cycles are guarded.
 
-**M2. Desktop shell.** The chosen GUI stack talks to the daemon. The
+**Desktop shell.** The chosen GUI stack talks to the daemon. The
 operator can sign in or unlock the local factory and see a placeholder
 floor and daemon health.
 **Exit:** the app starts on a documented platform set and shows live health
@@ -398,7 +408,7 @@ multi-language Code Graph (SVG), and Config & Plugins (with dry-run diff
 preview). Excluded from the root Cargo workspace so headless machines without
 WebKit/GTK stay green; built and verified live on Linux x86_64.
 
-**M3. Hardware wizard.** Benchmarks CPU, RAM, disk, and GPU; detects git
+**Hardware wizard.** Benchmarks CPU, RAM, disk, and GPU; detects git
 version and copy-on-write filesystem support; writes a machine profile;
 runs the flow check and canary.
 **Exit:** the wizard produces a profile and a pass or fail stability report,
@@ -416,14 +426,14 @@ harness and merge hooks into a scratch remote with a dry-run forge. The
 result is a pass or fail report in `state/wizard/` and `wizard.verified`; the
 operator is told whether coworktree savings apply. `fabricated wizard` exits
 non-zero on a fail. Autonomy can optionally wait on a passing report
-(`[wizard] require_verified`, default off). Not built: the wizard screen (waits
-for M2), a GPU benchmark, AMD/Intel GPU detection on Linux, Windows OS-level
-numbers, measured tier thresholds, and applying the tier to lane slots (it
-only suggests).
+(`[wizard] require_verified`, default off). The desktop app has a Wizard tab
+(s46, [gui.md](gui.md)). Not built: a GPU benchmark, AMD/Intel GPU detection
+on Linux, Windows OS-level numbers, measured tier thresholds, and applying the
+tier to lane slots (it only suggests).
 
-### Phase 2 — Factory loop
+### Factory loop
 
-**M4. Worktrees.** `git-coworktree` is the default when git is 2.36 or
+**Worktrees.** `git-coworktree` is the default when git is 2.36 or
 newer and the filesystem is APFS, btrfs, or XFS; otherwise `git worktree
 add`. The wizard and the lane UI show which path is active.
 **Exit:** opening a ticket lane creates a worktree with the chosen backend;
@@ -432,10 +442,10 @@ tests cover both paths.
 [F4](flow/F4-ticket-worktree.md) and [F5](flow/F5-ticket-closed.md); the
 active backend is recorded on each ticket and in machine state, and closing
 a ticket removes its worktree with that backend (dirty trees are refused,
-the branch is kept). The wizard reports it (M3, CLI). Not built: showing it
-in a wizard or lane UI (M2).
+the branch is kept). The wizard reports it (CLI). The desktop Wizard tab
+shows the machine profile, including the backend ([gui.md](gui.md)).
 
-**M5. Specs, plans, and grill.** Spec format and lint, size limits from
+**Specs, plans, and grill.** Spec format and lint, size limits from
 [RULES.md](RULES.md), plan then grill by a fresh reviewer, rejected plans
 kept and revised.
 **Exit:** a sample ticket goes issue → spec → plan → grill pass or fail,
@@ -455,7 +465,7 @@ and coder, and real `gh` read the issue
 ([qwen-coder.md](qwen-coder.md#one-issue-end-to-end-with-qwen-writing-the-plan-too-issue-4-2026-12-11)).
 Limits of that run: one issue, one model; the pull request was answered by a
 fake `gh` and the remote was a local bare repository. On 2026-12-13 issue #5 (DRY: `RepoRef::from_config`) went the whole way on the real forge: real `gh`, real Qwen at every model step, a real push and [PR #6](https://github.com/tomtom87/fabricate/pull/6), merged as `73f2689` with issue #5 closed (see [proven.md](proven.md)); the Plant Manager review was requested but no decision was recorded. Not built: committing the
-grill history (M6 harness and steward). Added 2026-12-11: an `issue-source` stage bridges the webhook source
+grill history (coder harness and steward). Added 2026-12-11: an `issue-source` stage bridges the webhook source
 ([F18](flow/F18-webhook.md)) to the planner. A `forge.issue.opened` delivery
 routed to it becomes the issue file, `ticket.opened` and `issue.fetched`, which
 the planner stage reads ([F20](flow/F20-issue-webhook.md)). That flow uses
@@ -467,7 +477,7 @@ events alone (no drain by hand). The stages run in their own `work` processes,
 not inside the daemon. Added 2026-12-13: `fabricated issue` now emits `ticket.opened` before `issue.fetched` (the
 stage order), so a crash between them can no longer start the planner on an unopened ticket or announce an issue twice on a re-run.
 
-**M6. Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
+**Coder harness and hooks.** Briefing hooks, end-of-task lint and TDD
 hooks, merge hooks. A failed spec check returns for re-spec, not a retry
 spiral.
 **Exit:** a canary ticket is implemented in a worktree with hooks, and a
@@ -487,14 +497,14 @@ and rejections go back to the coder and are revised in place, with every
 attempt kept; after the budget the ticket escalates for re-spec. The
 canary was exercised with a fake `gh` and a local bare remote. On
 2026-12-03 the merge stage also opened two real pull requests through the real
-`gh` on a private repository (inherited `GH_TOKEN`, then `[merge] token` from
+`gh` on the then-private repository (inherited `GH_TOKEN`, then `[merge] token` from
 a file, with a sentinel in the process environment) and both were closed
 unmerged; the adapter needed no change ([forge-probe.md](forge-probe.md)). Not built: GitHub through the API without `gh`,
 other forges, merging the PR, and a real coder adapter. The outside
 watchdog for a crashed worker's orders is built (see
 [watchdog.md](watchdog.md), [F14](flow/F14-watchdog.md)).
 
-**M7. Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
+**Repo readiness.** Greenfield scaffolding; existing-repo benchmarks,
 smoke tests, and a TDD audit. Autonomy remains off until the gate is green.
 **Exit:** both paths are demonstrated in flow tests.
 **Status (2026-12-03):** built; both paths are demonstrated by
@@ -515,14 +525,14 @@ a file, any limit on the benchmark timings (no measured data), a re-audit
 trigger when the repo changes. The outside watchdog now flags a hung build
 (an order active past a threshold; [watchdog.md](watchdog.md)).
 
-### Phase 3 — Operator experience
+### Operator experience
 
-**M8. Floor view.** Live lane per ticket, agent on each lane, ETAs from
+**Floor view.** Live lane per ticket, agent on each lane, ETAs from
 run history, stale-data dimming, and a Need you bar. Fresh visual design.
 **Exit:** an operator can watch and act from the GUI without using the
 terminal for ordinary work.
 
-**M9. Plant Manager.** Official CLIs for Claude, Grok Build, Codex, and
+**Plant Manager.** Official CLIs for Claude, Grok Build, Codex, and
 Gemini, used for interactive review and check-in from the GUI.
 **Exit:** a plan or pull request can be reviewed that way without a
 required metered API key for those providers.
@@ -538,14 +548,14 @@ replaceable template to `state/plant-manager/<ticket>/`, and announces
 operator's own CLI; `fabricated pm decide <ticket> approve|revise|respec`
 records one decision per review and emits `pm.approved`, `pm.revise` (taken
 by the coder like a review rejection) or `pm.respec`, routed by config. The
-GUI review screen waits for M2.
+desktop Review & Gates tab is the GUI's review screen (s45, [gui.md](gui.md)).
 Added 2026-12-13 (Tom approved: opt-in): `[plant_manager] post_decisions = true`
 (default false) makes `pm decide` also post the decision as a comment on the
 ticket's pull request or `GH-<n>` issue through the `Forge` adapter. Tested
 with a fake `gh` only (spec s12); a failed post is reported, not retried, and
 does not undo the decision.
 
-**M10. Gates and System 1.** Gates as a first-class stage. Support for a
+**Gates and System 1.** Gates as a first-class stage. Support for a
 local-hosted Jev-style System 1 engine. Blast-radius checks, fail-closed
 coverage, anti-spiral re-verification.
 **Exit:** a change can be held at a gate and resolved from the GUI.
@@ -561,16 +571,15 @@ pass, fail or hold with a reason. It announces `gate.passed`, `gate.failed`
 `max_failures` on one spec `gate.escalated` for re-spec, then `gate.blocked`
 until the spec changes (anti-spiral). A held change is resolved by a
 `gate.resolve` event (`fabricated resolve <ticket> pass|fail`), which is what
-the GUI will emit. System 1 is adapter-only, per the open decision (§8): a
+the desktop GUI emits. System 1 is adapter-only, per the open decision (§8): a
 `System1` interface, a built-in rule-based adapter, and a `command` adapter
 that speaks a JSON protocol to any local engine; no model is bundled. Not
-built: resolving from the GUI (M2), a bundled engine, coverage formats other
-than LCOV, blast radius beyond the changed files, and System 1 outside the
-gate.
+built: a bundled engine, coverage formats other than LCOV, blast radius
+beyond the changed files, and System 1 outside the gate.
 
-### Phase 4 — Community and usable v1
+### Community and usable v1
 
-**M11. Recipes and telemetry.** At least one verifiable recipe (pinned
+**Recipes and telemetry.** At least one verifiable recipe (pinned
 versions plus a benchmark and canary report). Optional opt-out anonymous
 telemetry as in §3.12, off or unused until fields are confirmed.
 **Exit:** the example recipe verifies on a clean machine; telemetry can be
@@ -590,21 +599,21 @@ authenticated: reproduce by re-running). The example is
 [`recipes/baseline-cpu-only`](../recipes/baseline-cpu-only/); see
 [F12](flow/F12-recipes.md) and [recipes.md](recipes.md).
 
-**M12. Usable v1.** Quickstart, docs, single-host notes, and a honest
+**Usable v1.** Quickstart, docs, single-host notes, and a honest
 description of what is proven. A new operator can install the app, run the
 wizard, onboard a repo, and complete one ticket from the GUI.
-**Exit:** that path is flow-tested on a supported machine. Public release
-is still a separate decision by Tom (§8), even after v1 is usable.
+**Exit:** that path is flow-tested on a supported machine. v0.1.0 was
+released publicly on 21 December 2026.
 **Status (2026-12-03):** the docs side that needs no GUI is built. The
 [quickstart](quickstart.md) takes a fresh clone to a ticket through spec lint,
 grill, code, gate and merge with the scripted coder, reviewer and forge, and a
 review packet and decision; it is run by `scripts/quickstart.sh` and the
 [F15](flow/F15-quickstart.md) flow, and was run by hand on a fresh clone.
-[proven.md](proven.md) says, per milestone and flow, what is proven, how and
+[proven.md](proven.md) says, per feature and flow, what is proven, how and
 what is not. The watchdog also reports orders waiting in a lane with no worker
 running. The desktop app is built (Tauri v2, see [gui.md](gui.md)); a
-clean-machine run of the M12 exit (install, Wizard, onboard a repo, complete
-one ticket from the GUI) has not yet been recorded.
+clean-machine run of the usable-v1 exit (install, Wizard, onboard a repo,
+complete one ticket from the GUI) has not yet been recorded.
 
 ## 8. Open decisions for Tom
 
@@ -614,13 +623,13 @@ held by Tom Whitbread. That is no longer an open question.
 
 Still open:
 
-1. **When to make the repository public.** It stays private until Tom says
-   otherwise. A secrets scan and a third-party licence check were run on
-   2026-12-03; the record is [release-readiness.md](release-readiness.md).
-   Those two checks found no secrets and no licence incompatibility with MIT
-   distribution. They are not by themselves a decision to publish.
-2. **GUI stack lock.** Tauri on the Rust core is the recommended start.
-   Confirm or name another isomorphic multi-platform stack before M2.
+1. **When to make the repository public.** Decided: the repository was made
+   public on 21 December 2026 and v0.1.0 was released. A secrets scan and a
+   third-party licence check were run on 2026-12-03; the record is
+   [release-readiness.md](release-readiness.md). Those two checks found no
+   secrets and no licence incompatibility with MIT distribution.
+2. **GUI stack lock.** Decided: Tauri v2 on the Rust core was chosen and
+   built (s45, [gui.md](gui.md)).
 3. **Telemetry default and fields.** Opt-out anonymous heartbeat and
    performance stats are agreed in principle. Confirm the default and the
    exact fields before any collection ships. Code and repo details are
@@ -638,14 +647,13 @@ Still open:
 
 ### Distribution target (confirmed by Tom, 2026-12-13)
 
-How Fabricate is to be installed once the repository is public and a release
-is cut. The packaging config and scripts for these channels were prepared in s49
+How Fabricate is installed. The repository is public and v0.1.0 is released
+(Linux x86_64 tarball); the other channels remain templates and unpublished.
+The packaging config and scripts for these channels were prepared in s49
 (see [packaging.md](packaging.md)): Tauri `.deb`/`.rpm`/`.AppImage` bundle
 config, the headless Linux `install.sh`, the release tarball builder, the
 Homebrew formula template, `cargo-binstall` metadata, and a standalone
-`fabricate-watchdog` binary. They are ready for when Tom decides to
-publish. The repository remains private and nothing is tagged, released or
-published; making the repository public is still open decision 1.
+`fabricate-watchdog` binary.
 
 | Platform | Channel |
 |---|---|
@@ -662,8 +670,10 @@ an earlier alternative and is not used here unless Tom reopens it.
 ## 9. Out of scope for this slice
 
 - A Rust or Tauri implementation, beyond mentioning the intended layout.
-- Choosing or changing repository visibility. It stays private.
-- Publishing, tagging a release, or adding a docs site.
+- Choosing or changing repository visibility (out of scope for that slice;
+  the repository was private then).
+- Publishing, tagging a release, or adding a docs site (out of scope for that
+  slice).
 - Extracting or copying code from Thicket, inflight, or graph-review.
 - Enabling telemetry.
 - Any change to Thicket production, staging, queues, or pipeline controls.

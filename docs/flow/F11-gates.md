@@ -3,9 +3,10 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_gates.rs`](../../crates/fabricate-daemon/tests/flow_gates.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_gates`.
 
-M10 without the GUI. Real `fabricated` processes (the dispatcher, and `work`
-processes for the `coder`, `gate` and `merge` lanes), real git and worktrees,
-a local bare remote, a fake coder and a fake `gh`. No real forge, no model.
+The gates without the GUI. Real `fabricated` processes (the dispatcher, and
+`work` processes for the `coder`, `gate` and `merge` lanes), real git and
+worktrees, a local bare remote, a fake coder and a fake `gh`. No real forge,
+no model.
 Design: [docs/gates.md](../gates.md), [docs/system1.md](../system1.md).
 
 | Case | Shows |

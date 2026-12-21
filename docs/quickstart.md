@@ -35,7 +35,6 @@ cargo build --release -p fabricate-daemon
 export PATH="$PWD/target/release:$PATH"
 ```
 
-(The repository is private for now; clone it however you have access.)
 `fabricated` is the one binary. Check it: `fabricated` with no arguments prints
 its usage.
 

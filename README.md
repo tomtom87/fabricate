@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%20or%20newer-orange.svg)](https://www.rust-lang.org)
 [![Status](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0)
-[![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](docs/index.md)
+[![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](https://fabricate.readthedocs.io/en/stable/)
 
 [Quickstart](#quickstart) · [Features](#features) · [Architecture](#architecture) · [Desktop](#desktop) · [Docs](#docs) · [Roadmap](#roadmap)
 
@@ -206,13 +206,14 @@ Fabricate v0.1.0 is released. Linux x86_64 is the verified platform.
 | Recipes | |
 | Packaging scripts | |
 
-Milestone detail is in [docs/PLAN.md](docs/PLAN.md); what is proven, and what
-is not, is in [docs/proven.md](docs/proven.md).
+The full product plan and roadmap are in [docs/PLAN.md](docs/PLAN.md); what is
+proven, and what is not, is in [docs/proven.md](docs/proven.md).
 
 ## Docs
 
-Full documentation lives in [docs/](docs/index.md) and is set up to publish on
-Read the Docs (MkDocs). Start with
+The full documentation is published at
+[Read the Docs](https://fabricate.readthedocs.io/en/stable/) and is also in
+[docs/](docs/index.md). Start with
 [What is proven, and what is not](docs/proven.md).
 
 | Page | What it covers |
@@ -232,7 +233,7 @@ Read the Docs (MkDocs). Start with
 | [docs/readiness.md](docs/readiness.md) | The repo readiness gate |
 | [docs/packaging.md](docs/packaging.md) | Install script, release tarball, desktop bundles, Homebrew template |
 | [docs/proven.md](docs/proven.md) | What is proven, and what is not |
-| [docs/PLAN.md](docs/PLAN.md) | The full product plan and milestone status |
+| [docs/PLAN.md](docs/PLAN.md) | The full product plan: what v0.1.0 shipped and the post-v0.1 roadmap |
 | [docs/RULES.md](docs/RULES.md) | The factory defaults |
 
 ## Contributing & Licence

@@ -1,7 +1,25 @@
-# Desktop GUI (M2 / s45)
+# Desktop GUI
 
 Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
 (`fabricate-core`). Zero business logic is duplicated in the desktop layer.
+
+## Screenshots
+
+![Factory Floor of the Fabricate desktop app: the quickstart factory with its attention banner, ticket counts, coverage and pipeline lanes](assets/screen-factory-floor.png)
+
+*Factory Floor: the attention banner, ticket counts, coverage and the pipeline lanes of the selected factory.*
+
+![Review & Gates: ticket T-1 is selected and its Plant Manager briefing is shown with Approve, Revise and Respec buttons](assets/screen-review-gates.png)
+
+*Review & Gates: a ticket waiting for the Plant Manager decision, with its briefing and the Approve / Revise / Respec actions.*
+
+![Code Graph: crates and packages view of the Fabricate repository showing fabricate-daemon, fabricate-watchdog and fabricate-core](assets/screen-code-graph.png)
+
+*Code Graph: the crates and packages of the selected repository as a layered dependency graph.*
+
+![Config & Plugins: the structured configuration form grouped into Factory, Repo, Paths and Workers sections](assets/screen-config.png)
+
+*Config & Plugins: the structured configuration form, grouped by section.*
 
 ## Architecture
 
@@ -67,6 +85,9 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
      repository, git tool, state root, inbox, hardware wizard report, repo
      readiness, autonomy), each with a detail and hint. The check is
      read-only.
+
+  The tab also has a network probe (targets, optional detected LAN subnets)
+  that checks which hosts answer.
 
 ## Building and testing
 

@@ -1,6 +1,6 @@
 # Flow scenario F1: an event is emitted, routed, and observed as state
 
-**Milestone:** M1 (daemon core). **Test:**
+**Feature:** daemon core. **Test:**
 [`crates/fabricate-daemon/tests/flow_event_routed.rs`](../../crates/fabricate-daemon/tests/flow_event_routed.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_event_routed`.
 

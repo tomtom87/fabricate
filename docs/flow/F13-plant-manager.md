@@ -3,10 +3,11 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_plant_manager.rs`](../../crates/fabricate-daemon/tests/flow_plant_manager.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_plant_manager`.
 
-M9 without the GUI. Real `fabricated` processes (the dispatcher, and `work`
-processes for the `coder`, `gate`, `merge` and `plant-manager` lanes), real
-git and worktrees, a local bare remote, a fake coder and a fake `gh`. No
-review CLI is run, by design. Design: [docs/plant-manager.md](../plant-manager.md).
+The Plant Manager without the GUI. Real `fabricated` processes (the
+dispatcher, and `work` processes for the `coder`, `gate`, `merge` and
+`plant-manager` lanes), real git and worktrees, a local bare remote, a fake
+coder and a fake `gh`. No review CLI is run, by design. Design:
+[docs/plant-manager.md](../plant-manager.md).
 
 | Case | Shows |
 |---|---|

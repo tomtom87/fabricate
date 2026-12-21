@@ -1,6 +1,6 @@
 # Flow scenario F2: queue, claim, finish, claim the next
 
-**Milestone:** M1 follow-on (taking jobs off a lane). **Test:**
+**Feature:** daemon core, follow-on (taking jobs off a lane). **Test:**
 [`crates/fabricate-daemon/tests/flow_job_lifecycle.rs`](../../crates/fabricate-daemon/tests/flow_job_lifecycle.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_job_lifecycle`.
 
@@ -43,7 +43,7 @@ They are never routed to lanes, even by a catch-all route.
 
 ## What is not here yet
 
-Nothing runs the job. A worker (M6) watches for `job.claimed`, does the
+Nothing runs the job. A worker watches for `job.claimed`, does the
 work, then calls `fabricated finish`. A crashed worker is not detected by
 elapsed time (that would be a timer); the watchdog that flags a job running
 far too long is an external check and comes later. Only one process should

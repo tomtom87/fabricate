@@ -15,5 +15,5 @@ reviewer, and a fake coder whose behaviour is set per attempt. Harness:
 | `f7_code_written_before_the_test_is_refused_as_not_test_first` | a coder that edits `src/` in the test phase → `code.failed` at `test-first`, naming the file |
 | `f7_a_slow_coder_in_its_own_process_does_not_hold_the_factory` | the coder blocks in its code phase (on a FIFO, no timers); meanwhile the daemon routes and the specs worker lints a new spec, and `state` shows the coder's order active; released, it reports `code.done`, routed to review |
 
-Not covered: merge hooks and opening a pull request (the rest of the M6
-exit), and a real coder CLI.
+Not covered: merge hooks and opening a pull request (the rest of the coder
+harness and merge exit), and a real coder CLI.

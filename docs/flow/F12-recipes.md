@@ -3,7 +3,7 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_recipe.rs`](../../crates/fabricate-daemon/tests/flow_recipe.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_recipe`.
 
-M11's recipe and benchmark harness. Real `fabricated` processes, real git and
+The recipe and benchmark harness. Real `fabricated` processes, real git and
 scratch repos, working from a copy of the shipped example,
 [`recipes/baseline-cpu-only`](../../recipes/baseline-cpu-only/). No model, no
 network, no telemetry. Design: [docs/recipes.md](../recipes.md).

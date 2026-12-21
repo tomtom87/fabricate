@@ -1,4 +1,4 @@
-# Recipes (M11)
+# Recipes
 
 A recipe is a setup you can **check** and **run** instead of read and trust.
 It pins what it was made with, names the hardware tier it targets, and carries

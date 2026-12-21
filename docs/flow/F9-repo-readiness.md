@@ -3,9 +3,10 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_repo_readiness.rs`](../../crates/fabricate-daemon/tests/flow_repo_readiness.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_repo_readiness`.
 
-The M7 exit: both paths demonstrated. Real `fabricated` processes (the daemon,
-and `work` processes for the `readiness` and `coder` lanes), real git, and
-fixture repos in temp dirs only. Design: [docs/readiness.md](../readiness.md).
+The repo readiness exit: both paths demonstrated. Real `fabricated`
+processes (the daemon, and `work` processes for the `readiness` and `coder`
+lanes), real git, and fixture repos in temp dirs only. Design:
+[docs/readiness.md](../readiness.md).
 
 | Case | Shows |
 |---|---|

@@ -133,7 +133,7 @@ reads one, and `tests/no_timers.rs` allows `Instant::now` in that file only
 
 - Languages beyond python and rust for scaffolding; a Node or Go scaffold.
 - Mutation testing finer than emptying a file.
-- Machine-level benchmarks (CPU, RAM, disk, GPU) belong to the M3 wizard.
+- Machine-level benchmarks (CPU, RAM, disk, GPU) belong to the hardware wizard.
 - A readiness check on a pull request's branch, and re-audit on a schedule
   or on merge (an event that says the repo changed would trigger it).
 - Installing dependencies for the audit; the operator puts that in `build`.

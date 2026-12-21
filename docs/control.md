@@ -1,6 +1,6 @@
 # The control channel
 
-The control channel lets a local tool (a script, a future GUI) send
+The control channel lets a local tool (a script or another local tool) send
 commands to the factory. Each command is one line of JSON, and each gets one
 line of JSON back. Commands emit events into the inbox, the same
 contract `fabricated emit` uses; the running daemon (or the next

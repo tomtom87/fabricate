@@ -1,11 +1,12 @@
 # Contributing to Fabricate
 
-Thank you for wanting to help. Fabricate is a pre-release (v0.1 candidate)
-Rust project under the [MIT License](LICENSE): a headless daemon and CLI, an
+Thank you for wanting to help. Fabricate is a Rust project at the v0.1.0
+release, under the [MIT License](LICENSE): a headless daemon and CLI, an
 MCP server, and a Tauri desktop app.
 
-The repo is **private** until Tom decides to make it public. Until then,
-contribution is by arrangement with Tom.
+The repository is public at
+[https://github.com/tomtom87/fabricate](https://github.com/tomtom87/fabricate);
+contributions, issues and pull requests are welcome there.
 
 ## Before you write code
 

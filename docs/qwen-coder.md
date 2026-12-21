@@ -49,7 +49,7 @@ the spec or in a `[hooks] briefing` command.
 spec on stdout), also written by Qwen. One real issue went through, with
 `remote-coder` sending both Qwen jobs to the Linux host:
 
-1. **Issue.** A throwaway issue was created in the private repository
+1. **Issue.** A throwaway issue was created in the then-private repository
    (`tomtom87/fabricate#3`, "qwen-coder: print usage on --help") and read with
    the real `gh` 2.103.0 through `fabricated issue 3`. A missing issue (9999)
    came back as `fabricated: GraphQL: Could not resolve to an issue ...`, exit 1,

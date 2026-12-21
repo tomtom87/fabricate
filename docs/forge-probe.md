@@ -5,7 +5,7 @@ I wrote. This is the record of running it against the real one.
 
 ## What was run
 
-- **Where:** the private repository `tomtom87/fabricate` (it stayed private;
+- **Where:** the repository `tomtom87/fabricate` (then private;
   `docs/ci` and `.github/` were not touched).
 - **Tools:** `gh` 2.103.0, signed in through the `GH_TOKEN` environment
   variable (a fine-grained token with admin on that repository), on the
@@ -59,12 +59,12 @@ The first probe's `gh` inherited `GH_TOKEN` from the process, which is the
 case where `[merge] token` is unset. This second run is the other case: the
 adapter resolves a `[secrets.*]` reference and hands it to `gh` as `GH_TOKEN`.
 
-- **Where:** again the private repository `tomtom87/fabricate` (it stayed
-  private; `docs/ci` and `.github/` were not touched). A scratch private
+- **Where:** again the repository `tomtom87/fabricate` (then private;
+  `docs/ci` and `.github/` were not touched). A scratch private
   repository was preferred; `gh repo create tomtom87/fabricate-probe-token
   --private` failed with `Resource not accessible by personal access token
   (createRepository)`, so this token cannot create repositories and the
-  existing private repo was used, as the last resort the brief allowed.
+  existing then-private repo was used, as the last resort the brief allowed.
 - **Tools:** the same `gh` 2.103.0 and the same fine-grained token, the
   adapter built from `73e24f8`. The token was copied into a mode-0600 file
   *outside* the repository and named in config as

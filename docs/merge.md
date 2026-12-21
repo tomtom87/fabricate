@@ -72,7 +72,7 @@ failures.
 
 ## The forge adapter
 
-(Run against the real `gh` once, on a private repository: what matched the fake and what it does not show is in [forge-probe.md](forge-probe.md).)
+(Run against the real `gh` once, on a then-private repository: what matched the fake and what it does not show is in [forge-probe.md](forge-probe.md).)
 
 `Forge` (`crates/fabricate-core/src/forge.rs`) is the interface:
 
@@ -111,6 +111,6 @@ there. Whether v1 ships more than GitHub is still Tom's call
 
 - **Merging the pull request** and cleaning up after it (closing the
   ticket on merge). Merge hooks here end at the opened pull request.
-- **CI and review gates** on the pull request (M8 gates).
+- **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.

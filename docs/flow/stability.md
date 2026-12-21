@@ -59,10 +59,10 @@ After ticket-close landed, both suites were repeated on `185561f`
 
 ## 2026-12-03: specs, plans and grill under load (F6)
 
-After M5 landed, both suites were repeated on `d149a98` (8 workers × 25 =
-200). The daemon suite now includes F6 (spec → plan → grill, with a fake
-reviewer process per round) as well as F1–F5. The core suite includes the
-spec lint, grill and stage tests.
+After specs, plans and grill landed, both suites were repeated on `d149a98`
+(8 workers × 25 = 200). The daemon suite now includes F6 (spec → plan →
+grill, with a fake reviewer process per round) as well as F1–F5. The core
+suite includes the spec lint, grill and stage tests.
 
 | Suite | Commit | Runs (8 workers in parallel) | Failures |
 |---|---|---|---|
@@ -71,7 +71,7 @@ spec lint, grill and stage tests.
 
 ## 2026-12-03: workers and the coder harness under load (F7)
 
-After M6's workers and coder harness landed, both suites were repeated on
+After the workers and coder harness landed, both suites were repeated on
 `fc95ab9` (8 workers × 25 = 200), each twice. The daemon suite now includes
 F7 (the daemon plus `work` processes for three lanes, a fake reviewer and a
 fake coder, real git worktrees, and a coder held on a FIFO) as well as F1–F6,
@@ -98,12 +98,12 @@ tests.
 
 ## 2026-12-03: the readiness gate under load (F9)
 
-After M7 landed, both suites were repeated on `7cd32f0` (8 workers × 25 =
-200). The daemon suite now includes F9 (scaffold, audit, gate; a `readiness`
-worker; real git and fixture repos) as well as F1–F8. The core suite includes
-the readiness and scaffold tests, which build and test fixture projects
-(Python, and one Rust crate with `cargo clippy` and `cargo test`), so it is
-the slowest suite: about 3 minutes for 200 runs.
+After repo readiness landed, both suites were repeated on `7cd32f0`
+(8 workers × 25 = 200). The daemon suite now includes F9 (scaffold, audit,
+gate; a `readiness` worker; real git and fixture repos) as well as F1–F8.
+The core suite includes the readiness and scaffold tests, which build and
+test fixture projects (Python, and one Rust crate with `cargo clippy` and
+`cargo test`), so it is the slowest suite: about 3 minutes for 200 runs.
 
 | Suite | Commit | Runs (8 workers in parallel) | Failures |
 |---|---|---|---|
@@ -112,12 +112,12 @@ the slowest suite: about 3 minutes for 200 runs.
 
 ## 2026-12-03: the hardware wizard under load (F10)
 
-After M3's CLI wizard landed, both suites were repeated on `f59d42c` (8 workers ×
-25 = 200). The daemon suite now includes F10 (`fabricated wizard`, and the
-daemon plus a `work wizard` process; real git, scratch repos, a canary
-through the coder harness and merge hooks into a local bare remote) as well
-as F1–F9. The core suite includes the hardware and wizard tests, whose
-benchmarks run on small workloads there.
+After the CLI wizard landed, both suites were repeated on `f59d42c`
+(8 workers × 25 = 200). The daemon suite now includes F10 (`fabricated
+wizard`, and the daemon plus a `work wizard` process; real git, scratch
+repos, a canary through the coder harness and merge hooks into a local bare
+remote) as well as F1–F9. The core suite includes the hardware and wizard
+tests, whose benchmarks run on small workloads there.
 
 | Suite | Commit | Runs (8 workers in parallel) | Failures |
 |---|---|---|---|
@@ -126,7 +126,7 @@ benchmarks run on small workloads there.
 
 ## 2026-12-03: gates and System 1 under load (F11)
 
-After M10's gate stage and System 1 adapter landed, both suites were repeated
+After the gate stage and System 1 adapter landed, both suites were repeated
 on `77db0ce` (8 workers × 25 = 200), in a separate worktree of that commit. The
 daemon suite now includes F11 (the daemon plus `coder`, `gate` and `merge`
 workers, real git, a local bare remote, a fake `gh`, the rule-based and
@@ -140,7 +140,7 @@ core suite includes the gate, System 1 and coder (`gate.failed`) tests.
 
 ## 2026-12-03: recipes under load (F12)
 
-After M11's recipe harness landed, both suites were repeated on `d98888c`
+After the recipe harness landed, both suites were repeated on `d98888c`
 (8 workers × 25 = 200), in a separate worktree of that commit. The daemon
 suite now includes F12 (`fabricated recipe check`, `run` and `verify` on a
 copy of the shipped example, a tampered report, a failing recipe, a failed
@@ -154,7 +154,7 @@ suite includes the recipe, SHA-256 and version-requirement tests.
 
 ## 2026-12-03: the Plant Manager under load (F13)
 
-After M9's Plant Manager stage and the recipe scratch fix landed, both suites
+After the Plant Manager stage and the recipe scratch fix landed, both suites
 were repeated on `2568107` (8 workers × 25 = 200), in a separate worktree of
 that commit. The daemon suite now includes F13 (the daemon plus `coder`,
 `gate`, `merge` and `plant-manager` workers, real git, a local bare remote, a

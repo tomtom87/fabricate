@@ -1,8 +1,10 @@
 # Packaging and distribution
 
-Status (s49, 20 December 2026): the packaging config and scripts are ready
-for when Tom decides to publish. The repository is **private**, and nothing
-has been tagged, released or published. See [PLAN.md](PLAN.md) section 8.
+Status (21 December 2026): `tomtom87/fabricate` is public, and v0.1.0 is
+released with the Linux x86_64 tarball and checksum on the
+[v0.1.0 release](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0).
+Desktop bundles, macOS and the Homebrew tap are not published yet. See
+[PLAN.md](PLAN.md) section 8.
 
 ## Release archive layout
 
@@ -32,8 +34,8 @@ target triple, for example `x86_64-unknown-linux-gnu`.
 
 ## Headless Linux: install script
 
-`packaging/install.sh` is portable POSIX `sh`. When a release exists, the
-one-line form will be:
+`packaging/install.sh` is portable POSIX `sh`. A release exists (v0.1.0), so
+the one-line form is:
 
 ```sh
 curl -fsSL <release-url>/install.sh | sh

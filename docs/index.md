@@ -25,8 +25,9 @@ polling.
 
 ## The shape of the project
 
-- [Plan](PLAN.md) — the full product plan and milestone status.
-- [What is proven, and what is not](proven.md) — per milestone and flow, with
+- [Plan](PLAN.md) — the full product plan: what v0.1.0 shipped and the
+  post-v0.1 roadmap.
+- [What is proven, and what is not](proven.md) — per feature and flow, with
   the limits.
 - [Packaging](packaging.md) — install script, release tarball, desktop
   bundles, Homebrew template.

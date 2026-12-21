@@ -1,4 +1,4 @@
-# Plant Manager (M9)
+# Plant Manager
 
 The Plant Manager is review and check-in by a person, helped by the
 subscription CLI they already use (Claude, Grok Build, Codex, Gemini), from
@@ -152,9 +152,6 @@ lane = "operator"
 
 ## Not yet
 
-- The GUI review screen (M2 onwards). The exit for M9, a review "from the
-  GUI", waits for it; the packet and the decision are what that screen will
-  show and send.
 - Opening the operator's CLI with the briefing in a terminal tab for them.
   That is the GUI's job, and it must stay a session the operator drives.
 - Posting the decision as a real pull request *review* (approve or request

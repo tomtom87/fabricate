@@ -3,10 +3,10 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_wizard.rs`](../../crates/fabricate-daemon/tests/flow_wizard.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_wizard`.
 
-The M3 exit (CLI side): a machine profile and a pass or fail stability report,
-and whether coworktree savings apply. Real `fabricated` processes (the daemon
-and a `work wizard` process), real git, scratch repos in temp dirs only.
-Design: [docs/wizard.md](../wizard.md).
+The hardware wizard exit (CLI side): a machine profile and a pass or fail
+stability report, and whether coworktree savings apply. Real `fabricated`
+processes (the daemon and a `work wizard` process), real git, scratch repos
+in temp dirs only. Design: [docs/wizard.md](../wizard.md).
 
 | Case | Shows |
 |---|---|

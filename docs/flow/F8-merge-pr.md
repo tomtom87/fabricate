@@ -3,10 +3,11 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_merge_pr.rs`](../../crates/fabricate-daemon/tests/flow_merge_pr.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_merge_pr`.
 
-The M6 exit. Real `fabricated` processes (the daemon and `work` processes for
-the `grill`, `coder` and `merge` lanes), real git, a **local bare repository
-as the remote**, a **fake `gh`** that logs every call and never prints its
-token, and fake reviewer and coder scripts. No real forge is contacted.
+The coder harness and merge exit. Real `fabricated` processes (the daemon and
+`work` processes for the `grill`, `coder` and `merge` lanes), real git, a
+**local bare repository as the remote**, a **fake `gh`** that logs every call
+and never prints its token, and fake reviewer and coder scripts. No real
+forge is contacted.
 Design: [docs/merge.md](../merge.md).
 
 | Case | Shows |

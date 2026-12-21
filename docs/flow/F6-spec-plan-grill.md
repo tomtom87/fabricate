@@ -3,10 +3,11 @@
 **Test:** [`crates/fabricate-daemon/tests/flow_spec_grill.rs`](../../crates/fabricate-daemon/tests/flow_spec_grill.rs).
 **Run:** `cargo test -p fabricate-daemon --test flow_spec_grill`.
 
-The M5 exit: a sample ticket goes issue → spec → plan → grill pass or fail,
-with history preserved in the repo. Real `fabricated` processes, a real git
-checkout, and a fake reviewer script that logs each call and objects while
-the plan says `BUG`. Format and rules: [docs/specs.md](../specs.md).
+The specs, plans and grill exit: a sample ticket goes issue → spec → plan →
+grill pass or fail, with history preserved in the repo. Real `fabricated`
+processes, a real git checkout, and a fake reviewer script that logs each call
+and objects while the plan says `BUG`. Format and rules:
+[docs/specs.md](../specs.md).
 
 | Case | Shows |
 |---|---|

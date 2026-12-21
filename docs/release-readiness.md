@@ -8,7 +8,7 @@ on 2026-12-03 (evening, Asia/Bangkok, UTC+7) against private
 
 These two checks are not a complete "ready to publish" list: they do not
 cover trademark, a security review, whether the closed probe pull requests
-should stay visible, or Tom's other open decisions in [PLAN.md](PLAN.md) §8.
+should stay visible, or the other decisions recorded in [PLAN.md](PLAN.md) §8.
 
 ## Fresh scan for v0.1 (2026-12-21)
 
@@ -97,14 +97,13 @@ in-process. They are not credentials.
 The instruction was not to rewrite history. None was found, so nothing was
 removed, and no commit was amended or force-pushed.
 
-### If this repository is made public
+### Now that the repository is public
 
-The closed probe pull requests, and their head commits, will be visible on
-GitHub (`/pull/1`, `/pull/2`, and `refs/pull/*/head`). Those commits add
-only the throwaway probe files (`probe/forge-probe.txt`,
-`probe/token-path-probe.txt`, and their tests). They contain no tokens.
-That is still worth knowing before the repo goes public: making it public
-publishes those pull request pages too.
+The repository is public, so the closed probe pull requests and their head
+commits are visible on GitHub (`/pull/1`, `/pull/2`, and
+`refs/pull/*/head`). Those commits add only the throwaway probe files
+(`probe/forge-probe.txt`, `probe/token-path-probe.txt`, and their tests).
+They contain no tokens.
 
 ## Third-party licence check
 
@@ -162,10 +161,9 @@ The versions used in this run are listed above. New dependencies, or a
 
 ## From these two checks only
 
-The history that would be published does not contain the tokens used to
+The published history does not contain the tokens used to
 talk to GitHub, and the dependency graph is compatible with MIT
 distribution once the Unicode and ISC notices in [THIRD-PARTY.md](THIRD-PARTY.md)
-are kept. That is not the same as "ready to go public": that remains Tom's
-decision ([PLAN.md](PLAN.md) §8), and it still includes at least whether
-the closed probe pull requests should stay visible, and everything else
-that is not a secrets scan or a licence check.
+are kept. That was not by itself a decision to publish; the repository was
+later made public with the v0.1.0 release on 21 December 2026
+([PLAN.md](PLAN.md) §8).
