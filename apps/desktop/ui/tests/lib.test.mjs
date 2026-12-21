@@ -57,6 +57,7 @@ const fixture = (name) =>
 
 const projects = fixture("projects.json");
 const status = fixture("status.json");
+const statusReal = fixture("project-status-real.json");
 const graph = fixture("graph.json");
 const config = fixture("config.json");
 const plugins = fixture("plugins.json");
@@ -315,6 +316,39 @@ test("reviewQueue: held gates and PM reviews, in ticket order", () => {
 
 test("reviewQueue: null input is an empty queue", () => {
   assert.deepEqual(reviewQueue(null), []);
+});
+
+test("floorModel: real project_status items (no per-item open field) fill the lanes", () => {
+  const m = floorModel(statusReal);
+  const all = m.lanes.flatMap((l) => l.tickets.map((t) => t.ticket));
+  assert.equal(all.length, 6);
+  assert.deepEqual(
+    [...all].sort(),
+    ["ACME-42", "ACME-43", "ACME-44", "ACME-45", "ACME-46", "ACME-47"],
+  );
+  const byStage = new Map(m.lanes.map((l) => [l.stage, l]));
+  assert.deepEqual(byStage.get("code").tickets.map((t) => t.ticket), ["ACME-44"]);
+  assert.deepEqual(byStage.get("pm").tickets.map((t) => t.ticket), ["ACME-42"]);
+  assert.deepEqual(byStage.get("gate").tickets.map((t) => t.ticket), ["ACME-43"]);
+  // The real shape flags in-progress work with in_progress, not active[].
+  assert.ok(byStage.get("code").tickets[0].flags.includes("in progress"));
+});
+
+test("reviewQueue: real project_status items list the PM review and the held gate", () => {
+  assert.deepEqual(reviewQueue(statusReal), [
+    {
+      ticket: "ACME-42",
+      kind: "pm",
+      text: "ACME-42 (health-uptime: Report uptime on the health endpoint): plant manager decision pending",
+      issueUrl: null,
+    },
+    {
+      ticket: "ACME-43",
+      kind: "gate",
+      text: "ACME-43 (deploy-manifest: Add the staging deploy manifest): gate held, waiting for a pass/fail resolve",
+      issueUrl: null,
+    },
+  ]);
 });
 
 test("graphModel: crate level keeps crate and package nodes only", () => {

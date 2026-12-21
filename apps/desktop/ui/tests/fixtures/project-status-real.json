@@ -1,0 +1,340 @@
+{
+  "project": "acme-api",
+  "config": "/tmp/fabricate-demo-env/acme-api/fabricate.toml",
+  "status": {
+    "attention": [
+      {
+        "kind": "awaiting_pm",
+        "reason": "plant manager decision pending",
+        "ticket": "ACME-42",
+        "title": "health-uptime: Report uptime on the health endpoint"
+      },
+      {
+        "kind": "held_gate",
+        "reason": "gate held, waiting for a pass/fail resolve",
+        "ticket": "ACME-43",
+        "title": "deploy-manifest: Add the staging deploy manifest"
+      }
+    ],
+    "bugs": {
+      "items": [],
+      "open": 0
+    },
+    "code": {
+      "done": 4,
+      "escalated": 0,
+      "failed": 0,
+      "rejected": 0
+    },
+    "coverage": {
+      "configured": false,
+      "gap": "coverage is measured per gate run over the changed code files only; there is no whole-repo coverage",
+      "history_len": 10,
+      "min_percent": null,
+      "project": null,
+      "tickets": [
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-42",
+          "title": "health-uptime: Report uptime on the health endpoint"
+        },
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-43",
+          "title": "deploy-manifest: Add the staging deploy manifest"
+        },
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-44",
+          "title": "order-total: Format order totals as currency"
+        },
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-45",
+          "title": "rate-limit: Rate-limit unauthenticated requests"
+        },
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-46",
+          "title": "webhook-retry: Retry failed webhook deliveries"
+        },
+        {
+          "at_ms": null,
+          "check": null,
+          "event_id": null,
+          "history": [],
+          "min_percent": null,
+          "passed": null,
+          "percent": null,
+          "status": null,
+          "ticket": "ACME-47",
+          "title": null
+        }
+      ]
+    },
+    "factory": "acme-api",
+    "failing_checks": [],
+    "gates": {
+      "failed": 0,
+      "pass_rate_percent": 100,
+      "passed": 2
+    },
+    "open_questions": [
+      {
+        "kind": "awaiting_pm",
+        "reason": "plant manager decision pending",
+        "ticket": "ACME-42",
+        "title": "health-uptime: Report uptime on the health endpoint"
+      },
+      {
+        "kind": "held_gate",
+        "reason": "gate held, waiting for a pass/fail resolve",
+        "ticket": "ACME-43",
+        "title": "deploy-manifest: Add the staging deploy manifest"
+      }
+    ],
+    "repo": {
+      "forge": "github",
+      "full_name": "acme-demo/acme-api",
+      "name": "acme-api",
+      "owner": "acme-demo"
+    },
+    "tickets": {
+      "awaiting_pm": 1,
+      "closed": 1,
+      "escalated": 0,
+      "held_gates": 1,
+      "in_progress": 1,
+      "items": [
+        {
+          "gate": "passed",
+          "in_progress": false,
+          "pm": "awaiting",
+          "pr": {
+            "number": 42,
+            "url": "https://github.com/acme-demo/acme-api/pull/42"
+          },
+          "stage": "pm",
+          "status": "pm.review.requested",
+          "ticket": "ACME-42",
+          "title": "health-uptime: Report uptime on the health endpoint"
+        },
+        {
+          "gate": "held",
+          "in_progress": false,
+          "pm": null,
+          "pr": null,
+          "stage": "gate",
+          "status": "gate.held",
+          "ticket": "ACME-43",
+          "title": "deploy-manifest: Add the staging deploy manifest"
+        },
+        {
+          "gate": null,
+          "in_progress": true,
+          "pm": null,
+          "pr": null,
+          "stage": "code",
+          "status": "code.done",
+          "ticket": "ACME-44",
+          "title": "order-total: Format order totals as currency"
+        },
+        {
+          "gate": null,
+          "in_progress": false,
+          "pm": null,
+          "pr": null,
+          "stage": "plan",
+          "status": "plan.saved",
+          "ticket": "ACME-45",
+          "title": "rate-limit: Rate-limit unauthenticated requests"
+        },
+        {
+          "gate": null,
+          "in_progress": false,
+          "pm": null,
+          "pr": null,
+          "stage": "spec",
+          "status": "spec.linted",
+          "ticket": "ACME-46",
+          "title": "webhook-retry: Retry failed webhook deliveries"
+        },
+        {
+          "gate": null,
+          "in_progress": false,
+          "pm": null,
+          "pr": null,
+          "stage": "ticket",
+          "status": "ticket.worktree.ready",
+          "ticket": "ACME-47",
+          "title": null
+        }
+      ],
+      "open": 6,
+      "total": 7
+    },
+    "timing": {
+      "now_ms": 1797855080363,
+      "stages": [
+        {
+          "median_ms": 29,
+          "samples": 1,
+          "stage": "ticket"
+        },
+        {
+          "median_ms": 247,
+          "samples": 1,
+          "stage": "spec"
+        },
+        {
+          "median_ms": 1046,
+          "samples": 1,
+          "stage": "plan"
+        },
+        {
+          "median_ms": 739,
+          "samples": 1,
+          "stage": "code"
+        },
+        {
+          "median_ms": 126,
+          "samples": 1,
+          "stage": "pr"
+        },
+        {
+          "median_ms": 356,
+          "samples": 1,
+          "stage": "gate"
+        },
+        {
+          "median_ms": 238,
+          "samples": 1,
+          "stage": "pm"
+        }
+      ],
+      "tickets": [
+        {
+          "eta_ms": 0,
+          "in_stage_ms": 3333,
+          "overdue": true,
+          "remaining_stages": [
+            "pm"
+          ],
+          "stage": "pm",
+          "ticket": "ACME-42",
+          "title": "health-uptime: Report uptime on the health endpoint"
+        },
+        {
+          "eta_ms": 238,
+          "in_stage_ms": 1283,
+          "overdue": true,
+          "remaining_stages": [
+            "gate",
+            "pm"
+          ],
+          "stage": "gate",
+          "ticket": "ACME-43",
+          "title": "deploy-manifest: Add the staging deploy manifest"
+        },
+        {
+          "eta_ms": 1278,
+          "in_stage_ms": 181,
+          "overdue": false,
+          "remaining_stages": [
+            "code",
+            "pr",
+            "gate",
+            "pm"
+          ],
+          "stage": "code",
+          "ticket": "ACME-44",
+          "title": "order-total: Format order totals as currency"
+        },
+        {
+          "eta_ms": 2385,
+          "in_stage_ms": 120,
+          "overdue": false,
+          "remaining_stages": [
+            "plan",
+            "code",
+            "pr",
+            "gate",
+            "pm"
+          ],
+          "stage": "plan",
+          "ticket": "ACME-45",
+          "title": "rate-limit: Rate-limit unauthenticated requests"
+        },
+        {
+          "eta_ms": 2696,
+          "in_stage_ms": 56,
+          "overdue": false,
+          "remaining_stages": [
+            "spec",
+            "plan",
+            "code",
+            "pr",
+            "gate",
+            "pm"
+          ],
+          "stage": "spec",
+          "ticket": "ACME-46",
+          "title": "webhook-retry: Retry failed webhook deliveries"
+        },
+        {
+          "eta_ms": 2762,
+          "in_stage_ms": 19,
+          "overdue": false,
+          "remaining_stages": [
+            "ticket",
+            "spec",
+            "plan",
+            "code",
+            "pr",
+            "gate",
+            "pm"
+          ],
+          "stage": "ticket",
+          "ticket": "ACME-47",
+          "title": null
+        }
+      ]
+    },
+    "version": "0.0.1"
+  }
+}

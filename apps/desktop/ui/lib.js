@@ -67,6 +67,16 @@ function num(v) {
 }
 
 /**
+ * A tickets.items[] entry counts as open unless it is explicitly
+ * closed: the real project_status lists only open tickets and carries
+ * no per-item open field, while the ticket_view shape does
+ * (open: true|false).
+ */
+function isOpenItem(i) {
+  return i !== null && typeof i === "object" && i.open !== false;
+}
+
+/**
  * The Factory Floor view of one gui_project_status result
  * ({project, config, status, summary}). Field names are the real
  * project_view JSON: status.tickets.{open,in_progress,awaiting_pm,
@@ -109,7 +119,12 @@ export function floorModel(statusResult) {
   const card = (i) => {
     const tt = byTicket.get(i.ticket) || {};
     const flags = [];
-    if (Array.isArray(i.active) && i.active.length > 0) flags.push("in progress");
+    if (
+      i.in_progress === true ||
+      (Array.isArray(i.active) && i.active.length > 0)
+    ) {
+      flags.push("in progress");
+    }
     if (i.pm === "awaiting") flags.push("waiting for your review");
     if (i.gate === "held") flags.push("gate held");
     if (
@@ -138,7 +153,7 @@ export function floorModel(statusResult) {
     return humanDuration(s && s.median_ms !== undefined ? s.median_ms : null);
   };
 
-  const openItems = items.filter((i) => i.open === true);
+  const openItems = items.filter(isOpenItem);
   const lanes = PIPELINE.map((stage) => ({
     stage,
     label: STAGE_LABEL[stage],
@@ -197,7 +212,7 @@ export function reviewQueue(statusResult) {
     : [];
   const out = [];
   for (const i of items) {
-    if (i.open !== true) continue;
+    if (!isOpenItem(i)) continue;
     const head = `${i.ticket ?? ""}${i.title ? ` (${i.title})` : ""}`;
     const issueUrl = ticketLinks(status.repo, i).issue;
     if (i.pm === "awaiting") {
