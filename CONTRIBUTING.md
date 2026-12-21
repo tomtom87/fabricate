@@ -1,7 +1,8 @@
 # Contributing to Fabricate
 
-Thank you for wanting to help. Fabricate is early: this repository currently
-holds the product plan and a skeleton, under the [MIT License](LICENSE).
+Thank you for wanting to help. Fabricate is a pre-release (v0.1 candidate)
+Rust project under the [MIT License](LICENSE): a headless daemon and CLI, an
+MCP server, and a Tauri desktop app.
 
 The repo is **private** until Tom decides to make it public. Until then,
 contribution is by arrangement with Tom.

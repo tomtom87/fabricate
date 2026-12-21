@@ -10,6 +10,49 @@ These two checks are not a complete "ready to publish" list: they do not
 cover trademark, a security review, whether the closed probe pull requests
 should stay visible, or Tom's other open decisions in [PLAN.md](PLAN.md) §8.
 
+## Fresh scan for v0.1 (2026-12-21)
+
+- Run on 2026-12-21 (afternoon, Asia/Bangkok, UTC+7) against private
+  `tomtom87/fabricate` at `e3e71d6`. The repository was not made public; no
+  tags or releases were created; history was not rewritten.
+- Scope: all refs, including `refs/pull/1/head` (`fbfce06`),
+  `refs/pull/2/head` (`de1bbde`) and `refs/pull/6/head` (`0762fdb`, merged
+  into `main`). 218 commits on `main`, 220 reachable commits in total. No
+  tags, no other branches.
+- Tools: [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1
+  (`--redact=100`), [trufflehog](https://github.com/trufflesecurity/trufflehog)
+  3.100.1 (`--no-verification`), plus the same targeted history search as
+  before.
+- Secrets: none found. gitleaks "no leaks found" over all refs and on the
+  checked-out tree; trufflehog 0 verified and 0 unverified secrets on
+  `main`, on PR #1 and PR #2 heads, and on the checked-out tree. The
+  targeted search matched only test placeholders (a dummy
+  `https://user:pw@host/x` URL in a plugin config test) and this document's
+  own description of the search.
+- Licences: `cargo license` 0.7.0 on the root workspace and on the desktop
+  crate `apps/desktop/src-tauri`.
+  - Workspace: 52 crates including the three workspace crates, 49
+    third-party, unchanged from 2026-12-03 and all listed in
+    [THIRD-PARTY.md](THIRD-PARTY.md).
+  - Desktop crate: 389 crates including `fabricate-desktop` and
+    `fabricate-core`; 354 third-party crates that are not in the workspace
+    graph. Every crate has a licence. None is GPL or AGPL.
+  - New licence obligations from the desktop graph: five MPL-2.0 crates
+    (`cssparser` 0.38.0, `cssparser-macros` 0.7.1, `selectors` 0.41.0,
+    `dtoa-short` 0.3.5, `option-ext` 0.2.0) — MPL-2.0 is file-level
+    copyleft: it is compatible with shipping the app, but the MPL-covered
+    source files must stay available under MPL-2.0 and modifications to
+    those files must be offered under MPL-2.0. Eighteen crates under
+    Unicode-3.0 (the `icu_*`, `litemap`, `tinystr`, `yoke`, `zerofrom`,
+    `zerovec`, `zerotrie`, `writeable`, `potential_utf` family), covered by
+    the Unicode notice already reproduced in
+    [THIRD-PARTY.md](THIRD-PARTY.md). `libloading` 0.9.1 is ISC (not built
+    for Linux).
+  - [THIRD-PARTY.md](THIRD-PARTY.md) now has a desktop section with the
+    full list.
+- Repo audit: 282 tracked files, no stray or scratch files; one broken doc
+  link fixed (docs/flow/F17-plan-writer.md).
+
 ## Secrets scan
 
 ### What was scanned
@@ -109,7 +152,8 @@ and a result report from this machine, not a third-party package.
 #   git fetch origin '+refs/pull/*/head:refs/remotes/origin/pr/*'
 gitleaks detect --source . --log-opts="--all --full-history" --redact=100 --no-banner
 trufflehog git --no-verification --no-update file://$PWD
-cargo license
+cargo license                                   # root workspace
+cd apps/desktop/src-tauri && cargo license      # desktop crate
 ```
 
 The versions used in this run are listed above. New dependencies, or a

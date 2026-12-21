@@ -313,7 +313,7 @@ is on [proven.md](proven.md).
 | M9 | Plant Manager | Built (CLI + GUI review screen in s45, [gui.md](gui.md)) | [F13](flow/F13-plant-manager.md) | a real `gh` comment (opt-in `post_decisions` added 2026-12-13, tested with a fake `gh` only); decisions as real pull request reviews |
 | M10 | Gates and System 1 | Built (CLI + GUI gate resolution in s45, [gui.md](gui.md)), adapter only | [F11](flow/F11-gates.md) | an engine (none is bundled) |
 | M11 | Recipes and telemetry | Recipes built; **telemetry not started** | [F12](flow/F12-recipes.md) | telemetry fields and default (Tom); a second machine |
-| M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | the app (M2, M8) |
+| M12 | Usable v1 | Docs side built (no GUI) | [F14](flow/F14-watchdog.md), [F15](flow/F15-quickstart.md) | a recorded clean-machine GUI run of the exit |
 | | Outside watchdog (RULES §1) | Built | [F14](flow/F14-watchdog.md) | Windows |
 
 ### Phase 0 — Foundation
@@ -602,8 +602,9 @@ review packet and decision; it is run by `scripts/quickstart.sh` and the
 [F15](flow/F15-quickstart.md) flow, and was run by hand on a fresh clone.
 [proven.md](proven.md) says, per milestone and flow, what is proven, how and
 what is not. The watchdog also reports orders waiting in a lane with no worker
-running. Not built: the app, so the exit as written (a ticket completed from
-the GUI) is not met.
+running. The desktop app is built (Tauri v2, see [gui.md](gui.md)); a
+clean-machine run of the M12 exit (install, Wizard, onboard a repo, complete
+one ticket from the GUI) has not yet been recorded.
 
 ## 8. Open decisions for Tom
 
