@@ -369,10 +369,13 @@ function attachHelpTip(label, tip) {
   }
   const row = el("span", { class: "field-label-row" });
   const textNode = label.firstChild;
+  // Insert the row into the label before moving the text node into it;
+  // appending the text node first would detach it and make the later
+  // replaceChild throw a NotFoundError DOMException.
+  label.insertBefore(row, textNode);
   row.append(textNode);
   const badge = el("span", { class: "help-tip", tabindex: "0", "data-tip": tip }, "?");
   row.append(badge);
-  label.replaceChild(row, textNode);
   return badge;
 }
 

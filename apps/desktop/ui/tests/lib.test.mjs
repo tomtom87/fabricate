@@ -1662,3 +1662,32 @@ test("app.js uses no timers", () => {
   assert.ok(!src.includes("setTimeout"), "app.js must not use setTimeout");
   assert.ok(!src.includes("setInterval"), "app.js must not use setInterval");
 });
+
+// Extract a top-level function's body (from its opening brace to the
+// matching closing brace) so the static check below targets only
+// attachHelpTip and not the rest of app.js.
+function functionBody(src, name) {
+  const start = src.indexOf(`function ${name}`);
+  assert.notEqual(start, -1, `${name} must exist in app.js`);
+  const bodyStart = src.indexOf("{", start);
+  let depth = 0;
+  for (let i = bodyStart; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) return src.slice(bodyStart, i + 1);
+    }
+  }
+  throw new Error(`unbalanced braces in ${name}`);
+}
+
+test("attachHelpTip inserts the label row before moving the text node", () => {
+  const src = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+  const body = functionBody(src, "attachHelpTip");
+  // The row must be inserted into the label while the text node is still a
+  // child of it; moving the text node first (row.append) detaches it, and a
+  // later label.replaceChild(row, textNode) throws a NotFoundError DOM
+  // Exception that aborts wireRemoteDraftModal.
+  assert.ok(body.includes("insertBefore(row"), "attachHelpTip must insertBefore(row, textNode)");
+  assert.ok(!body.includes("replaceChild(row"), "attachHelpTip must not replaceChild(row, ...)");
+});
