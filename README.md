@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%20or%20newer-orange.svg)](https://www.rust-lang.org)
-[![Status](https://img.shields.io/badge/status-v0.1%20(pre-release)-yellow.svg)](docs/proven.md)
+[![Status](https://img.shields.io/badge/release-v0.1.0-green.svg)](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0)
 [![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](docs/index.md)
 
 [Quickstart](#quickstart) · [Features](#features) · [Architecture](#architecture) · [Desktop](#desktop) · [Docs](#docs) · [Roadmap](#roadmap)
@@ -76,10 +76,17 @@ The full plan is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Quickstart
 
-About five minutes from a fresh clone to a ticket that has gone through spec
-lint, the grill, the coder, the gate and the merge stage, with a review packet
-waiting for you. It uses scripted stand-ins — no GitHub account or model
-needed.
+About five minutes to be up and running — then you configure your model
+and spec your project.
+
+### Step 1 — Up and running (~5 minutes)
+
+About five minutes from a fresh clone to watching a full ticket move
+through spec lint, plan grill, coder, gates, merge and Plant Manager
+review — locally. The factory is real: the dispatcher, the lanes, the
+workers, the lint, the grill, the gate and the review packet. The coder,
+the reviewer and `gh` are scripted stand-ins, so no model, API key or
+GitHub account is needed.
 
 ```sh
 git clone https://github.com/tomtom87/fabricate.git
@@ -88,8 +95,37 @@ cargo build --release -p fabricate-daemon
 scripts/quickstart.sh
 ```
 
-The full walkthrough is in [docs/quickstart.md](docs/quickstart.md).
-`fabricated run` runs the daemon; `fabricated work <lane>` runs a lane worker.
+You can also explore the factory in the desktop app — build instructions
+under [Desktop](#desktop). The full walkthrough is in
+[docs/quickstart.md](docs/quickstart.md). `fabricated run` runs the daemon;
+`fabricated work <lane>` runs a lane worker.
+
+### Step 2 — Next: configure your model and spec your project
+
+Step 1 only proves the wiring. To run the factory on your own code:
+
+- **Configure your model / worker CLIs** in `fabricate.toml`. `[coder] command`
+  is any coder CLI that reads the brief on stdin and edits the ticket's
+  worktree — Qwen Code is the documented example
+  ([docs/qwen-coder.md](docs/qwen-coder.md), [docs/coder.md](docs/coder.md)).
+  `[grill] reviewer` is the fresh plan reviewer
+  ([docs/specs.md](docs/specs.md)). `[planner] command` and the plan writer
+  are any programs too ([docs/planner.md](docs/planner.md)). A model can be
+  local or remote, as long as the CLI you point at can drive it — Fabricate
+  binds to no vendor, and no model is bundled. The Plant Manager briefing
+  can be handed to your own review CLI (Claude, Grok Build, Codex or
+  Gemini) interactively ([docs/plant-manager.md](docs/plant-manager.md)).
+  Start from [examples/single-host/fabricate.toml](examples/single-host/fabricate.toml);
+  `fabricated wizard` profiles the machine and suggests a setup
+  ([docs/wizard.md](docs/wizard.md)). Point `[repo] checkout` at your
+  project's local clone.
+- **Spec your project.** Write a small first spec at `specs/<name>.md` in
+  your repo, following the format in [docs/specs.md](docs/specs.md) — one
+  behaviour, at most 2 non-test code files, one failing-first `Acceptance:`
+  test. Check it with `fabricated lint specs/<name>.md`, then open a ticket
+  with `fabricated open <ticket>`. For a real forge, see "Make it yours" in
+  [docs/quickstart.md](docs/quickstart.md): pointing at a real GitHub repo
+  opens real pull requests, so try a scratch repository first.
 
 ### Desktop app
 
@@ -105,11 +141,23 @@ Linux the build needs the WebKit/GTK development packages — see
 
 ### Install
 
-No release has been published yet — the repository is private and nothing is
-tagged — so today the working path is building from source. The other options
-below exist in the repo and are ready for when a release is cut:
+v0.1.0 is published for Linux x86_64 at the
+[release page](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0).
 
-- **From source**
+- **Linux x86_64 release tarball** —
+  [fabricate-0.1.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/tomtom87/fabricate/releases/download/v0.1.0/fabricate-0.1.0-x86_64-unknown-linux-gnu.tar.gz)
+  (contains `fabricated`, `fabricate-watchdog`, `LICENSE`, `README.md`);
+  verify it with `sha256sum -c fabricate-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256`.
+- **Linux install script** (checksum-verified) — from a clone:
+
+  ```sh
+  sh packaging/install.sh --version 0.1.0
+  ```
+
+  installs `fabricated` and `fabricate-watchdog` into `~/.local/bin`. See
+  [packaging/install.sh](packaging/install.sh) and
+  [docs/packaging.md](docs/packaging.md).
+- **From source** (any supported OS, and how the desktop app is built):
 
   ```sh
   git clone https://github.com/tomtom87/fabricate.git
@@ -118,11 +166,11 @@ below exist in the repo and are ready for when a release is cut:
   ```
 
   The binaries land in `target/release/` (`fabricated`, `fabricate-watchdog`).
-- **Linux install script** [packaging/install.sh](packaging/install.sh) — checksum-verified; `--from-archive` for a local tarball — [docs/packaging.md](docs/packaging.md)
-- **Release tarball** [packaging/build-release-tarball.sh](packaging/build-release-tarball.sh) — [docs/packaging.md](docs/packaging.md)
-- **Linux desktop bundles** `.deb`, `.rpm`, `.AppImage` via `cargo tauri build` — [docs/packaging.md](docs/packaging.md)
-- **Homebrew** formula template [packaging/homebrew/fabricate.rb.tmpl](packaging/homebrew/fabricate.rb.tmpl) (no tap yet)
-- **`cargo binstall fabricate-daemon`** — the binstall metadata is present in [crates/fabricate-daemon/Cargo.toml](crates/fabricate-daemon/Cargo.toml); it needs a release to install from
+- **Not in v0.1.0 yet:** desktop bundles (`.deb`, `.rpm`, `.AppImage` can be
+  built locally with `cargo tauri build`), a Homebrew tap (the formula
+  template is in the repo,
+  [packaging/homebrew/fabricate.rb.tmpl](packaging/homebrew/fabricate.rb.tmpl)),
+  and `cargo binstall` (untested).
 
 Rust 1.89 or newer is required ([rust-toolchain.toml](rust-toolchain.toml)).
 
@@ -140,9 +188,7 @@ Building, running and the current limitations are in
 
 ## Roadmap
 
-Fabricate is a pre-release v0.1 candidate. Linux x86_64 is the verified
-platform, and the repository is private until the owner decides to publish
-it.
+Fabricate v0.1.0 is released. Linux x86_64 is the verified platform.
 
 | Shipped in v0.1 | Planned for v0.2 |
 |---|---|
