@@ -43,3 +43,6 @@ runs/
 # Example factory state
 /examples/*/state/
 *.result.json
+
+# MkDocs build output
+/site/

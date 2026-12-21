@@ -8,4 +8,4 @@ Code from specs on 2026-12-10. `spec.saved` goes to spec-lint, `spec.linted`
 ends in `plan.write.escalated` with no plan file.
 
 Not shown here: a real model as plan writer (see
-[qwen-coder.md](qwen-coder.md) for the real run, if it has been done).
+[qwen-coder.md](../qwen-coder.md) for the real run, if it has been done).

@@ -1,0 +1,101 @@
+site_name: Fabricate
+site_description: A self-hosted, autonomous, event-driven, local-first software factory, written in Rust.
+repo_url: https://github.com/tomtom87/fabricate
+repo_name: tomtom87/fabricate
+docs_dir: docs
+
+hooks:
+  - docs/hooks/repo_links.py
+
+exclude_docs: |
+  hooks/
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - fenced_code
+  - attr_list
+  - md_in_html
+
+validation:
+  links:
+    not_found: warn
+    anchors: warn
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Quickstart: quickstart.md
+      - Hardware wizard: wizard.md
+      - Packaging: packaging.md
+  - Core Concepts:
+      - Plan: PLAN.md
+      - Rules: RULES.md
+      - Specs, plans and grill: specs.md
+      - Planner: planner.md
+      - Coder harness: coder.md
+      - Qwen Code as coder: qwen-coder.md
+      - Gates: gates.md
+      - System 1: system1.md
+      - Merge and PRs: merge.md
+      - Plant Manager: plant-manager.md
+      - Workers: workers.md
+      - Watchdog: watchdog.md
+      - Webhook: webhook.md
+      - Forge probe: forge-probe.md
+  - Interfaces:
+      - Desktop GUI: gui.md
+      - MCP server: mcp.md
+      - Control channel: control.md
+  - Verification & Recipes:
+      - Recipes: recipes.md
+      - Repo readiness: readiness.md
+      - What is proven: proven.md
+      - Metrics: metrics.md
+      - Release readiness: release-readiness.md
+      - Third-party licences: THIRD-PARTY.md
+      - CI stub: ci/README.md
+  - Flows:
+      - "F1: Event routed": flow/F1-event-routed.md
+      - "F2: Job lifecycle": flow/F2-job-lifecycle.md
+      - "F3: Single writer": flow/F3-single-writer.md
+      - "F4: Ticket worktree": flow/F4-ticket-worktree.md
+      - "F5: Ticket closed": flow/F5-ticket-closed.md
+      - "F6: Spec, plan, grill": flow/F6-spec-plan-grill.md
+      - "F7: Coder hooks": flow/F7-coder-hooks.md
+      - "F8: Merge and PR": flow/F8-merge-pr.md
+      - "F9: Repo readiness": flow/F9-repo-readiness.md
+      - "F10: Wizard": flow/F10-wizard.md
+      - "F11: Gates": flow/F11-gates.md
+      - "F12: Recipes": flow/F12-recipes.md
+      - "F13: Plant Manager": flow/F13-plant-manager.md
+      - "F14: Watchdog": flow/F14-watchdog.md
+      - "F15: Quickstart": flow/F15-quickstart.md
+      - "F16: Planner": flow/F16-planner.md
+      - "F17: Plan writer": flow/F17-plan-writer.md
+      - "F18: Webhook": flow/F18-webhook.md
+      - "F19: Control": flow/F19-control.md
+      - "F20: Issue webhook": flow/F20-issue-webhook.md
+      - Flow stability: flow/stability.md

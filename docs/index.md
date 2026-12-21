@@ -1,0 +1,34 @@
+# Fabricate documentation
+
+Fabricate is a self-hosted, autonomous, event-driven, local-first software
+factory, written in Rust. A headless daemon (`fabricated`) routes events onto
+lanes and runs the stages — planner, plan writer, grill, coder, gate, merge
+and Plant Manager — in out-of-process workers; a CLI, an MCP server and a
+Tauri v2 desktop app are its clients. The core has zero timers and zero
+polling.
+
+## Start here
+
+- [Quickstart](quickstart.md) — a fresh clone to a ticket with a review
+  packet, about five minutes, no GitHub account or model needed.
+- [Hardware wizard](wizard.md) — profile the machine, detect the LAN, probe
+  the network.
+- [Desktop GUI](gui.md) — the Factory Floor, review queue, code graph, config
+  form and remote daemon connections.
+- [MCP server](mcp.md) — let an agent CLI read and steer the factory.
+
+## The shape of the project
+
+- [Plan](PLAN.md) — the full product plan and milestone status.
+- [What is proven, and what is not](proven.md) — per milestone and flow, with
+  the limits.
+- [Packaging](packaging.md) — install script, release tarball, desktop
+  bundles, Homebrew template.
+
+## Everything else
+
+The navigation on the left covers the rest: the core concepts (rules, specs,
+planner, coder, gates, merge, Plant Manager, workers, watchdog, webhook), the
+interfaces (GUI, MCP, control channel), verification (recipes, readiness,
+metrics, release readiness, third-party licences) and the flow scenarios
+F1–F20 with their stability evidence.
