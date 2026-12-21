@@ -1,5 +1,7 @@
 # Fabricate documentation
 
+![Fabricate logo: a pixel-art 10-Sefirot tree beside the 8-bit FABRICATE wordmark](assets/fabricate-logo.png)
+
 Fabricate is a self-hosted, autonomous, event-driven, local-first software
 factory, written in Rust. A headless daemon (`fabricated`) routes events onto
 lanes and runs the stages — planner, plan writer, grill, coder, gate, merge

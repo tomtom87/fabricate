@@ -1,8 +1,6 @@
 # Fabricate
 
-<!-- logo: docs/assets/logo.svg (coming soon; uncomment when the logo lands)
-<p align="center"><img src="docs/assets/logo.svg" alt="Fabricate logo" width="160"></p>
--->
+<p align="center"><img src="docs/assets/fabricate-logo.png" alt="Fabricate logo: a pixel-art 10-Sefirot tree beside the 8-bit FABRICATE wordmark" width="640"></p>
 
 Software fabrication — your manufacturing plant for software.
 

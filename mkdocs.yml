@@ -12,6 +12,8 @@ exclude_docs: |
 
 theme:
   name: material
+  logo: assets/fabricate-icon.png
+  favicon: assets/fabricate-icon.png
   palette:
     - scheme: default
       primary: indigo
