@@ -67,6 +67,8 @@ pub struct Config {
     #[serde(default)]
     pub merge: MergeConfig,
     #[serde(default)]
+    pub ci: CiConfig,
+    #[serde(default)]
     pub readiness: ReadinessConfig,
     #[serde(default)]
     pub wizard: WizardConfig,
@@ -264,6 +266,12 @@ pub enum Stage {
     /// `pm.review.requested`. The decision comes from the operator
     /// (`fabricated pm decide`), never from a CLI Fabricate runs.
     PlantManager,
+    /// `pr.opened`, `pr.updated` or `ci.requested` -> read the pull request
+    /// head's CI status through `Forge::ci_status` -> `ci.pending`,
+    /// `ci.passed` or `ci.failed` (a refused read is `ci.failed` with
+    /// `refused: true`); off by default, and a disabled stage makes no forge
+    /// call and announces nothing.
+    Ci,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -609,6 +617,17 @@ impl MergeConfig {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("main")
     }
+}
+
+/// The `ci` stage (docs/ci-module.md): a lane that reads a pull request
+/// head's CI status through the forge and announces one `ci.*` event.
+/// Off by default: a disabled stage makes no forge call and announces
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// The repo readiness gate (docs/readiness.md). Every command is a program
