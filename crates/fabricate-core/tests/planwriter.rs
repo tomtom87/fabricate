@@ -348,3 +348,27 @@ fn an_existing_plan_is_never_overwritten() {
         "an existing plan is never overwritten"
     );
 }
+
+#[test]
+fn the_plan_writer_prompt_names_the_factory_test_runner() {
+    let extra = "\n[coder]\ntest = [\"cargo\", \"test\", \"--test\", \"{stem}\", \"{test}\"]\n";
+    let r = rig(Some(&echo_body(&good_plan("1071", "plan-writer"))), extra);
+    // A Cargo.toml in the checkout: the detected language is rust.
+    std::fs::write(
+        r.checkout.join("Cargo.toml"),
+        "[package]\nname = \"n\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let out = r.write("1071").unwrap();
+    assert_eq!(
+        out,
+        PlanWriterOutcome::Saved {
+            plan: "plans/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 1,
+        }
+    );
+    let p = r.prompt(1);
+    assert!(p.contains("Language: rust"), "{p}");
+    assert!(p.contains("cargo test --test {stem} {test}"), "{p}");
+}

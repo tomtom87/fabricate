@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 
 use crate::atomic::write_bytes_atomic;
 use crate::config::Config;
+use crate::readiness;
 use crate::spec::{lint, Spec};
 
 /// The spec format the prompt hands to the planner: the template from
@@ -136,9 +137,32 @@ pub(crate) fn strip_fence(text: &str) -> String {
     }
 }
 
-/// The first prompt: the issue and the spec format.
-fn first_prompt(issue: &str) -> String {
-    format!("{issue}\n\n{SPEC_FORMAT}\n")
+/// The factory's test runner, told to the planner and the plan writer in
+/// the first prompt: the repo's detected language and the configured
+/// `[coder] test` command, so a spec's `Acceptance: file::test` is one
+/// the factory's runner can run.
+pub(crate) fn factory_brief(cfg: &Config, checkout: &Path) -> String {
+    let language = readiness::detect(checkout, &cfg.readiness)
+        .language
+        .unwrap_or_else(|| "unknown".to_owned());
+    let test = if cfg.coder.test.is_empty() {
+        "not configured".to_owned()
+    } else {
+        cfg.coder.test.join(" ")
+    };
+    format!(
+        "## Factory\n\
+         Language: {language}\n\
+         Test command: {test}\n\
+         The spec's `Acceptance: file::test` fills the command's `{{file}}`, `{{test}}` and \
+         `{{stem}}` placeholders.\n"
+    )
+}
+
+/// The first prompt: the issue, the spec format, and the factory's test
+/// runner.
+fn first_prompt(issue: &str, cfg: &Config, checkout: &Path) -> String {
+    format!("{issue}\n\n{SPEC_FORMAT}\n{}", factory_brief(cfg, checkout))
 }
 
 /// The retry prompt: the first prompt, plus the previous output and the
@@ -171,7 +195,7 @@ pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, Plan
     let specs_dir = cfg.specs.dir();
     let max = cfg.planner.max_attempts();
 
-    let first = first_prompt(&issue);
+    let first = first_prompt(&issue, cfg, checkout);
     let mut prompt = first.clone();
     let mut findings = Vec::new();
     for attempt in 1..=max {

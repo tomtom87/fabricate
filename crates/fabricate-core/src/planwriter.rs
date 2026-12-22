@@ -11,12 +11,12 @@
 //! is written and the findings escalate.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::atomic::write_bytes_atomic;
 use crate::config::Config;
 use crate::grill::{header, static_objections};
-use crate::planner::{retry_prompt, run, strip_fence};
+use crate::planner::{factory_brief, retry_prompt, run, strip_fence};
 use crate::spec::Spec;
 
 /// The plan format the prompt hands to the plan writer: the template from
@@ -76,9 +76,13 @@ pub enum PlanWriterError {
     },
 }
 
-/// The first prompt: the spec, the plan format, the ticket and the author.
-fn first_prompt(spec: &str, ticket: &str, author: &str) -> String {
-    format!("{spec}\n\n{PLAN_FORMAT}\n\nTicket: {ticket}\nAuthor: {author}\n")
+/// The first prompt: the spec, the plan format, the factory's test runner,
+/// the ticket and the author.
+fn first_prompt(spec: &str, ticket: &str, author: &str, cfg: &Config, checkout: &Path) -> String {
+    format!(
+        "{spec}\n\n{PLAN_FORMAT}\n\n{}\nTicket: {ticket}\nAuthor: {author}\n",
+        factory_brief(cfg, checkout)
+    )
 }
 
 /// The checks on what the plan writer printed, before the static
@@ -155,7 +159,7 @@ pub fn write_plan(
     let author = cfg.plan_writer.author();
     let max = cfg.plan_writer.max_attempts();
 
-    let first = first_prompt(&spec_text, ticket, author);
+    let first = first_prompt(&spec_text, ticket, author, cfg, checkout);
     let mut prompt = first.clone();
     let mut findings = Vec::new();
     for attempt in 1..=max {
