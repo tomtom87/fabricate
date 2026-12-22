@@ -394,3 +394,43 @@ fn f6_a_running_daemon_lints_and_grills_on_events_alone() {
     // state is safe next to the daemon and shows the plan.
     assert_eq!(f.state()["plans"][0]["status"], "approved");
 }
+
+#[test]
+fn f6_an_escalated_plan_keeps_the_ticket_status_consistent_with_the_plan() {
+    let f = rig("");
+    // Issue → ticket: the ticket gets its lane and worktree (F4).
+    run(&f.cfg, &["open", "T-6"]);
+    run(&f.cfg, &["drain"]);
+
+    // Spec: saved, linted on the specs lane.
+    f.write("specs/close-ticket.md", SPEC);
+    assert_eq!(results(&f.save_spec()), vec!["spec.linted"]);
+
+    // Plan: it names the ticket and carries the reviewer's defect.
+    let plan = format!("{PLAN}3. BUG: also prune old branches.\n")
+        .replace("Author: planner", "Ticket: T-6\nAuthor: planner");
+    f.write("plans/close-ticket.md", &plan);
+
+    // Two failed rounds escalate the plan; every plan event it announces
+    // names the ticket, so the events attach to T-6's history.
+    let r = f.save_plan();
+    assert_eq!(results(&r), vec!["plan.revise"]);
+    assert_eq!(r[0]["detail"]["ticket"], "T-6");
+    let r = f.save_plan();
+    assert_eq!(results(&r), vec!["plan.escalated"]);
+    assert_eq!(r[0]["detail"]["ticket"], "T-6");
+
+    // The ticket's status tracks the plan: plan.escalated while the plan
+    // record is escalated.
+    let st = f.state();
+    assert_eq!(st["plans"][0]["status"], "escalated");
+    let tickets = json(&run(&f.cfg, &["tickets"]));
+    let t = tickets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["ticket"] == "T-6")
+        .unwrap();
+    assert_eq!(t["status"], "plan.escalated");
+    assert_eq!(t["plan"], "escalated");
+}
