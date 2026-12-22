@@ -154,6 +154,9 @@ checkout = "{co}"
 
 [planner]
 command = {cmd}
+
+[coder]
+test = ["cargo", "test", "--test", "{{stem}}", "{{test}}"]
 "#,
         root = dir.path().display(),
         co = checkout.display(),
@@ -316,4 +319,27 @@ fn an_existing_spec_is_never_overwritten() {
         "the original spec\n",
         "an existing spec is never overwritten"
     );
+}
+
+#[test]
+fn the_planner_prompt_names_the_factory_test_runner() {
+    let r = rig(Some(&echo_body(GOOD)));
+    // A Cargo.toml in the checkout: the detected language is rust.
+    std::fs::write(
+        r.checkout.join("Cargo.toml"),
+        "[package]\nname = \"n\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let out = r.plan().unwrap();
+    assert_eq!(
+        out,
+        PlannerOutcome::Saved {
+            spec: "specs/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 1,
+        }
+    );
+    let p = r.prompt(1);
+    assert!(p.contains("Language: rust"), "{p}");
+    assert!(p.contains("cargo test --test {stem} {test}"), "{p}");
 }
