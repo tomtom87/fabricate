@@ -421,3 +421,37 @@ fn the_history_section_is_parsed_back_out_of_the_plan() {
     assert!(body.trim_end().ends_with("3. BUG"), "{body}");
     assert!(history.unwrap().contains("Round 1"));
 }
+
+#[test]
+fn a_plan_that_mentions_a_path_as_content_passes_the_static_check() {
+    // A path the plan only mentions as content is not a touched file:
+    // the static check passes and the fresh reviewer runs.
+    let r = rig();
+    r.write_plan(&format!(
+        "{PLAN}3. The deliverable must contain the text `scripts/check.sh`.\n"
+    ));
+    assert_eq!(r.grill("e1").unwrap(), Verdict::Approved { round: 1 });
+    assert_eq!(
+        r.reviews().len(),
+        1,
+        "the static checks pass, so the reviewer runs"
+    );
+    assert!(
+        r.plan_text().contains("Round 1: passed (reviewer)"),
+        "{}",
+        r.plan_text()
+    );
+
+    // A path the plan edits is still a touched file, and the objection
+    // says the plan touches it rather than names it.
+    let r = rig();
+    r.write_plan(&format!("{PLAN}3. Also edit `src/dispatcher.rs`.\n"));
+    let v = r.grill("e1").unwrap();
+    let obj = objections(&v).join("\n");
+    assert!(obj.contains("src/dispatcher.rs"), "{obj}");
+    assert!(
+        obj.contains("touches"),
+        "the objection says the plan touches the file: {obj}"
+    );
+    assert!(r.reviews().is_empty(), "the reviewer must not run");
+}

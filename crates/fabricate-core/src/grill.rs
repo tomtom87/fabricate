@@ -218,6 +218,74 @@ fn read_in_repo(checkout: &Path, rel: &str, what: &str) -> Result<String, GrillE
         .map_err(|e| GrillError::BadRequest(format!("cannot read {what} {rel}: {e}")))
 }
 
+/// Punctuation that may wrap a token in the plan.
+fn wrap(c: char) -> bool {
+    "`'\"()[]{}<>,;:".contains(c)
+}
+
+/// The file-modifying verbs (docs/specs.md), in base, -s/-es and -ing form.
+const TOUCH_VERBS: &[&str] = &[
+    "add",
+    "adds",
+    "adding",
+    "change",
+    "changes",
+    "changing",
+    "create",
+    "creates",
+    "creating",
+    "delete",
+    "deletes",
+    "deleting",
+    "edit",
+    "edits",
+    "editing",
+    "extend",
+    "extends",
+    "extending",
+    "fix",
+    "fixes",
+    "fixing",
+    "modify",
+    "modifies",
+    "modifying",
+    "move",
+    "moves",
+    "moving",
+    "refactor",
+    "refactors",
+    "refactoring",
+    "rename",
+    "renames",
+    "renaming",
+    "remove",
+    "removes",
+    "removing",
+    "replace",
+    "replaces",
+    "replacing",
+    "rewrite",
+    "rewrites",
+    "rewriting",
+    "touch",
+    "touches",
+    "touching",
+    "update",
+    "updates",
+    "updating",
+    "write",
+    "writes",
+    "writing",
+];
+
+/// A file-modifying verb, after the punctuation that may wrap it.
+fn touch_verb(tok: &str) -> bool {
+    let t = tok
+        .trim_start_matches(wrap)
+        .trim_end_matches(|c: char| wrap(c) || c == '.' || c == '!' || c == '?');
+    TOUCH_VERBS.iter().any(|v| v.eq_ignore_ascii_case(t))
+}
+
 /// Checks against the real checkout. Empty means the reviewer may run.
 pub fn static_objections(
     checkout: &Path,
@@ -279,19 +347,32 @@ pub fn static_objections(
     }
     let listed: Vec<&str> = spec.files.iter().map(|f| f.path.as_str()).collect();
     let mut named = Vec::new();
-    for tok in plan_body.split_whitespace() {
-        let wrap = |c: char| "`'\"()[]{}<>,;:".contains(c);
-        let t = tok
-            .trim_start_matches(wrap)
-            .trim_end_matches(|c: char| wrap(c) || c == '.' || c == '!' || c == '?');
-        let t = t.split("::").next().unwrap_or(t);
-        let source = t.contains('/') && (is_code_path(t) || crate::spec::is_test_path(t));
-        if source && !listed.contains(&t) && !named.contains(&t) {
-            {
+    for line in plan_body.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let mut last_path: Option<usize> = None;
+        for (i, tok) in toks.iter().enumerate() {
+            let t = tok
+                .trim_start_matches(wrap)
+                .trim_end_matches(|c: char| wrap(c) || c == '.' || c == '!' || c == '?');
+            let t = t.split("::").next().unwrap_or(t);
+            let path = t.contains('/') && (is_code_path(t) || crate::spec::is_test_path(t));
+            if !path {
+                continue;
+            }
+            // A path is a touched file only when a file-modifying verb acts
+            // on it: earlier on the line, with no other path-like token
+            // between the verb and the path. A path quoted as content is
+            // not touched.
+            let touched = match last_path {
+                None => toks[..i].iter().any(|v| touch_verb(v)),
+                Some(p) => toks[p + 1..i].iter().any(|v| touch_verb(v)),
+            };
+            last_path = Some(i);
+            if touched && !listed.contains(&t) && !named.contains(&t) {
                 named.push(t);
                 out.push(format!(
-                    "the plan names {t} but the spec's `Files:` does not list it: add it to the \
-                     spec (and split if that is too big) or drop it from the plan"
+                    "the plan touches {t} but the spec's `Files:` does not list it: add it to \
+                     the spec (and split if that is too big) or drop it from the plan"
                 ));
             }
         }

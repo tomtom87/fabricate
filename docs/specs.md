@@ -69,7 +69,7 @@ Each `plan.saved` is one round, in this order:
    does not run): the spec lint; `Files:` entries that are missing, or
    marked `(new)` but already there; an acceptance test that already
    exists (it cannot fail first); a `Depends:` spec that is not written; a
-   file the plan names that the spec does not list; a timer in the plan;
+   file the plan touches that the spec does not list; a timer in the plan;
    an `Author:` who is the configured `reviewer_name`.
 2. **Size budget.** The prompt is estimated at four bytes per token over
    the spec, the plan and every listed file. Over `max_prompt_tokens`
