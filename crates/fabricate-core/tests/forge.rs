@@ -9,7 +9,7 @@ use std::path::Path;
 
 use fabricate_core::config::Config;
 use fabricate_core::forge::{
-    forge_for, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
+    forge_for, CiCheck, CiStatus, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
 };
 
 struct Rig {
@@ -332,6 +332,184 @@ fn the_github_adapter_posts_a_comment_with_gh() {
         !log.contains("tok-123"),
         "the token must not be an argument: {log}"
     );
+}
+
+/// The forge folds the check runs and the commit statuses of a pull
+/// request head's SHA into one result. The fake `gh` answers the two
+/// read-only `api` calls with one failing and one passing entry each;
+/// the fold reports exactly the two failures, by name and URL, and the
+/// token reaches `gh` only in its environment, never on its command line.
+#[test]
+fn the_forge_folds_check_runs_and_statuses_into_one_result() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[{{\"state\":\"failure\",\"context\":\"ci/build\",\"target_url\":\"https://ci.example.com/build/7\"}},{{\"state\":\"success\",\"context\":\"ci/lint\",\"target_url\":\"https://ci.example.com/lint/7\"}}]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":2,\"check_runs\":[{{\"name\":\"CI / test\",\"status\":\"completed\",\"conclusion\":\"failure\",\"html_url\":\"https://github.com/o/n/runs/7\"}},{{\"name\":\"CI / lint\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"https://github.com/o/n/runs/8\"}}]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    assert_eq!(
+        f.ci_status(&spec().repo, "deadbeef").unwrap(),
+        CiStatus::Failed {
+            failing: vec![
+                CiCheck {
+                    name: "ci/build".into(),
+                    url: "https://ci.example.com/build/7".into(),
+                },
+                CiCheck {
+                    name: "CI / test".into(),
+                    url: "https://github.com/o/n/runs/7".into(),
+                },
+            ],
+        }
+    );
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/statuses"),
+        "{log}"
+    );
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/check-runs"),
+        "{log}"
+    );
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// While a check run is queued or in progress, the fold reports
+/// `Pending`, even beside passing entries.
+#[test]
+fn a_queued_or_running_check_folds_to_pending() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[{{\"state\":\"success\",\"context\":\"ci/lint\",\"target_url\":\"https://ci.example.com/lint/7\"}}]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":2,\"check_runs\":[{{\"name\":\"CI / test\",\"status\":\"in_progress\",\"conclusion\":null,\"html_url\":\"https://github.com/o/n/runs/7\"}},{{\"name\":\"CI / lint\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"https://github.com/o/n/runs/8\"}}]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    assert_eq!(
+        forge_for(&r.cfg)
+            .unwrap()
+            .ci_status(&spec().repo, "deadbeef")
+            .unwrap(),
+        CiStatus::Pending
+    );
+}
+
+#[test]
+fn all_green_checks_and_statuses_fold_to_passed() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[{{\"state\":\"success\",\"context\":\"ci/lint\",\"target_url\":\"https://ci.example.com/lint/7\"}}]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":1,\"check_runs\":[{{\"name\":\"CI / test\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"https://github.com/o/n/runs/7\"}}]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    assert_eq!(
+        forge_for(&r.cfg)
+            .unwrap()
+            .ci_status(&spec().repo, "deadbeef")
+            .unwrap(),
+        CiStatus::Passed
+    );
+}
+
+#[test]
+fn no_check_runs_and_no_statuses_fold_to_none() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":0,\"check_runs\":[]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    assert_eq!(
+        forge_for(&r.cfg)
+            .unwrap()
+            .ci_status(&spec().repo, "deadbeef")
+            .unwrap(),
+        CiStatus::None
+    );
+}
+
+/// A `gh` 403 on the CI read is `Refused`, reported, and not retried with
+/// another credential: the second read-only call is never made.
+#[test]
+fn a_refused_ci_read_is_refused_and_not_retried() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}echo 'HTTP 403: Resource not accessible by personal access token' >&2; exit 1"
+        ),
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .ci_status(&spec().repo, "deadbeef")
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+    // The first read was refused; the second was never made.
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    let api: Vec<&str> = log.lines().filter(|l| l.starts_with("api ")).collect();
+    assert_eq!(
+        api,
+        vec!["api repos/o/n/commits/deadbeef/statuses"],
+        "{log}"
+    );
+}
+
+/// Read-only, against the real `gh` and the real GitHub. Off unless
+/// `FABRICATE_REAL_GH_REPO=owner/name` is set (and `gh` is signed in); it
+/// opens nothing. Run: `FABRICATE_REAL_GH_REPO=tomtom87/fabricate cargo test
+/// -p fabricate-core --test forge real_gh_read_only`.
+#[test]
+fn real_gh_read_only_ci_status_is_folded() {
+    let Ok(slug) = std::env::var("FABRICATE_REAL_GH_REPO") else {
+        return;
+    };
+    let (owner, name) = slug.split_once('/').expect("owner/name");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_toml_str(&format!(
+        "[factory]\nname = \"real\"\nstate_root = \"{r}/state\"\n\n[repo]\nforge = \"github\"\nowner = \"{owner}\"\nname = \"{name}\"\ncheckout = \"{r}\"\n",
+        r = dir.path().display()
+    ))
+    .unwrap();
+    let forge = forge_for(&cfg).unwrap();
+    let repo = RepoRef {
+        owner: owner.into(),
+        name: name.into(),
+    };
+    // The API accepts a branch name where a SHA goes; resolve the default
+    // branch read-only.
+    let out = std::process::Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{owner}/{name}"),
+            "--jq",
+            ".default_branch",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cannot resolve the default branch: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let status = forge.ci_status(&repo, &branch).unwrap();
+    if let CiStatus::Failed { failing } = &status {
+        for c in failing {
+            assert!(!c.name.is_empty(), "{status:?}");
+            assert!(!c.url.is_empty(), "{status:?}");
+        }
+    }
 }
 
 #[test]
