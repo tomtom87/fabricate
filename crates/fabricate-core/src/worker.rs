@@ -482,6 +482,25 @@ pub fn run_stage(
                 "status": report.record.status,
                 "failed_rounds": report.record.failed_rounds,
             });
+            // The plan events name the ticket, so the ticket's status tracks
+            // the plan: the job payload's `ticket`, else the plan's
+            // `Ticket:` line. A plan that names no ticket still grills; its
+            // events just carry no ticket.
+            let ticket = job
+                .payload
+                .get("ticket")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let text =
+                        fs::read_to_string(crate::grill::repo_path(checkout, &rel).ok()?).ok()?;
+                    let (body, _) = crate::grill::plan_history(&text);
+                    crate::grill::header(body, "Ticket").map(str::to_owned)
+                })
+                .filter(|t| !t.is_empty());
+            if let Some(ticket) = ticket {
+                payload["ticket"] = json!(ticket);
+            }
             use crate::grill::Verdict as V;
             match &report.verdict {
                 V::Approved { round } => payload["round"] = json!(round),
