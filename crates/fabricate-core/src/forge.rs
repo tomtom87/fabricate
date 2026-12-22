@@ -60,6 +60,28 @@ pub struct Issue {
     pub labels: Vec<String>,
 }
 
+/// A failing CI check, with where to look at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheck {
+    pub name: String,
+    pub url: String,
+}
+
+/// The check runs and the commit statuses of a pull request head, folded
+/// into one result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CiStatus {
+    /// No check runs and no commit statuses.
+    None,
+    /// A check run is queued or in progress, or a commit status is pending.
+    Pending,
+    /// A check run or a commit status failed, with the failing checks.
+    Failed { failing: Vec<CiCheck> },
+    /// There are check runs or commit statuses, and none is pending or
+    /// failing.
+    Passed,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ForgeError {
     /// The forge said no: the credential is missing, expired or lacks the
@@ -90,6 +112,14 @@ pub trait Forge {
     fn comment(&self, _repo: &RepoRef, _number: u64, _body: &str) -> Result<(), ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot post comments".into(),
+        ))
+    }
+    /// The CI status of commit `sha` in `repo`, folded from the check runs
+    /// and the commit statuses. Forges that cannot read it keep the
+    /// default, which reports it.
+    fn ci_status(&self, _repo: &RepoRef, _sha: &str) -> Result<CiStatus, ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot read CI status".into(),
         ))
     }
 }
@@ -272,6 +302,70 @@ impl Forge for GithubCli {
         ])?;
         Ok(())
     }
+
+    fn ci_status(&self, repo: &RepoRef, sha: &str) -> Result<CiStatus, ForgeError> {
+        let out = self.run(&[
+            "api",
+            &format!("repos/{}/commits/{}/statuses", slug(repo), sha),
+        ])?;
+        let statuses: Vec<CommitStatus> = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` statuses: {e}")))?;
+        let out = self.run(&[
+            "api",
+            &format!("repos/{}/commits/{}/check-runs", slug(repo), sha),
+        ])?;
+        let runs: CheckRuns = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` check-runs: {e}")))?;
+        Ok(fold_ci(&statuses, &runs.check_runs))
+    }
+}
+
+/// Fold the commit statuses and the check runs of one SHA into one result:
+/// `None` when there are none, `Pending` while any is queued or running,
+/// `Failed` with the failing checks when any fails, `Passed` otherwise.
+fn fold_ci(statuses: &[CommitStatus], runs: &[CheckRun]) -> CiStatus {
+    if statuses.is_empty() && runs.is_empty() {
+        return CiStatus::None;
+    }
+    let pending = statuses.iter().any(|s| s.state == "pending")
+        || runs
+            .iter()
+            .any(|r| r.status == "queued" || r.status == "in_progress");
+    if pending {
+        return CiStatus::Pending;
+    }
+    let failing: Vec<CiCheck> = statuses
+        .iter()
+        .filter(|s| s.state == "error" || s.state == "failure")
+        .map(|s| CiCheck {
+            name: s.context.clone(),
+            url: s.target_url.clone().unwrap_or_default(),
+        })
+        .chain(
+            runs.iter()
+                .filter(|r| {
+                    matches!(
+                        r.conclusion.as_deref(),
+                        Some(
+                            "failure"
+                                | "cancelled"
+                                | "timed_out"
+                                | "action_required"
+                                | "startup_failure"
+                        )
+                    )
+                })
+                .map(|r| CiCheck {
+                    name: r.name.clone(),
+                    url: r.html_url.clone(),
+                }),
+        )
+        .collect();
+    if failing.is_empty() {
+        CiStatus::Passed
+    } else {
+        CiStatus::Failed { failing }
+    }
 }
 
 /// The shape of `gh issue view --json number,title,body,labels`.
@@ -291,6 +385,35 @@ struct IssueView {
 #[derive(Deserialize)]
 struct Label {
     name: String,
+}
+
+/// The shape of `gh api repos/{o}/{n}/commits/{sha}/statuses`.
+#[derive(Deserialize)]
+struct CommitStatus {
+    state: String,
+    #[serde(default)]
+    context: String,
+    /// `null` when the status has no URL.
+    #[serde(default)]
+    target_url: Option<String>,
+}
+
+/// The shape of `gh api repos/{o}/{n}/commits/{sha}/check-runs`.
+#[derive(Deserialize)]
+struct CheckRuns {
+    #[serde(default)]
+    check_runs: Vec<CheckRun>,
+}
+
+/// One entry of the check-runs list.
+#[derive(Deserialize)]
+struct CheckRun {
+    name: String,
+    status: String,
+    /// `null` while the check run has not completed.
+    #[serde(default)]
+    conclusion: Option<String>,
+    html_url: String,
 }
 
 /// A forge that opens nothing. The hardware wizard's canary uses it to run
