@@ -1,0 +1,35 @@
+name: Bug report
+about: Report a defect in Fabricate so a factory ticket can be filed with everything needed to reproduce it.
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A numbered list of the steps that lead to the bug.
+      placeholder: "1. Go to...\n2. Do...\n3. See the failure"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What actually happened, including any error output.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Fabricate version
+      description: The output of `fabricate --version`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
