@@ -1,0 +1,19 @@
+name: Feature request
+about: Propose a new capability for Fabricate.
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and motivation
+      description: What problem does this solve, and why is it worth building?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How should Fabricate behave?
+    validations:
+      required: true
