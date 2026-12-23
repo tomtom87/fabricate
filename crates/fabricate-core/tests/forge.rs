@@ -7,7 +7,7 @@ use common::script;
 
 use std::path::Path;
 
-use fabricate_core::config::Config;
+use fabricate_core::config::{Config, MergeMethod};
 use fabricate_core::forge::{
     forge_for, CiCheck, CiStatus, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
 };
@@ -331,6 +331,82 @@ fn the_github_adapter_posts_a_comment_with_gh() {
     assert!(
         !log.contains("tok-123"),
         "the token must not be an argument: {log}"
+    );
+}
+
+/// The GitHub adapter merges a pull request with `gh pr merge`. The
+/// `rebase` method runs `gh pr merge <number> --repo <owner>/<name>
+/// --rebase`; the token reaches `gh` only in its environment, never on its
+/// command line.
+#[test]
+fn the_github_adapter_merges_a_pull_request_with_rebase() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'pr merge') exit 0;; esac"),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    f.merge_pr(&spec().repo, 7, MergeMethod::Rebase).unwrap();
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(log.contains("pr merge 7 --repo o/n --rebase"), "{log}");
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// The `merge` method runs `gh pr merge <number> --repo <owner>/<name>
+/// --merge`; the token reaches `gh` only in its environment, never on its
+/// command line.
+#[test]
+fn merge_pr_with_merge_method_calls_gh_pr_merge_merge() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'pr merge') exit 0;; esac"),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    f.merge_pr(&spec().repo, 7, MergeMethod::Merge).unwrap();
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(log.contains("pr merge 7 --repo o/n --merge"), "{log}");
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// A forge refusal (401/403) on the merge is `Refused`, reported with the
+/// token scrubbed, and not retried with another credential: exactly one
+/// `pr merge` call, the token nowhere in the log.
+#[test]
+fn a_refused_merge_is_refused_and_not_retried() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}echo 'HTTP 403: Resource not accessible by personal access token (tok-403)' >&2; exit 1"
+        ),
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .merge_pr(&spec().repo, 7, MergeMethod::Rebase)
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+    assert!(!m.contains("tok-403"), "{m}");
+    assert!(m.contains("[redacted]"), "{m}");
+    assert!(!format!("{err:?}{err}").contains("tok-403"));
+    // The merge was refused; it was not retried with another credential.
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"], "{log}");
+    assert!(
+        !log.contains("tok-403"),
+        "the token must not be in the log: {log}"
     );
 }
 
