@@ -151,6 +151,9 @@ impl Rig {
             .emit(&Event::new(kind, "test", payload).unwrap())
             .unwrap();
         disp.drain().unwrap();
+        // The workers spawn subprocesses; release the writer lock first so
+        // a duplicate fd in a forked child cannot hold it across `execve`.
+        drop(disp);
         worker::drain(&self.cfg, "merge-train").unwrap()
     }
 
