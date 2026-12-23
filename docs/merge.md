@@ -116,13 +116,61 @@ output — the same as every other call.
 - The push uses git's own credentials for `<remote>`; Fabricate sets
   `GIT_TERMINAL_PROMPT=0` so a missing login fails instead of hanging.
 
+## The merge-train stage
+
+A lane with `stage = "merge-train"` keeps a serialised queue of approved
+pull requests and merges them one at a time, in queue order. It is reached
+by the `pm.approved` route (a recorded Plant Manager approval) and runs in a
+worker, like the `ci` stage: it reads no repo of the factory's.
+
+```toml
+[[lanes]]
+name = "merge-train"
+slots = 1
+stage = "merge-train"
+
+[[routes]]
+kind = "pm.approved"
+lane = "merge-train"
+```
+
+On a `pm.approved` that names the ticket and its pull request (`number`, and
+the head `commit` when present), the pull request enters the queue and the
+stage announces `merge.train.queued` with `ticket`, `number` and the 1-based
+`position`. A pull request already in the queue is not queued twice. Only
+the head of the queue is merged:
+
+- When `[merge] auto_merge` is `true` (the default) the stage merges the head
+  through `Forge::merge_pr` with `[merge] method` (`rebase`, the default,
+  runs `gh pr merge` with `--rebase`; `merge` with `--merge`), removes it
+  from the queue and announces `pr.merged` with `ticket`, `number` and
+  `commit`, so the next queued pull request becomes the head and two queued
+  pull requests merge serially in queue order.
+- When `[merge] auto_merge` is `false` the stage records the position and
+  announces `merge.train.queued` but makes no merge call: a person merges.
+- A forge refusal (401/403) or any other failed merge announces
+  `merge.train.failed` with `ticket`, `number` and `reason`
+  (`refused: true` for a refusal), leaves the pull request in the queue
+  unmerged, is not retried with another credential, and the token is never
+  logged.
+
+The queue is kept in `state/merge-train/queue.json` under the factory state
+root, written by atomic rename in queue order.
+
+| Event | When | Payload |
+|---|---|---|
+| `merge.train.queued` | an approved pull request entered the queue (or was already there) | `ticket`, `number`, `position` |
+| `pr.merged` | the head of the queue was merged (`auto_merge` on) | `ticket`, `number`, `commit` |
+| `merge.train.failed` | a merge was refused or failed | `ticket`, `number`, `reason`, `refused` (for a refusal) |
+
+The stage is event-driven only: no timers, no polling, no sleeps.
+
 ## Not built yet
 
-- **Merging the pull request** and cleaning up after it (closing the
-  ticket on merge): `Forge::merge_pr` now exists — the forge call that
-  merges a pull request with rebase or merge — but the merge-train stage
-  that calls it automatically and the cleanup after merge are still not
-  built. The merge hooks here still end at the opened pull request.
+- **The rest of the merge-train module**: this slice merges the head of the
+  queue directly — it does not rebase the pull request onto the latest base,
+  wait for a CI result, close the issue, or run a deploy hook after the
+  merge. Those are later slices of the merge-train module.
 - **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.

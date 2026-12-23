@@ -272,6 +272,11 @@ pub enum Stage {
     /// `refused: true`); off by default, and a disabled stage makes no forge
     /// call and announces nothing.
     Ci,
+    /// `pm.approved` -> queue the approved pull request in
+    /// `state/merge-train/queue.json` and merge the head of the queue when
+    /// `[merge] auto_merge` is on -> `merge.train.queued`, `pr.merged` or
+    /// `merge.train.failed`.
+    MergeTrain,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.

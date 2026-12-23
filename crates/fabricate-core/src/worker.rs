@@ -356,6 +356,11 @@ pub fn run_stage(
     if stage == Stage::Ci {
         return run_ci(cfg, job);
     }
+    // The merge train queues approved pull requests and merges the head of
+    // the queue; it reads no repo of the factory's.
+    if stage == Stage::MergeTrain {
+        return run_merge_train(cfg, job);
+    }
     let checkout = cfg
         .repo
         .as_ref()
@@ -534,7 +539,8 @@ pub fn run_stage(
         | Stage::Gate
         | Stage::Recipe
         | Stage::PlantManager
-        | Stage::Ci => {
+        | Stage::Ci
+        | Stage::MergeTrain => {
             unreachable!("handled before the repo is read")
         }
         Stage::Merge => {
@@ -600,5 +606,129 @@ fn run_ci(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
             Ok(("ci.failed", payload))
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// One approved pull request in the merge train's queue
+/// (`state/merge-train/queue.json`), in queue order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QueueEntry {
+    ticket: String,
+    number: u64,
+    /// The head commit, when the approval named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+}
+
+/// The merge train's queue: `<state_root>/state/merge-train/queue.json`.
+fn train_queue_path(cfg: &Config) -> PathBuf {
+    cfg.factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("queue.json")
+}
+
+/// The queue, empty when the file is absent.
+fn train_queue(cfg: &Config) -> Result<Vec<QueueEntry>, String> {
+    let path = train_queue_path(cfg);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("cannot read the merge-train queue {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!(
+            "cannot read the merge-train queue {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Save the queue by atomic write, in queue order.
+fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String> {
+    let path = train_queue_path(cfg);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, queue).map_err(|e| e.to_string())
+}
+
+/// The `merge-train` stage (docs/merge.md): a serialised queue of approved
+/// pull requests in `state/merge-train/queue.json`, merged one at a time,
+/// in queue order. On a `pm.approved` the pull request enters the queue
+/// (keyed by its number, never twice) and the stage announces
+/// `merge.train.queued` with its 1-based position; the head of the queue is
+/// merged through `Forge::merge_pr` when `[merge] auto_merge` is on
+/// (`pr.merged`), a failed merge is `merge.train.failed` and the pull
+/// request stays in the queue. It reads no repo of the factory's.
+fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
+    let ticket = job
+        .payload
+        .get("ticket")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("`{}` payload needs `ticket`", job.kind))?;
+    let number = job
+        .payload
+        .get("number")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("`{}` payload needs `number`", job.kind))?;
+    let commit = job
+        .payload
+        .get("commit")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    // The pull request enters the queue, keyed by its number, never twice.
+    let mut queue = train_queue(cfg)?;
+    if !queue.iter().any(|e| e.number == number) {
+        queue.push(QueueEntry {
+            ticket: ticket.clone(),
+            number,
+            commit: commit.clone(),
+        });
+        save_train_queue(cfg, &queue)?;
+    }
+    let position = queue
+        .iter()
+        .position(|e| e.number == number)
+        .map(|i| i + 1)
+        .unwrap();
+    // Only the head of the queue is merged, and only when auto_merge is on:
+    // otherwise the position is recorded and a person merges.
+    if !cfg.merge.auto_merge() || position != 1 {
+        return Ok((
+            "merge.train.queued",
+            json!({ "ticket": &ticket, "number": number, "position": position }),
+        ));
+    }
+    // The head, and auto_merge is on: merge it directly, without rebasing
+    // onto the latest base or waiting for a CI result.
+    let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
+    let forge = forge_for(cfg).map_err(|e| e.to_string())?;
+    match forge.merge_pr(&repo, number, cfg.merge.method()) {
+        // Merged: out of the queue, the next queued pull request is the head.
+        Ok(()) => {
+            queue.remove(position - 1);
+            save_train_queue(cfg, &queue)?;
+            Ok((
+                "pr.merged",
+                json!({ "ticket": &ticket, "number": number, "commit": commit.as_ref() }),
+            ))
+        }
+        // A refusal (401/403) or any other failed merge: reported, the pull
+        // request stays in the queue unmerged, and no other credential is
+        // tried. The forge scrubs the token from its message.
+        Err(ForgeError::Refused(reason)) => Ok((
+            "merge.train.failed",
+            json!({
+                "ticket": &ticket,
+                "number": number,
+                "reason": reason,
+                "refused": true,
+            }),
+        )),
+        Err(e) => Ok((
+            "merge.train.failed",
+            json!({ "ticket": &ticket, "number": number, "reason": e.to_string() }),
+        )),
     }
 }
