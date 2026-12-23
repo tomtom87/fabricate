@@ -11,12 +11,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::atomic::write_json_atomic;
-use crate::config::{Config, Stage};
+use crate::config::{Config, MergeMethod, Stage};
 use crate::event::Event;
 use crate::forge::{forge_for, CiStatus, ForgeError, RepoRef};
 use crate::inbox::Inbox;
@@ -356,8 +357,9 @@ pub fn run_stage(
     if stage == Stage::Ci {
         return run_ci(cfg, job);
     }
-    // The merge train queues approved pull requests and merges the head of
-    // the queue; it reads no repo of the factory's.
+    // The merge train queues approved pull requests, prepares the head of
+    // the queue in its ticket worktree, and merges it only on a `ci.passed`
+    // for the head's recorded SHA.
     if stage == Stage::MergeTrain {
         return run_merge_train(cfg, job);
     }
@@ -653,13 +655,38 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 }
 
 /// The `merge-train` stage (docs/merge.md): a serialised queue of approved
-/// pull requests in `state/merge-train/queue.json`, merged one at a time,
-/// in queue order. On a `pm.approved` the pull request enters the queue
-/// (keyed by its number, never twice) and the stage announces
-/// `merge.train.queued` with its 1-based position; the head of the queue is
-/// merged through `Forge::merge_pr` when `[merge] auto_merge` is on
-/// (`pr.merged`), a failed merge is `merge.train.failed` and the pull
-/// request stays in the queue. It reads no repo of the factory's.
+/// pull requests in `state/merge-train/queue.json`, advanced one at a time,
+/// in queue order.
+///
+/// On a `pm.approved` the pull request enters the queue (keyed by its
+/// number, never twice). When `[merge] auto_merge` is on and it is the head
+/// of the queue, the stage prepares it in the ticket's worktree — fetch the
+/// base, update the branch onto it (rebase, the default, or merge per
+/// `[merge] method`), push it with `--force-with-lease`, and record the new
+/// head SHA on the queue entry — and announces `ci.requested` with it, with
+/// no merge call yet. When `auto_merge` is off, or the pull request is not
+/// the head, the stage only records the position and announces
+/// `merge.train.queued`, making no git, forge or merge call.
+///
+/// The stage also runs on `ci.passed` and `ci.failed` (routed to the
+/// merge-train lane). A `ci.passed` for the head's recorded SHA merges the
+/// head through `Forge::merge_pr` with `[merge] method`, removes it from the
+/// queue and announces `pr.merged`; a `ci.failed` for the head drops it. A
+/// `ci.passed` or `ci.failed` for another pull request or another SHA
+/// changes nothing and announces `merge.train.queued` for the head
+/// (`merge.train.idle` when the queue is empty).
+///
+/// After a head is merged or dropped the stage prepares the new head in the
+/// same run and announces its `ci.requested`, so the queue keeps moving
+/// without another approval; when nothing is left it announces the outcome
+/// of the head that just finished (`pr.merged` or `merge.train.failed`). A
+/// rebase or merge conflict (aborted, worktree left clean), a `ci.failed`
+/// for the head, or a refused or otherwise failed merge drops the head,
+/// records it in `state/merge-train/failed.json` with its `reason`, and
+/// announces `merge.train.failed` (`refused: true` for a refusal) — unless
+/// a next head was prepared, in which case that head's `ci.requested` is
+/// announced and the failure is kept in `failed.json`. A refusal is not
+/// retried with another credential and the token is never logged.
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     let ticket = job
         .payload
@@ -677,58 +704,325 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
         .get("commit")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
-    // The pull request enters the queue, keyed by its number, never twice.
-    let mut queue = train_queue(cfg)?;
-    if !queue.iter().any(|e| e.number == number) {
-        queue.push(QueueEntry {
-            ticket: ticket.clone(),
-            number,
-            commit: commit.clone(),
-        });
-        save_train_queue(cfg, &queue)?;
-    }
-    let position = queue
-        .iter()
-        .position(|e| e.number == number)
-        .map(|i| i + 1)
-        .unwrap();
-    // Only the head of the queue is merged, and only when auto_merge is on:
-    // otherwise the position is recorded and a person merges.
-    if !cfg.merge.auto_merge() || position != 1 {
-        return Ok((
-            "merge.train.queued",
-            json!({ "ticket": &ticket, "number": number, "position": position }),
-        ));
-    }
-    // The head, and auto_merge is on: merge it directly, without rebasing
-    // onto the latest base or waiting for a CI result.
-    let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
-    let forge = forge_for(cfg).map_err(|e| e.to_string())?;
-    match forge.merge_pr(&repo, number, cfg.merge.method()) {
-        // Merged: out of the queue, the next queued pull request is the head.
-        Ok(()) => {
-            queue.remove(position - 1);
+
+    match job.kind.as_str() {
+        "pm.approved" => {
+            // The pull request enters the queue, keyed by its number, never
+            // twice.
+            let mut queue = train_queue(cfg)?;
+            if !queue.iter().any(|e| e.number == number) {
+                queue.push(QueueEntry {
+                    ticket: ticket.clone(),
+                    number,
+                    commit: commit.clone(),
+                });
+            }
             save_train_queue(cfg, &queue)?;
-            Ok((
-                "pr.merged",
-                json!({ "ticket": &ticket, "number": number, "commit": commit.as_ref() }),
+            let position = queue
+                .iter()
+                .position(|e| e.number == number)
+                .map(|i| i + 1)
+                .unwrap();
+            // Only the head of the queue is prepared, and only when
+            // auto_merge is on: otherwise the position is recorded and a
+            // person merges.
+            if !cfg.merge.auto_merge() || position != 1 {
+                return Ok((
+                    "merge.train.queued",
+                    json!({ "ticket": &ticket, "number": number, "position": position }),
+                ));
+            }
+            // The head, and auto_merge is on: prepare it onto the latest
+            // base and ask for CI, with no merge call yet.
+            let head = queue[0].clone();
+            match prepare_head(cfg, &head) {
+                Ok(sha) => {
+                    queue[0].commit = Some(sha.clone());
+                    save_train_queue(cfg, &queue)?;
+                    Ok((
+                        "ci.requested",
+                        json!({ "ticket": &head.ticket, "number": head.number, "commit": sha }),
+                    ))
+                }
+                Err((reason, refused)) => drop_and_advance(cfg, head, reason, refused),
+            }
+        }
+        "ci.passed" | "ci.failed" => {
+            let queue = train_queue(cfg)?;
+            let Some(head) = queue.first().cloned() else {
+                // The queue is empty: nothing to act on.
+                return Ok((
+                    "merge.train.idle",
+                    json!({ "ticket": &ticket, "number": number, "commit": commit.as_ref() }),
+                ));
+            };
+            // Only a result for the head's own recorded SHA acts on the
+            // head; anything else (another pull request, another SHA)
+            // changes nothing.
+            if head.number != number || head.commit.as_deref() != commit.as_deref() {
+                return Ok((
+                    "merge.train.queued",
+                    json!({ "ticket": &head.ticket, "number": head.number, "position": 1 }),
+                ));
+            }
+            if job.kind == "ci.passed" {
+                // The head is green: merge it.
+                let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
+                let forge = forge_for(cfg).map_err(|e| e.to_string())?;
+                match forge.merge_pr(&repo, number, cfg.merge.method()) {
+                    Ok(()) => {
+                        let mut q = queue;
+                        q.remove(0);
+                        save_train_queue(cfg, &q)?;
+                        advance(
+                            cfg,
+                            HeadOutcome::Merged {
+                                ticket: head.ticket.clone(),
+                                number: head.number,
+                                commit: head.commit.clone(),
+                            },
+                        )
+                    }
+                    // A refusal (401/403) or any other failed merge drops the
+                    // head; no other credential is tried, and the forge
+                    // scrubs the token from its message.
+                    Err(ForgeError::Refused(reason)) => drop_and_advance(cfg, head, reason, true),
+                    Err(e) => drop_and_advance(cfg, head, e.to_string(), false),
+                }
+            } else {
+                // A `ci.failed` for the head: drop it.
+                drop_and_advance(cfg, head, ci_failure_reason(job), false)
+            }
+        }
+        other => Err(format!("`{other}` is not handled by the merge-train stage")),
+    }
+}
+
+/// What a finished head did, for the announcement when the queue runs dry.
+enum HeadOutcome {
+    Merged {
+        ticket: String,
+        number: u64,
+        commit: Option<String>,
+    },
+    Dropped {
+        ticket: String,
+        number: u64,
+        reason: String,
+        refused: bool,
+    },
+}
+
+/// A reason for a `ci.failed` drop, naming the failing checks when the
+/// event carries them.
+fn ci_failure_reason(job: &Event) -> String {
+    let Some(f) = job.payload.get("failing").and_then(|v| v.as_array()) else {
+        return "ci failed".to_owned();
+    };
+    let names: Vec<&str> = f
+        .iter()
+        .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+        .collect();
+    if names.is_empty() {
+        "ci failed".to_owned()
+    } else {
+        format!("ci failed: {}", names.join(", "))
+    }
+}
+
+/// Drop the head from the queue, record it in `state/merge-train/failed.json`,
+/// and advance the train.
+fn drop_and_advance(
+    cfg: &Config,
+    head: QueueEntry,
+    reason: String,
+    refused: bool,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let mut queue = train_queue(cfg)?;
+    queue.retain(|e| e.number != head.number);
+    save_train_queue(cfg, &queue)?;
+    record_failed(cfg, &head, &reason, refused)?;
+    advance(
+        cfg,
+        HeadOutcome::Dropped {
+            ticket: head.ticket,
+            number: head.number,
+            reason,
+            refused,
+        },
+    )
+}
+
+/// Prepare the next head after one finished, in the same run, so the queue
+/// keeps moving without another approval. When the queue runs dry, announce
+/// the outcome of the head that just finished.
+fn advance(
+    cfg: &Config,
+    outcome: HeadOutcome,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let mut outcome = outcome;
+    loop {
+        let queue = train_queue(cfg)?;
+        let Some(next) = queue.first().cloned() else {
+            return match outcome {
+                HeadOutcome::Merged {
+                    ticket,
+                    number,
+                    commit,
+                } => Ok((
+                    "pr.merged",
+                    json!({ "ticket": &ticket, "number": number, "commit": commit.as_ref() }),
+                )),
+                HeadOutcome::Dropped {
+                    ticket,
+                    number,
+                    reason,
+                    refused,
+                } => {
+                    let mut payload =
+                        json!({ "ticket": &ticket, "number": number, "reason": reason });
+                    if refused {
+                        payload["refused"] = json!(true);
+                    }
+                    Ok(("merge.train.failed", payload))
+                }
+            };
+        };
+        match prepare_head(cfg, &next) {
+            Ok(sha) => {
+                let mut q = queue;
+                q[0].commit = Some(sha.clone());
+                save_train_queue(cfg, &q)?;
+                return Ok((
+                    "ci.requested",
+                    json!({ "ticket": &next.ticket, "number": next.number, "commit": sha }),
+                ));
+            }
+            Err((reason, refused)) => {
+                // This head cannot be prepared either: drop it and keep
+                // advancing.
+                let mut q = queue;
+                q.remove(0);
+                save_train_queue(cfg, &q)?;
+                record_failed(cfg, &next, &reason, refused)?;
+                outcome = HeadOutcome::Dropped {
+                    ticket: next.ticket,
+                    number: next.number,
+                    reason,
+                    refused,
+                };
+            }
+        }
+    }
+}
+
+/// Prepare the head in the ticket's worktree (`<worktrees root>/<ticket>`,
+/// branch `fabricate/<ticket>`): `git fetch <remote> <base>`, then
+/// `git rebase <remote>/<base>` (or `git merge <remote>/<base>` when
+/// `[merge] method` is `merge`), then `git push --force-with-lease`, and
+/// return the new head SHA (`git rev-parse HEAD`). On a conflict the update
+/// is aborted and the worktree left clean, and the reason is returned.
+fn prepare_head(cfg: &Config, head: &QueueEntry) -> Result<String, (String, bool)> {
+    let wt = cfg.worktrees_root().join(&head.ticket);
+    let branch = format!("fabricate/{}", head.ticket);
+    let remote = cfg.merge.remote();
+    let base = cfg.merge.base();
+    let upstream = format!("{remote}/{base}");
+
+    let (ok, out) = git_in(cfg, &wt, &["fetch", remote, base]);
+    if !ok {
+        return Err((format!("fetch {remote} {base} failed: {out}"), false));
+    }
+    let (ok, out) = match cfg.merge.method() {
+        MergeMethod::Rebase => git_in(cfg, &wt, &["rebase", &upstream]),
+        MergeMethod::Merge => git_in(cfg, &wt, &["merge", &upstream]),
+    };
+    if !ok {
+        // A conflict (or another failure): abort the update and leave the
+        // worktree clean.
+        let _ = match cfg.merge.method() {
+            MergeMethod::Rebase => git_in(cfg, &wt, &["rebase", "--abort"]),
+            MergeMethod::Merge => git_in(cfg, &wt, &["merge", "--abort"]),
+        };
+        return Err((format!("update onto {upstream} failed: {out}"), false));
+    }
+    let (ok, out) = git_in(cfg, &wt, &["push", "--force-with-lease", remote, &branch]);
+    if !ok {
+        return Err((format!("push {branch} failed: {out}"), false));
+    }
+    let (ok, sha) = git_in(cfg, &wt, &["rev-parse", "HEAD"]);
+    if !ok {
+        return Err((format!("rev-parse HEAD failed: {sha}"), false));
+    }
+    Ok(sha.trim().to_owned())
+}
+
+/// Run git in `dir` with the configured git; returns (ok, combined output).
+fn git_in(cfg: &Config, dir: &Path, args: &[&str]) -> (bool, String) {
+    let mut c = Command::new(cfg.tools.git());
+    c.arg("-C").arg(dir);
+    if let Some(n) = &cfg.merge.author_name {
+        c.arg("-c").arg(format!("user.name={n}"));
+    }
+    if let Some(e) = &cfg.merge.author_email {
+        c.arg("-c").arg(format!("user.email={e}"));
+    }
+    // Never block on a prompt: a push that needs a login should fail.
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    match c.args(args).output() {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            (o.status.success(), s)
+        }
+        Err(e) => (false, format!("cannot run git: {e}")),
+    }
+}
+
+/// A dropped head, kept in `state/merge-train/failed.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FailedEntry {
+    ticket: String,
+    number: u64,
+    reason: String,
+    refused: bool,
+}
+
+/// The dropped heads: `<state_root>/state/merge-train/failed.json`.
+fn train_failed_path(cfg: &Config) -> PathBuf {
+    cfg.factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("failed.json")
+}
+
+/// Record a dropped head in `failed.json`, keeping the earlier entries.
+fn record_failed(
+    cfg: &Config,
+    head: &QueueEntry,
+    reason: &str,
+    refused: bool,
+) -> Result<(), String> {
+    let path = train_failed_path(cfg);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut failed: Vec<FailedEntry> = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "cannot read the merge-train failures {}: {e}",
+                path.display()
             ))
         }
-        // A refusal (401/403) or any other failed merge: reported, the pull
-        // request stays in the queue unmerged, and no other credential is
-        // tried. The forge scrubs the token from its message.
-        Err(ForgeError::Refused(reason)) => Ok((
-            "merge.train.failed",
-            json!({
-                "ticket": &ticket,
-                "number": number,
-                "reason": reason,
-                "refused": true,
-            }),
-        )),
-        Err(e) => Ok((
-            "merge.train.failed",
-            json!({ "ticket": &ticket, "number": number, "reason": e.to_string() }),
-        )),
-    }
+    };
+    failed.push(FailedEntry {
+        ticket: head.ticket.clone(),
+        number: head.number,
+        reason: reason.to_owned(),
+        refused,
+    });
+    write_json_atomic(&path, &failed).map_err(|e| e.to_string())
 }

@@ -119,9 +119,10 @@ output — the same as every other call.
 ## The merge-train stage
 
 A lane with `stage = "merge-train"` keeps a serialised queue of approved
-pull requests and merges them one at a time, in queue order. It is reached
-by the `pm.approved` route (a recorded Plant Manager approval) and runs in a
-worker, like the `ci` stage: it reads no repo of the factory's.
+pull requests and advances them one at a time, in queue order. It is reached
+by the `pm.approved` route (a recorded Plant Manager approval) and by the
+`ci.passed` and `ci.failed` routes (a CI result for a queued pull request),
+and runs in a worker, like the `ci` stage.
 
 ```toml
 [[lanes]]
@@ -132,45 +133,74 @@ stage = "merge-train"
 [[routes]]
 kind = "pm.approved"
 lane = "merge-train"
+[[routes]]
+kind = "ci.passed"
+lane = "merge-train"
+[[routes]]
+kind = "ci.failed"
+lane = "merge-train"
 ```
 
 On a `pm.approved` that names the ticket and its pull request (`number`, and
-the head `commit` when present), the pull request enters the queue and the
-stage announces `merge.train.queued` with `ticket`, `number` and the 1-based
-`position`. A pull request already in the queue is not queued twice. Only
-the head of the queue is merged:
+the head `commit` when present), the pull request enters the queue. When it
+is not the head of the queue — or `[merge] auto_merge` is `false` — the
+stage records the position and announces `merge.train.queued` with `ticket`,
+`number` and the 1-based `position`, making no git, forge or merge call. A
+pull request already in the queue is not queued twice.
 
-- When `[merge] auto_merge` is `true` (the default) the stage merges the head
-  through `Forge::merge_pr` with `[merge] method` (`rebase`, the default,
-  runs `gh pr merge` with `--rebase`; `merge` with `--merge`), removes it
-  from the queue and announces `pr.merged` with `ticket`, `number` and
-  `commit`, so the next queued pull request becomes the head and two queued
-  pull requests merge serially in queue order.
-- When `[merge] auto_merge` is `false` the stage records the position and
-  announces `merge.train.queued` but makes no merge call: a person merges.
-- A forge refusal (401/403) or any other failed merge announces
-  `merge.train.failed` with `ticket`, `number` and `reason`
-  (`refused: true` for a refusal), leaves the pull request in the queue
-  unmerged, is not retried with another credential, and the token is never
-  logged.
+When `[merge] auto_merge` is `true` (the default) and the approved pull
+request is the head of the queue, the stage **prepares** it in the ticket's
+worktree (`<worktrees root>/<ticket>`, branch `fabricate/<ticket>`):
+`git fetch <remote> <base>`, then `git rebase <remote>/<base>` (`[merge]
+method` `rebase`, the default) or `git merge <remote>/<base>` (`merge`), then
+a `git push --force-with-lease` of the branch. It records the new head SHA
+(`git rev-parse HEAD`) on the queue entry and announces `ci.requested` with
+`ticket`, `number` and `commit` (the new head SHA), with no merge call yet.
+
+The stage also runs on `ci.passed` and `ci.failed`. A `ci.passed` whose
+`number` is the head's and whose `commit` is the head's recorded SHA merges
+the head through `Forge::merge_pr` with `[merge] method`, removes it from the
+queue and announces `pr.merged` with `ticket`, `number` and `commit`. A
+`ci.failed` for the head drops it. A `ci.passed` or `ci.failed` for another
+pull request or another SHA changes nothing and announces
+`merge.train.queued` for the head (`merge.train.idle` when the queue is
+empty). A `ci.pending` is not routed to the lane and is not acted on.
+
+After a head is merged or dropped the stage prepares the new head in the
+same run (update onto base, push, record SHA) and announces its
+`ci.requested`, so the queue keeps moving without another approval; when
+nothing is left it announces the outcome of the head that just finished
+(`pr.merged` or `merge.train.failed`).
+
+A rebase or merge conflict (the update is aborted and the worktree left
+clean), a `ci.failed` for the head, or a refused (401/403) or otherwise
+failed merge **drops** the head from the queue and records it in
+`state/merge-train/failed.json` with its `reason`, announcing
+`merge.train.failed` with `ticket`, `number` and `reason` (`refused: true`
+for a refusal) — unless a next head was prepared, in which case that head's
+`ci.requested` is announced and the failure is kept in `failed.json`. A
+refusal is not retried with another credential and the token is never
+logged.
 
 The queue is kept in `state/merge-train/queue.json` under the factory state
-root, written by atomic rename in queue order.
+root, and the dropped heads in `state/merge-train/failed.json`, both written
+by atomic rename in queue order.
 
 | Event | When | Payload |
 |---|---|---|
-| `merge.train.queued` | an approved pull request entered the queue (or was already there) | `ticket`, `number`, `position` |
-| `pr.merged` | the head of the queue was merged (`auto_merge` on) | `ticket`, `number`, `commit` |
-| `merge.train.failed` | a merge was refused or failed | `ticket`, `number`, `reason`, `refused` (for a refusal) |
+| `merge.train.queued` | an approved pull request entered the queue (or was already there), or a `ci.*` result did not act on the head | `ticket`, `number`, `position` |
+| `merge.train.idle` | a `ci.*` result arrived for an empty queue | `ticket`, `number`, `commit` |
+| `ci.requested` | the head was prepared onto the latest base and pushed | `ticket`, `number`, `commit` (the new head SHA) |
+| `pr.merged` | the head was merged on a `ci.passed` for its recorded SHA | `ticket`, `number`, `commit` |
+| `merge.train.failed` | the head was dropped (conflict, `ci.failed`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
 
 The stage is event-driven only: no timers, no polling, no sleeps.
 
 ## Not built yet
 
-- **The rest of the merge-train module**: this slice merges the head of the
-  queue directly — it does not rebase the pull request onto the latest base,
-  wait for a CI result, close the issue, or run a deploy hook after the
-  merge. Those are later slices of the merge-train module.
+- **The rest of the merge-train module**: closing the issue and running a
+  deploy hook after the merge. Those are later slices of the merge-train
+  module.
 - **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.
