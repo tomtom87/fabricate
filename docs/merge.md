@@ -7,6 +7,8 @@ in a worker ([workers.md](workers.md)) on `code.done`.
 [merge]
 remote = "origin"            # where the ticket's branch is pushed (default origin)
 base = "main"                # the pull request's target (default main)
+auto_merge = true            # an approved, green pull request merges without waiting for a person (default true; false keeps the manual behaviour)
+method = "rebase"            # how the forge merges: rebase (default) or merge
 token = "forge_token"        # optional: names a [secrets.*] entry; see below
 author_name = "Fabricate Bot"      # optional; default is git's own identity
 author_email = "bot@example.com"
@@ -81,14 +83,21 @@ pub trait Forge {
     fn name(&self) -> &str;
     fn find_open(&self, repo: &RepoRef, head: &str) -> Result<Option<PullRequest>, ForgeError>;
     fn open(&self, req: &PullRequestSpec) -> Result<PullRequest, ForgeError>;
+    fn merge_pr(&self, repo: &RepoRef, number: u64, method: MergeMethod) -> Result<(), ForgeError>;
 }
 ```
 
 `forge_for(cfg)` picks the adapter from `[repo] forge`. Only `github` exists:
-it drives `gh pr list` and `gh pr create` in the checkout. Any other forge
-is reported as unsupported until someone implements the trait and adds it
-there. Whether v1 ships more than GitHub is still Tom's call
-([PLAN.md §8](PLAN.md)).
+it drives `gh pr list`, `gh pr create` and `gh pr merge` in the checkout.
+Any other forge is reported as unsupported until someone implements the
+trait and adds it there. Whether v1 ships more than GitHub is still Tom's
+call ([PLAN.md §8](PLAN.md)).
+
+`merge_pr` merges an opened pull request with a method: `rebase` (the
+default) runs `gh pr merge <number> --repo <owner>/<name> --rebase`,
+`merge` runs it with `--merge`. A 401/403 is `ForgeError::Refused`,
+reported and not retried with another credential, the token never in any
+output — the same as every other call.
 
 ### The token
 
@@ -110,7 +119,10 @@ there. Whether v1 ships more than GitHub is still Tom's call
 ## Not built yet
 
 - **Merging the pull request** and cleaning up after it (closing the
-  ticket on merge). Merge hooks here end at the opened pull request.
+  ticket on merge): `Forge::merge_pr` now exists — the forge call that
+  merges a pull request with rebase or merge — but the merge-train stage
+  that calls it automatically and the cleanup after merge are still not
+  built. The merge hooks here still end at the opened pull request.
 - **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.

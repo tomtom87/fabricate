@@ -1,4 +1,4 @@
-use fabricate_core::config::{Config, ConfigError, LaneConfig};
+use fabricate_core::config::{Config, ConfigError, LaneConfig, MergeMethod};
 
 const SAMPLE: &str = r#"
 [factory]
@@ -160,4 +160,28 @@ fn a_valid_plugin_round_trips_through_the_loader() {
     assert_eq!(cfg.plugins[0].source, "owner/repo");
     assert_eq!(cfg.plugins[0].version.as_deref(), Some("1.2.0"));
     assert!(cfg.plugins[0].enabled);
+}
+
+#[test]
+fn merge_defaults_to_auto_merge_true_and_method_rebase() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(cfg.merge.auto_merge());
+    assert_eq!(cfg.merge.method(), MergeMethod::Rebase);
+}
+
+#[test]
+fn merge_parses_auto_merge_false_and_method_merge() {
+    let s = format!("{SAMPLE}\n[merge]\nauto_merge = false\nmethod = \"merge\"\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert!(!cfg.merge.auto_merge());
+    assert_eq!(cfg.merge.method(), MergeMethod::Merge);
+}
+
+#[test]
+fn merge_rejects_an_unknown_method() {
+    let s = format!("{SAMPLE}\n[merge]\nmethod = \"squash\"\n");
+    match Config::from_toml_str(&s) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("squash"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
 }

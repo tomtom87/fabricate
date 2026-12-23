@@ -13,7 +13,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, MergeMethod};
 use crate::secrets::Secret;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +120,19 @@ pub trait Forge {
     fn ci_status(&self, _repo: &RepoRef, _sha: &str) -> Result<CiStatus, ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot read CI status".into(),
+        ))
+    }
+    /// Merge pull request `number` in `repo` with `method` (`rebase` or
+    /// `merge`). Forges that cannot merge keep the default, which reports
+    /// it.
+    fn merge_pr(
+        &self,
+        _repo: &RepoRef,
+        _number: u64,
+        _method: MergeMethod,
+    ) -> Result<(), ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot merge pull requests".into(),
         ))
     }
 }
@@ -317,6 +330,22 @@ impl Forge for GithubCli {
         let runs: CheckRuns = serde_json::from_str(out.trim())
             .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` check-runs: {e}")))?;
         Ok(fold_ci(&statuses, &runs.check_runs))
+    }
+
+    fn merge_pr(&self, repo: &RepoRef, number: u64, method: MergeMethod) -> Result<(), ForgeError> {
+        let flag = match method {
+            MergeMethod::Rebase => "--rebase",
+            MergeMethod::Merge => "--merge",
+        };
+        self.run(&[
+            "pr",
+            "merge",
+            &number.to_string(),
+            "--repo",
+            &slug(repo),
+            flag,
+        ])?;
+        Ok(())
     }
 }
 

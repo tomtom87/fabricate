@@ -587,6 +587,17 @@ pub struct HooksConfig {
     pub end_of_task: Vec<Vec<String>>,
 }
 
+/// How the forge merges a pull request (docs/merge.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    /// The default: rebase the pull request's commits onto the base branch.
+    #[default]
+    Rebase,
+    /// A merge commit.
+    Merge,
+}
+
 /// Merge hooks (docs/merge.md): where the ticket's branch is pushed and how
 /// the pull request is opened.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -608,6 +619,14 @@ pub struct MergeConfig {
     pub author_name: Option<String>,
     #[serde(default)]
     pub author_email: Option<String>,
+    /// Once a pull request is approved and its checks pass, merge it
+    /// without waiting for a person. Default true; false keeps the manual
+    /// behaviour.
+    #[serde(default)]
+    pub auto_merge: Option<bool>,
+    /// How the forge merges: `rebase` (default) or `merge`.
+    #[serde(default)]
+    pub method: Option<MergeMethod>,
 }
 
 impl MergeConfig {
@@ -616,6 +635,14 @@ impl MergeConfig {
     }
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("main")
+    }
+    /// `[merge] auto_merge`: default true.
+    pub fn auto_merge(&self) -> bool {
+        self.auto_merge.unwrap_or(true)
+    }
+    /// `[merge] method`: default rebase.
+    pub fn method(&self) -> MergeMethod {
+        self.method.unwrap_or_default()
     }
 }
 
