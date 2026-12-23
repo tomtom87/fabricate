@@ -361,6 +361,7 @@ fn make_repo(cfg: &Config, checkout: &Path, canary: bool) -> Result<(), String> 
 }
 
 /// The config of the scratch factory under `base`.
+#[allow(clippy::needless_update)] // keep the update: #31 adds fields
 fn scratch_cfg(cfg: &Config, base: &Path) -> Config {
     let mut c = cfg.clone();
     c.factory.state_root = base.join("state");
@@ -388,6 +389,7 @@ fn scratch_cfg(cfg: &Config, base: &Path) -> Config {
         token: None,
         author_name: Some("Fabricate Wizard".into()),
         author_email: Some("wizard@fabricate.invalid".into()),
+        ..Default::default()
     };
     c
 }
