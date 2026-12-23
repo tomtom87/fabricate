@@ -33,7 +33,7 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct WriterLock {
     // Held only to keep the OS lock; released when this is dropped.
-    _file: File,
+    file: File,
 }
 
 impl WriterLock {
@@ -60,7 +60,7 @@ impl WriterLock {
                 file.set_len(0).map_err(io)?;
                 write!(file, "{}", std::process::id()).map_err(io)?;
                 file.flush().map_err(io)?;
-                Ok(WriterLock { _file: file })
+                Ok(WriterLock { file })
             }
             Err(TryLockError::WouldBlock) => {
                 let mut text = String::new();
@@ -72,5 +72,35 @@ impl WriterLock {
             }
             Err(TryLockError::Error(e)) => Err(io(e)),
         }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // `flock` is held on the open file description, and a forked child
+        // duplicates our fd between `fork()` and `execve()`, so `close()`
+        // alone would keep the lock alive until the child execs.
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forked child briefly holds a duplicate fd of the lock file between
+    /// `fork()` and `execve()`; while that duplicate is open, `close()` alone
+    /// does not release the `flock`. Dropping the lock must release it
+    /// explicitly, so the next `acquire` succeeds at once.
+    #[test]
+    fn drop_releases_lock_even_if_descriptor_was_duplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = WriterLock::acquire(dir.path()).unwrap();
+        // A duplicate fd to the same open file description, as a forked
+        // child holds briefly before `execve()`.
+        let _dup = lock.file.try_clone().unwrap();
+        drop(lock);
+        // The lock is gone even though the duplicate fd is still open.
+        WriterLock::acquire(dir.path()).unwrap();
     }
 }
