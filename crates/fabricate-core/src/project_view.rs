@@ -402,7 +402,8 @@ fn is_ci_result(kind: &str) -> bool {
     )
 }
 
-/// One `ci.*` event as its status entry: `status`, the part of the kind
+/// One `ci.*` event as its status entry: `ticket`, the payload `ticket`,
+/// the ticket the entry was found for; `status`, the part of the kind
 /// after `ci.`; `event`, the kind; `number`, `commit` and `reason` from
 /// the payload (null when absent); `missing`, `failing` and `timed_out`
 /// from the payload (empty when absent); `refused`, true only for a
@@ -410,6 +411,7 @@ fn is_ci_result(kind: &str) -> bool {
 fn ci_result(e: &Event) -> Value {
     let p = &e.payload;
     json!({
+        "ticket": p["ticket"],
         "status": e.kind.strip_prefix("ci.").unwrap_or(e.kind.as_str()),
         "event": e.kind,
         "number": p["number"],

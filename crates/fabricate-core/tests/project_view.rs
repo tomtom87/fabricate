@@ -819,6 +819,7 @@ fn ci_items_shows_the_latest_ci_result_of_each_open_ticket() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "passed",
                     "event": "ci.passed",
                     "number": 7,
@@ -830,6 +831,7 @@ fn ci_items_shows_the_latest_ci_result_of_each_open_ticket() {
                     "reason": null
                 },
                 {
+                    "ticket": "T-2",
                     "status": "failed",
                     "event": "ci.failed",
                     "number": 8,
@@ -841,6 +843,7 @@ fn ci_items_shows_the_latest_ci_result_of_each_open_ticket() {
                     "reason": null
                 },
                 {
+                    "ticket": "T-3",
                     "status": "timed_out",
                     "event": "ci.timed_out",
                     "number": 9,
@@ -908,6 +911,7 @@ fn a_later_ci_passed_replaces_the_earlier_result() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "passed",
                     "event": "ci.passed",
                     "number": 6,
@@ -965,6 +969,7 @@ fn ci_pending_and_ci_timed_out_map_to_their_statuses() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "pending",
                     "event": "ci.pending",
                     "number": 1,
@@ -976,6 +981,7 @@ fn ci_pending_and_ci_timed_out_map_to_their_statuses() {
                     "reason": null
                 },
                 {
+                    "ticket": "T-2",
                     "status": "timed_out",
                     "event": "ci.timed_out",
                     "number": 2,
@@ -1019,6 +1025,7 @@ fn a_refused_ci_read_gives_refused_and_the_reason() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "failed",
                     "event": "ci.failed",
                     "number": 3,
@@ -1075,6 +1082,7 @@ fn a_closed_tickets_ci_result_is_left_out() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "passed",
                     "event": "ci.passed",
                     "number": 1,
@@ -1118,6 +1126,7 @@ fn project_status_with_ci_events_writes_nothing() {
         json!({
             "items": [
                 {
+                    "ticket": "T-1",
                     "status": "pending",
                     "event": "ci.pending",
                     "number": 4,
