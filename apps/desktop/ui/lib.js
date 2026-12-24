@@ -235,6 +235,93 @@ export function reviewQueue(statusResult) {
   return out;
 }
 
+/**
+ * The Factory Floor merge-train section of one gui_project_status
+ * result: the queue in queue order (position 1 is the head) and the
+ * latest deploy record as a short line built only from its safe
+ * fields (ok, exit_code, timed_out, number, ticket) — never from its
+ * output. A missing statusResult, a missing status, a missing or
+ * non-object merge_train section, or malformed fields give the empty
+ * model and never throw.
+ */
+export function mergeTrainModel(statusResult) {
+  const status =
+    statusResult && typeof statusResult === "object"
+      ? statusResult.status
+      : null;
+  const mt = status && typeof status === "object" ? status.merge_train : null;
+  if (mt === null || typeof mt !== "object" || Array.isArray(mt)) {
+    return {
+      queue: [],
+      queued: 0,
+      deploy: null,
+      queueText: "The merge-train queue is empty.",
+      deployText: "No deploy recorded.",
+    };
+  }
+  const rawQueue = Array.isArray(mt.queue) ? mt.queue : [];
+  const queue = rawQueue
+    .filter((e) => e !== null && typeof e === "object" && !Array.isArray(e))
+    .map((e, i) => {
+      const position =
+        typeof e.position === "number" && Number.isFinite(e.position)
+          ? e.position
+          : i + 1;
+      const state = position === 1 ? "head" : "queued";
+      const ticket = typeof e.ticket === "string" ? e.ticket : "";
+      const number =
+        typeof e.number === "number" && Number.isFinite(e.number)
+          ? e.number
+          : null;
+      return {
+        position,
+        ticket,
+        number,
+        state,
+        label: `#${position} ${ticket} · PR #${number ?? "?"} · ${state}`,
+      };
+    });
+  const d = mt.deploy;
+  let deploy = null;
+  if (
+    d !== null &&
+    typeof d === "object" &&
+    !Array.isArray(d) &&
+    typeof d.ok === "boolean"
+  ) {
+    const ticket = typeof d.ticket === "string" ? d.ticket : "";
+    const number =
+      typeof d.number === "number" && Number.isFinite(d.number)
+        ? d.number
+        : null;
+    const exitCode =
+      typeof d.exit_code === "number" && Number.isFinite(d.exit_code)
+        ? d.exit_code
+        : null;
+    const timedOut = d.timed_out === true;
+    deploy = d.ok
+      ? {
+          ok: true,
+          text: `Last deploy: ok (PR #${number ?? "?"}, ${ticket})`,
+          tone: "ok",
+        }
+      : {
+          ok: false,
+          text: `Last deploy: failed (exit ${exitCode ?? "?"}${
+            timedOut ? ", timed out" : ""
+          })`,
+          tone: "bad",
+        };
+  }
+  return {
+    queue,
+    queued: queue.length,
+    deploy,
+    queueText: queue.length === 0 ? "The merge-train queue is empty." : "",
+    deployText: deploy === null ? "No deploy recorded." : "",
+  };
+}
+
 const LANG_BADGE = { rust: "RS", python: "PY", javascript: "JS", go: "GO" };
 const NODE_W = 160;
 const NODE_H = 44;

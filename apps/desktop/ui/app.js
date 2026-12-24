@@ -6,6 +6,7 @@ import {
   projectBadge,
   floorModel,
   reviewQueue,
+  mergeTrainModel,
   graphModel,
   diffPreview,
   pluginRows,
@@ -875,6 +876,41 @@ function renderFloor() {
     fc.append(ul);
     main.append(fc);
   }
+
+  const train = mergeTrainModel(state.status);
+  const trainSection = el(
+    "div",
+    { class: "failing" },
+    el("h3", {}, "Merge train"),
+  );
+  if (train.queue.length === 0) {
+    trainSection.append(el("p", { class: "empty" }, train.queueText));
+  } else {
+    const ul = el("ul");
+    for (const e of train.queue) {
+      ul.append(
+        el(
+          "li",
+          {},
+          el(
+            "span",
+            { class: `badge ${e.state === "head" ? "tone-ok" : "tone-warn"}` },
+            e.state,
+          ),
+          e.label,
+        ),
+      );
+    }
+    trainSection.append(ul);
+  }
+  trainSection.append(
+    el(
+      "div",
+      { class: "attention-line" },
+      train.deploy ? train.deploy.text : train.deployText,
+    ),
+  );
+  main.append(trainSection);
 }
 
 // ---------------------------------------------------------------------------

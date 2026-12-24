@@ -217,6 +217,11 @@ It takes no lock and writes nothing; a missing, unreadable or malformed
 directory or file gives the empty/null values, never an error, so the status
 stays available ([mcp.md](mcp.md)).
 
+The desktop app's Factory Floor shows the same section read-only: the
+queue in queue order with the head/queued state and the last deploy line,
+built from the record's `ok`, `exit_code`, `timed_out`, `number` and
+`ticket` — never its `output` ([gui.md](gui.md)).
+
 The Plant Manager packet reads the train read-only too: its `merge_train`
 section carries the ticket's 1-based queue position, the number of queued
 entries, and the ticket's latest deploy record without its `output`. It takes
