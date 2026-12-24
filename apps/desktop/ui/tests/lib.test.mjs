@@ -8,6 +8,7 @@ import {
   projectBadge,
   floorModel,
   reviewQueue,
+  mergeTrainModel,
   graphModel,
   configRows,
   diffPreview,
@@ -1724,4 +1725,146 @@ test("attachHelpTip inserts the label row before moving the text node", () => {
   // Exception that aborts wireRemoteDraftModal.
   assert.ok(body.includes("insertBefore(row"), "attachHelpTip must insertBefore(row, textNode)");
   assert.ok(!body.includes("replaceChild(row"), "attachHelpTip must not replaceChild(row, ...)");
+});
+
+// ---- merge train (merge-train-floor) ----
+
+const EMPTY_MERGE_TRAIN = {
+  queue: [],
+  queued: 0,
+  deploy: null,
+  queueText: "The merge-train queue is empty.",
+  deployText: "No deploy recorded.",
+};
+
+const withMergeTrain = (merge_train) => ({
+  project: "alpha",
+  status: { merge_train },
+});
+
+test("mergeTrainModel: three queue entries give three rows in queue order with the head state on position 1", () => {
+  const m = mergeTrainModel(
+    withMergeTrain({
+      queue: [
+        { position: 1, ticket: "GH-12", number: 34, commit: "c34", state: "head" },
+        { position: 2, ticket: "GH-13", number: 35, commit: null, state: "queued" },
+        { position: 3, ticket: "GH-14", number: 36, commit: "c36", state: "queued" },
+      ],
+      queued: 3,
+      head: { ticket: "GH-12", number: 34, commit: "c34" },
+      deploy: null,
+      failed: [],
+    }),
+  );
+  assert.deepEqual(m.queue, [
+    { position: 1, ticket: "GH-12", number: 34, state: "head", label: "#1 GH-12 · PR #34 · head" },
+    { position: 2, ticket: "GH-13", number: 35, state: "queued", label: "#2 GH-13 · PR #35 · queued" },
+    { position: 3, ticket: "GH-14", number: 36, state: "queued", label: "#3 GH-14 · PR #36 · queued" },
+  ]);
+  assert.equal(m.queued, 3);
+  assert.equal(m.queueText, "");
+  assert.equal(m.deployText, "No deploy recorded.");
+});
+
+test("mergeTrainModel: an ok deploy record gives a passing line naming the pull request and the ticket", () => {
+  const m = mergeTrainModel(
+    withMergeTrain({
+      queue: [],
+      queued: 0,
+      head: null,
+      deploy: {
+        ticket: "GH-12",
+        number: 34,
+        commit: "c34",
+        ok: true,
+        exit_code: 0,
+        timed_out: false,
+      },
+      failed: [],
+    }),
+  );
+  assert.deepEqual(m.deploy, {
+    ok: true,
+    text: "Last deploy: ok (PR #34, GH-12)",
+    tone: "ok",
+  });
+  assert.equal(m.deployText, "");
+});
+
+test("mergeTrainModel: a failed deploy that timed out gives a failing line naming the exit code and the timeout", () => {
+  const m = mergeTrainModel(
+    withMergeTrain({
+      queue: [],
+      queued: 0,
+      head: null,
+      deploy: {
+        ticket: "GH-12",
+        number: 34,
+        commit: "c34",
+        ok: false,
+        exit_code: 1,
+        timed_out: true,
+      },
+      failed: [],
+    }),
+  );
+  assert.deepEqual(m.deploy, {
+    ok: false,
+    text: "Last deploy: failed (exit 1, timed out)",
+    tone: "bad",
+  });
+});
+
+test("mergeTrainModel: an output field on the deploy record never reaches the model text", () => {
+  const m = mergeTrainModel(
+    withMergeTrain({
+      queue: [],
+      queued: 0,
+      head: null,
+      deploy: {
+        ticket: "GH-12",
+        number: 34,
+        commit: "c34",
+        ok: false,
+        exit_code: 1,
+        timed_out: false,
+        output: "RAW-DEPLOY-OUTPUT-NEVER-SHOWN",
+      },
+      failed: [],
+    }),
+  );
+  assert.ok(m.deploy, "the deploy line is still built from the safe fields");
+  assert.equal(m.deploy.ok, false);
+  assert.equal(m.deploy.tone, "bad");
+  assert.ok(
+    !m.deploy.text.includes("RAW-DEPLOY-OUTPUT-NEVER-SHOWN"),
+    `the text carries the raw output: ${m.deploy.text}`,
+  );
+  assert.ok(
+    !JSON.stringify(m).includes("RAW-DEPLOY-OUTPUT-NEVER-SHOWN"),
+    "no model field carries the raw output",
+  );
+});
+
+test("mergeTrainModel: a missing merge_train section gives the empty model without throwing", () => {
+  assert.deepEqual(
+    mergeTrainModel({ project: "alpha", status: { tickets: {} } }),
+    EMPTY_MERGE_TRAIN,
+  );
+});
+
+test("mergeTrainModel: an empty queue with a null deploy gives the empty-queue and no-deploy texts", () => {
+  const m = mergeTrainModel(
+    withMergeTrain({ queue: [], queued: 0, head: null, deploy: null, failed: [] }),
+  );
+  assert.deepEqual(m.queue, []);
+  assert.equal(m.queued, 0);
+  assert.equal(m.deploy, null);
+  assert.equal(m.queueText, "The merge-train queue is empty.");
+  assert.equal(m.deployText, "No deploy recorded.");
+});
+
+test("mergeTrainModel: null and undefined input give the empty model without throwing", () => {
+  assert.deepEqual(mergeTrainModel(null), EMPTY_MERGE_TRAIN);
+  assert.deepEqual(mergeTrainModel(undefined), EMPTY_MERGE_TRAIN);
 });

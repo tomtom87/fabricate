@@ -61,7 +61,12 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
 - **Factory Floor:** factory header, human-readable attention banner,
   coverage bar (percent vs minimum), ticket counts, pipeline lanes
   (`ticket`, `spec`, `plan`, `code`, `pr`, `gate`, `pm`, `other`) with ETAs,
-  overdue badges, and failing checks.
+  overdue badges, failing checks, and the read-only **Merge train**
+  section: the selected project's merge-train queue in queue order
+  (position, ticket, pull request, `head`/`queued` state) and the last
+  deploy line (ok, or failed with the exit code and timeout — built from
+  the record's safe fields, never its output), from the `merge_train`
+  section of `gui_project_status`.
 - **Review & Gates:** queue of tickets awaiting Plant Manager review or held
   at a gate; briefing viewer with shareable redaction toggle; Approve / Revise
   / Respec and Pass / Fail actions with notes.
