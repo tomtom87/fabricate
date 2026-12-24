@@ -10,6 +10,8 @@ use common::{git, script};
 use fabricate_core::config::{Config, Stage};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::event::Event;
+use fabricate_core::inbox::Inbox;
+use fabricate_core::procinfo::{Liveness, ProcessId};
 use fabricate_core::worker;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,8 @@ struct Rig {
     worktrees: PathBuf,
     /// The token the rig named (a test checks it is nowhere).
     token: Option<String>,
+    /// The deploy hook script, when the rig has a `[deploy]` section.
+    deploy: Option<PathBuf>,
 }
 
 /// A fake `gh` (logging its args to `gh.log`), a config with a
@@ -50,28 +54,86 @@ echo "$*" >> "$here/gh.log"
 fn rig_with(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let gh = script(dir.path(), "gh", gh_body);
-    let (tok_toml, token) = match token {
+    let (tok_toml, token) = token_section(dir.path(), token);
+    finish_rig(dir, gh, extra_toml, &tok_toml, token, "", None)
+}
+
+/// The rig, with a `[deploy]` section: `command = [script, args...]` (the
+/// hook written with `common::script`, harmless to run with no arguments)
+/// and `timeout_secs` when given, plus a named `token`.
+fn rig_deploy(
+    deploy_body: &str,
+    deploy_args: &[&str],
+    timeout_secs: Option<u64>,
+    token: Option<&str>,
+) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = script(
+        dir.path(),
+        "gh",
+        "here=$(dirname \"$0\")\necho \"$*\" >> \"$here/gh.log\"\n",
+    );
+    let hook = script(dir.path(), "deploy-hook", deploy_body);
+    let (tok_toml, token) = token_section(dir.path(), token);
+    let mut command = vec![hook.to_string_lossy().into_owned()];
+    command.extend(deploy_args.iter().map(|a| a.to_string()));
+    let command_toml = command
+        .iter()
+        .map(|s| toml_basic_string(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deploy_toml = match timeout_secs {
+        Some(t) => format!("[deploy]\ncommand = [{command_toml}]\ntimeout_secs = {t}\n"),
+        None => format!("[deploy]\ncommand = [{command_toml}]\n"),
+    };
+    finish_rig(dir, gh, "", &tok_toml, token, &deploy_toml, Some(hook))
+}
+
+/// The `[secrets.forge_token]` file secret for a named `token`, or empty.
+fn token_section(dir: &Path, token: Option<&str>) -> (String, Option<String>) {
+    match token {
         Some(t) => {
-            let f = dir.path().join("token");
+            let f = dir.join("token");
             std::fs::write(&f, format!("{t}\n")).unwrap();
             (
-                format!("[secrets.forge_token]\nfile = \"{f}\"\n", f = f.display()),
+                format!("[secrets.forge_token]\nfile = \"{}\"\n", f.display()),
                 Some(t.to_owned()),
             )
         }
         None => (String::new(), None),
-    };
+    }
+}
+
+/// `s` as a TOML basic string (backslashes and double quotes escaped).
+fn toml_basic_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The shared rig body: a real checkout with a bare `origin` remote, a
+/// worktrees root, and a config with the `merge-train` lane and its routes,
+/// the given `extra_toml`, `tok_toml` and `deploy_toml` sections, and the
+/// deploy hook (when named).
+fn finish_rig(
+    dir: tempfile::TempDir,
+    gh: PathBuf,
+    extra_toml: &str,
+    tok_toml: &str,
+    token: Option<String>,
+    deploy_toml: &str,
+    hook: Option<PathBuf>,
+) -> Rig {
+    let dir_path = dir.path();
     // A real checkout with a bare `origin` remote and a worktrees root, so
     // the merge train can prepare a head in the ticket's worktree.
-    let checkout = dir.path().join("checkout");
+    let checkout = dir_path.join("checkout");
     std::fs::create_dir(&checkout).unwrap();
     git(&checkout, &["init", "-q", "-b", "main"]);
     std::fs::write(checkout.join("README"), "base\n").unwrap();
     git(&checkout, &["add", "."]);
     git(&checkout, &["commit", "-q", "-m", "base"]);
-    let remote = dir.path().join("origin.git");
+    let remote = dir_path.join("origin.git");
     git(
-        dir.path(),
+        dir_path,
         &[
             "init",
             "--bare",
@@ -86,7 +148,7 @@ fn rig_with(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
     git(&checkout, &["push", "-q", "origin", "main"]);
-    let worktrees = dir.path().join("worktrees");
+    let worktrees = dir_path.join("worktrees");
     std::fs::create_dir_all(&worktrees).unwrap();
     let toml = format!(
         r#"
@@ -106,6 +168,7 @@ backend = "plain"
 
 {extra}
 {tok}
+{deploy}
 [tools]
 gh = "{gh}"
 
@@ -124,12 +187,13 @@ lane = "merge-train"
 kind = "ci.failed"
 lane = "merge-train"
 "#,
-        root = dir.path().display(),
+        root = dir_path.display(),
         co = checkout.display(),
         wt = worktrees.display(),
         gh = gh.display(),
         extra = extra_toml,
         tok = tok_toml,
+        deploy = deploy_toml,
     );
     Rig {
         cfg: Config::from_toml_str(&toml).unwrap(),
@@ -138,6 +202,7 @@ lane = "merge-train"
         remote,
         worktrees,
         token,
+        deploy: hook,
     }
 }
 
@@ -208,6 +273,30 @@ impl Rig {
         std::fs::read_to_string(path)
             .ok()
             .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
+    /// The deploy record parsed from `state/merge-train/deploy/<number>.json`
+    /// (under the state root), or `None` when the file is absent.
+    fn deploy_record(&self, number: u64) -> Option<serde_json::Value> {
+        let path = self
+            .dir
+            .path()
+            .join("state/state/merge-train/deploy")
+            .join(format!("{number}.json"));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
+    /// The `deploy.*` events in the inbox, in emit order.
+    fn deploy_events(&self) -> Vec<Event> {
+        let inbox = Inbox::attach(self.dir.path().join("state").as_path());
+        inbox
+            .history()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind.starts_with("deploy."))
+            .collect()
     }
 
     /// The rig's token (when named) is in no file under the state root.
@@ -744,4 +833,337 @@ fn a_ci_failed_for_the_head_drops_it_and_prepares_the_next() {
     let q = r.queue().unwrap();
     assert_eq!(q.len(), 1, "{q:?}");
     assert_eq!(q[0]["number"], 8);
+}
+
+/// After the merge train merges a head, a successful `[deploy]` hook runs in
+/// the `[repo]` checkout, after the head is out of the queue, records its
+/// output (the last 3 KB) in `state/merge-train/deploy/<number>.json`, and
+/// announces `deploy.done` to the inbox — leaving the stage's announced
+/// result (`pr.merged`) unchanged.
+#[test]
+fn a_deploy_hook_that_succeeds_runs_in_the_checkout_after_the_merge_and_announces_deploy_done() {
+    // The hook prints about 4 KB of filler ending in a marker line, and
+    // records its working directory and the queue file's contents at run
+    // time (harmless to run with no arguments).
+    let hook = r#"
+here=$(dirname "$0")
+echo "FIRST-FILLER"
+i=0
+while [ "$i" -lt 64 ]; do
+  echo "filler-$i 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+  i=$((i+1))
+done
+echo "DEPLOY-MARKER"
+echo "pwd=$PWD" > "$here/deploy-ran.txt"
+if [ -f "$here/state/state/merge-train/queue.json" ]; then
+  cat "$here/state/state/merge-train/queue.json" > "$here/deploy-queue.json"
+else
+  echo "(absent)" > "$here/deploy-queue.json"
+fi
+"#;
+    let r = rig_deploy(hook, &[], None, None);
+    // The rig carries the deploy hook script.
+    assert!(r.deploy.is_some());
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it; the deploy hook
+    // runs in the checkout after the merge.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The stage's announced result is unchanged: `pr.merged`.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The hook ran in the `[repo]` checkout.
+    let ran = std::fs::read_to_string(r.dir.path().join("deploy-ran.txt")).unwrap();
+    let pwd = ran.lines().find(|l| l.starts_with("pwd=")).unwrap();
+    assert_eq!(pwd, format!("pwd={}", r.checkout.display()));
+    // The hook ran after the merge: the queue no longer holds the head.
+    let queue = std::fs::read_to_string(r.dir.path().join("deploy-queue.json")).unwrap();
+    let q: serde_json::Value = serde_json::from_str(&queue).unwrap();
+    assert!(
+        q.as_array().is_some_and(|a| a.is_empty()),
+        "queue at hook run time: {queue}"
+    );
+    // The record: ticket, number, commit, ok, exit_code, timed_out, output.
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ticket"], "T-1");
+    assert_eq!(rec["number"], 7);
+    assert_eq!(rec["commit"], sha.as_str());
+    assert_eq!(rec["ok"], true);
+    assert_eq!(rec["exit_code"], 0);
+    assert_eq!(rec["timed_out"], false);
+    // The output is the last 3 KB: the marker (the end) is kept, the first
+    // filler line (the beginning) is truncated away.
+    let output = rec["output"].as_str().unwrap();
+    assert!(output.contains("DEPLOY-MARKER"), "{output}");
+    assert!(!output.contains("FIRST-FILLER"), "{output}");
+    assert!(output.len() <= 3000, "output is {} bytes", output.len());
+    // The `deploy.done` event, in the inbox, with ticket, number and commit.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.done");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], sha.as_str());
+}
+
+/// A `[deploy]` hook that exits non-zero is announced as `deploy.failed`
+/// with `reason` `exit <code>` and the scrubbed output, recorded with
+/// `ok: false` and the exit code, and the train still advances: the
+/// announced result is the next head's `ci.requested`, and the merge is not
+/// undone.
+#[test]
+fn a_deploy_hook_that_fails_announces_deploy_failed_with_the_reason_and_the_train_advances() {
+    let hook = r#"
+echo "deploy failed badly"
+exit 3
+"#;
+    let r = rig_deploy(hook, &[], None, None);
+    // Two heads: T-1 (the head) and T-2 (next).
+    let t1 = r.ticket_worktree("T-1");
+    let t2 = r.ticket_worktree("T-2");
+    // Approving T-1 prepares it (the head) and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &t1);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let t1_sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // Approving T-2 queues it at position 2.
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `ci.passed` for T-1's recorded SHA merges T-1; the deploy hook fails
+    // (exit 3), and the train advances to T-2.
+    let reports = r.ci_passed("T-1", 7, &t1_sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is the next head's `ci.requested`, unchanged by
+    // the failed deploy.
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-2");
+    // The record: ok false, exit code 3, not timed out, the output.
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ticket"], "T-1");
+    assert_eq!(rec["number"], 7);
+    assert_eq!(rec["commit"], t1_sha.as_str());
+    assert_eq!(rec["ok"], false);
+    assert_eq!(rec["exit_code"], 3);
+    assert_eq!(rec["timed_out"], false);
+    assert!(
+        rec["output"]
+            .as_str()
+            .unwrap()
+            .contains("deploy failed badly"),
+        "{rec:?}"
+    );
+    // The `deploy.failed` event, with the reason and the scrubbed output.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.failed");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], t1_sha.as_str());
+    assert_eq!(evs[0].payload["reason"], "exit 3");
+    assert!(
+        evs[0].payload["output"]
+            .as_str()
+            .unwrap()
+            .contains("deploy failed badly"),
+        "{evs:?}"
+    );
+    // The merge was not undone: the forge merged T-1, and T-2 is the head.
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"], "{log}");
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 8);
+}
+
+/// A `[deploy]` hook that runs longer than `[deploy] timeout_secs` is killed
+/// (the watchdog's signal), announced as `deploy.failed` with `reason`
+/// `timed_out`, and recorded with `ok: false`, `timed_out: true` and
+/// `exit_code` null. The hook's process is gone afterwards.
+#[test]
+fn a_deploy_hook_that_times_out_is_killed_and_announces_deploy_failed() {
+    // The hook records its own pid, then sleeps far longer than the timeout.
+    // It is harmless to run with no arguments (the setup run).
+    let hook = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo $$ > "$here/deploy-pid.txt"
+exec sleep 300
+"#;
+    let r = rig_deploy(hook, &["run"], Some(1), None);
+    let head = r.ticket_worktree("T-1");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it; the deploy hook
+    // runs, exceeds the 1s timeout, and is killed.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is unchanged: `pr.merged` (the queue ran dry).
+    assert_eq!(reports[0].result, "pr.merged");
+    // The record: ok false, timed out, no exit code.
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ok"], false);
+    assert_eq!(rec["timed_out"], true);
+    assert!(rec["exit_code"].is_null(), "{rec:?}");
+    // The `deploy.failed` event, with the `timed_out` reason.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.failed");
+    assert_eq!(evs[0].payload["reason"], "timed_out");
+    // The hook's process (the recorded pid) is gone.
+    let pid: u32 = std::fs::read_to_string(r.dir.path().join("deploy-pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(ProcessId::of(pid).liveness(), Liveness::Gone);
+}
+
+/// The `[deploy]` hook runs as argv, never through a shell: arguments
+/// containing shell syntax (`;`, `$`, quotes) are passed through literally,
+/// not interpreted.
+#[test]
+fn a_deploy_hook_is_run_as_argv_without_a_shell() {
+    // The hook prints its argument count and each argument, bracketed.
+    let hook = r#"
+echo "argc=$#"
+for a in "$@"; do
+  printf 'arg=[%s]\n' "$a"
+done
+"#;
+    // Arguments with shell syntax: a `;`, a `$`, and quotes.
+    let r = rig_deploy(hook, &["a;b", "$HOME", "it's \"q\""], None, None);
+    let head = r.ticket_worktree("T-1");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    // The output shows the three arguments passed literally, not through a
+    // shell (no `;` splitting, no `$HOME` expansion, quotes intact).
+    let rec = r.deploy_record(7).unwrap();
+    let output = rec["output"].as_str().unwrap();
+    assert!(output.contains("argc=3"), "{output}");
+    assert!(output.contains("arg=[a;b]"), "{output}");
+    assert!(output.contains("arg=[$HOME]"), "{output}");
+    assert!(output.contains("arg=[it's \"q\"]"), "{output}");
+    // A `deploy.done` (the hook exited 0).
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.done");
+}
+
+/// A secret printed by the `[deploy]` hook is scrubbed: the resolved value
+/// of every `[secrets.*]` entry (the `[merge] token` names one) is replaced
+/// by `[redacted]` in the record and the event, and the token is in no file
+/// under the state root.
+#[test]
+fn a_secret_printed_by_the_deploy_hook_is_nowhere_in_the_record_or_event() {
+    // The hook prints the token file's value, then exits 1.
+    let hook = r#"
+here=$(dirname "$0")
+cat "$here/token"
+echo "deploy output"
+exit 1
+"#;
+    let r = rig_deploy(hook, &[], None, Some("super-secret-token-xyz"));
+    let head = r.ticket_worktree("T-1");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    // The record's output is scrubbed: `[redacted]`, not the token.
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ok"], false);
+    assert_eq!(rec["exit_code"], 1);
+    let output = rec["output"].as_str().unwrap();
+    assert!(output.contains("[redacted]"), "{output}");
+    assert!(!output.contains("super-secret-token-xyz"), "{output}");
+    // The event's output is scrubbed too.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.failed");
+    let ev_output = evs[0].payload["output"].as_str().unwrap();
+    assert!(ev_output.contains("[redacted]"), "{ev_output}");
+    assert!(!ev_output.contains("super-secret-token-xyz"), "{ev_output}");
+    // The token is in no file under the state root.
+    r.assert_token_not_in_state();
+}
+
+/// With no `[deploy]` section, or an empty `command`, nothing runs: no
+/// record file, no `deploy.*` event, and the train behaves exactly as
+/// before.
+#[test]
+fn no_deploy_hook_configured_runs_nothing_and_announces_no_deploy_event() {
+    let gh = "here=$(dirname \"$0\")\necho \"$*\" >> \"$here/gh.log\"\n";
+    let rigs = vec![rig(), rig_with(gh, "[deploy]\ncommand = []\n", None)];
+    for r in rigs {
+        let head = r.ticket_worktree("T-1");
+        let reports = r.pm_approved("T-1", 7, &head);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].result, "ci.requested");
+        let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+        let reports = r.ci_passed("T-1", 7, &sha);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        // The train behaves exactly as before: `pr.merged`.
+        assert_eq!(reports[0].result, "pr.merged");
+        // No deploy record, no deploy event.
+        assert!(r.deploy_record(7).is_none(), "no record file");
+        assert!(r.deploy_events().is_empty(), "no deploy.* event");
+    }
+}
+
+/// A dropped head (a `ci.failed`) never runs the `[deploy]` hook: the hook's
+/// marker file is never written, no record, no event, and
+/// `merge.train.failed` is announced as before.
+#[test]
+fn a_dropped_head_runs_no_deploy_hook() {
+    // The hook writes a marker file when it runs (only when given an
+    // argument, so the setup run is a no-op).
+    let hook = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "ran" > "$here/deploy-marker.txt"
+"#;
+    let r = rig_deploy(hook, &["run"], None, None);
+    let head = r.ticket_worktree("T-1");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.failed` for the head's recorded SHA drops it; no merge, no
+    // deploy hook.
+    let reports = r.ci_failed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    // The hook never ran: no marker file, no record, no event.
+    assert!(
+        !r.dir.path().join("deploy-marker.txt").exists(),
+        "the deploy hook must not run for a dropped head"
+    );
+    assert!(r.deploy_record(7).is_none());
+    assert!(r.deploy_events().is_empty());
+    // The head is recorded in failed.json, as before.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["ticket"], "T-1");
+    assert_eq!(f[0]["number"], 7);
 }
