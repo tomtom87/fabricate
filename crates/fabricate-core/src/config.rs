@@ -670,6 +670,14 @@ impl MergeConfig {
 pub struct CiConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Check names that must be present with outcome `passed`, matched
+    /// exactly, before a `Passed` fold announces `ci.passed`. Default
+    /// empty: with no required checks the fold announces as before. A
+    /// required check that is missing, or present but not `passed`,
+    /// announces `ci.pending` instead, re-read on the next `ci.requested`
+    /// or `pr.updated`.
+    #[serde(default)]
+    pub required: Vec<String>,
 }
 
 /// The merge-train's post-merge deploy hook (docs/merge.md): an optional
