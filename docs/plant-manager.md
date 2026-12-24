@@ -42,6 +42,7 @@ rewritten on each review request:
 | `tests` | output kept by the coder (failed attempts) and the gate's checks, each capped |
 | `merge` | the pull request and commits, once the merge stage has run |
 | `merge_train` | the merge train, read-only: the ticket's 1-based queue position (`null` when not queued), the number of queued entries, and the ticket's latest deploy record without its `output` (`null` when it has none) |
+| `ci` | the ticket's CI result, read-only: the ticket's latest `ci.*` event in the inbox history (`ci.pending`, `ci.passed`, `ci.failed` or `ci.timed_out`) as the same CI result object the project status `ci` section shows — `ticket`, `status`, `event`, `number`, `commit`, `missing`, `failing`, `timed_out`, `refused`, `reason` — or `null` when the ticket has no such event ([ci-module.md](ci-module.md)) |
 
 A section the factory has nothing for says why (`"missing": "..."`) instead of
 failing the review: a plan that escalates before coding has no diff and no gate
@@ -49,7 +50,12 @@ yet, and its packet says so. A `plan.escalated` event names no ticket, so the
 ticket comes from the plan's `Ticket:` line. The `merge_train` section reads
 the merge train's files read-only (no lock, no write); a missing, unreadable
 or malformed queue or deploy file gives the empty/null values and never fails
-the review, so `pm.review.requested` is still announced.
+the review, so `pm.review.requested` is still announced. The `ci` key reads
+the inbox history (`events/` and `processed/`, in event-id order) the same
+way, never changing it; an unreadable history gives `null`, never an error,
+so `pm.review.requested` is still announced. Because it is the very object
+the project status `ci` section uses, the packet and the status never
+disagree.
 
 `record.json` keeps every review (revision, trigger, reason, the packet's
 SHA-256) and every decision (revision, decision, note, by, event id), and the
@@ -70,13 +76,23 @@ and any other absolute path (the home directory, build directories in test
 output) becomes `<path>`. It is a convenience, not a guarantee: read what you
 share. Windows paths are not recognised.
 
+The `## CI` section shows the packet's `ci` key: `No CI result recorded.`
+when it is `null`, otherwise one line `CI <status> for PR #<number> at
+<commit>.`, followed, when non-empty, by `Missing required checks:
+<names>.`, `Failing checks: <names>.` and `Timed-out checks: <names>.` —
+check names joined with `, ` — and, when the read was refused, by `The forge
+refused the read: <reason>.`
+
 Bring your own with `[plant_manager] template = "path/to/briefing.md"`.
 `fabricated pm template` prints the built-in one to start from. Placeholders:
 `{{ticket}}`, `{{trigger}}`, `{{reason}}`, `{{revision}}`, `{{packet}}`,
 `{{worktree}}`, `{{refs}}`, `{{spec}}`, `{{plan}}`, `{{grill}}`, `{{code}}`,
-`{{gate}}`, `{{diff}}`, `{{tests}}`, `{{merge_train}}`, `{{decide}}`.
-Unknown placeholders are left as they are. A template that cannot be read fails the review (the job
-finishes failed with the reason) rather than writing an empty briefing.
+`{{gate}}`, `{{diff}}`, `{{tests}}`, `{{merge_train}}`, `{{ci}}`,
+`{{decide}}`.
+Unknown placeholders are left as they are. A template that does not use
+`{{ci}}` renders as before, without a `## CI` section. A template that
+cannot be read fails the review (the job finishes failed with the reason)
+rather than writing an empty briefing.
 
 ## The decision
 

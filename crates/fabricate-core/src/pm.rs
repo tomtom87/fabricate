@@ -338,6 +338,26 @@ fn latest_deploy(train: &Path, ticket: &str) -> Value {
     })
 }
 
+/// The packet's top-level `ci` key: the ticket's latest `ci.*` event in
+/// the inbox history, as exactly the CI result object the project status
+/// `ci` section shows (ci-status), so the packet and the status never
+/// disagree. The history is read, never changed; a missing or unreadable
+/// history, or a ticket with no `ci.*` event, gives null, never an
+/// error, so `pm.review.requested` is still announced.
+fn ticket_ci(root: &Path, ticket: &str) -> Value {
+    let Ok(history) = Inbox::attach(root).history() else {
+        return Value::Null;
+    };
+    history
+        .iter()
+        .rev()
+        .find(|e| {
+            crate::project_view::is_ci_result(&e.kind) && e.payload["ticket"] == json!(ticket)
+        })
+        .map(crate::project_view::ci_result)
+        .unwrap_or(Value::Null)
+}
+
 /// The plant-manager stage: build the packet and briefing, announce
 /// `pm.review.requested`.
 pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
@@ -544,6 +564,7 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
         "tests": tests,
         "merge": merge.as_ref().map(|m| json!({ "pr": m.pr, "commits": m.commits })),
         "merge_train": merge_train(root, &ticket),
+        "ci": ticket_ci(root, &ticket),
     });
 
     let dir = ticket_dir(root, &ticket);
@@ -765,12 +786,66 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
         }
         s
     };
+    let ci = {
+        let c = &k["ci"];
+        if c.is_null() {
+            "No CI result recorded.".to_owned()
+        } else {
+            // `missing` entries are the check names; `failing` and
+            // `timed_out` entries contribute their `name`.
+            let names = |key: &str| {
+                c[key]
+                    .as_array()
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .filter_map(|check| {
+                                check
+                                    .as_str()
+                                    .or_else(|| check.get("name").and_then(Value::as_str))
+                            })
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut s = format!(
+                "CI {} for PR #{} at {}.\n",
+                c["status"].as_str().unwrap_or("?"),
+                c["number"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".to_owned()),
+                c["commit"].as_str().unwrap_or("?"),
+            );
+            let missing = names("missing");
+            if !missing.is_empty() {
+                let _ = writeln!(s, "Missing required checks: {}.", missing.join(", "));
+            }
+            let failing = names("failing");
+            if !failing.is_empty() {
+                let _ = writeln!(s, "Failing checks: {}.", failing.join(", "));
+            }
+            let timed_out = names("timed_out");
+            if !timed_out.is_empty() {
+                let _ = writeln!(s, "Timed-out checks: {}.", timed_out.join(", "));
+            }
+            if c["refused"] == json!(true) {
+                let _ = writeln!(
+                    s,
+                    "The forge refused the read: {}.",
+                    c["reason"].as_str().unwrap_or("?")
+                );
+            }
+            s
+        }
+    };
     let decide = format!(
         "```sh\nfabricated pm decide {ticket} approve --note \"...\"\nfabricated pm decide {ticket} revise --note \"...\"\nfabricated pm decide {ticket} respec --note \"...\"\n```"
     );
     let revision = k["revision"].as_u64().unwrap_or(0).to_string();
     let worktree = str_of(r, "worktree").unwrap_or("(none)").to_owned();
-    let pairs: [(&str, String); 16] = [
+    let pairs: [(&str, String); 17] = [
         ("ticket", ticket.to_owned()),
         ("trigger", t["kind"].as_str().unwrap_or("").to_owned()),
         ("reason", reason),
@@ -786,6 +861,7 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
         ("diff", diff),
         ("tests", tests),
         ("merge_train", merge_train),
+        ("ci", ci),
         ("decide", decide),
     ];
     // One pass, so text inside a section is never re-expanded.

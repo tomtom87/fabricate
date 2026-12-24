@@ -12,6 +12,7 @@ use common::*;
 use fabricate_core::config::{Config, Stage};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::event::Event;
+use fabricate_core::inbox::Inbox;
 use fabricate_core::pm::{self, Decision, PmReader, PmStatus};
 use fabricate_core::tickets::TicketReader;
 use fabricate_core::worker;
@@ -347,6 +348,260 @@ fn the_packet_and_briefing_show_the_merge_train_position_and_latest_deploy() {
     assert!(section.contains("failed"), "{b}");
     assert!(section.contains("exit code 1"), "{b}");
     assert!(!b.contains("deploy output that must not appear"), "{b}");
+}
+
+#[test]
+fn the_packet_and_briefing_show_the_ticket_ci_result() {
+    let r = rig("");
+    // A failing CI read for T-1, in the inbox before the review is asked.
+    Inbox::open(&r.cfg.factory.state_root)
+        .unwrap()
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "deadbeef",
+                    "failing": [{"name": "ci/build", "url": "https://ci.example.com/build/7"}],
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+
+    // The packet's top-level `ci` is the ticket's latest `ci.*` result:
+    // the same object the project status `ci` section shows.
+    let k = r.packet();
+    assert_eq!(
+        k["ci"],
+        json!({
+            "ticket": "T-1",
+            "status": "failed",
+            "event": "ci.failed",
+            "number": 7,
+            "commit": "deadbeef",
+            "missing": [],
+            "failing": [{"name": "ci/build", "url": "https://ci.example.com/build/7"}],
+            "timed_out": [],
+            "refused": false,
+            "reason": null
+        }),
+        "{k}"
+    );
+
+    // The briefing's `## CI` section names the result and the failing
+    // checks.
+    let b = r.briefing();
+    assert!(!b.contains("{{"), "unfilled placeholders: {b}");
+    assert!(b.contains("## CI"), "no ## CI section:\n{b}");
+    let section = b
+        .split("## CI")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    assert!(section.contains("CI failed for PR #7 at deadbeef."), "{b}");
+    assert!(section.contains("Failing checks: ci/build."), "{b}");
+}
+
+/// The `## CI` section of the briefing, from its header to the next one.
+fn ci_section(r: &Rig) -> String {
+    r.briefing()
+        .split("## CI")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_ticket_without_ci_events_gets_a_null_ci() {
+    let r = rig("");
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(k["ci"], Value::Null, "{k}");
+
+    let b = r.briefing();
+    assert!(!b.contains("{{"), "unfilled placeholders: {b}");
+    assert!(b.contains("## CI"), "no ## CI section:\n{b}");
+    assert!(ci_section(&r).contains("No CI result recorded."), "{b}");
+}
+
+#[test]
+fn a_later_ci_passed_replaces_the_earlier_result() {
+    let r = rig("");
+    let inbox = Inbox::open(&r.cfg.factory.state_root).unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "deadbeef",
+                    "failing": [{"name": "ci/build", "url": "https://ci.example.com/build/7"}],
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.passed",
+                "worker",
+                json!({ "ticket": "T-1", "number": 7, "commit": "cafebabe" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(
+        k["ci"],
+        json!({
+            "ticket": "T-1",
+            "status": "passed",
+            "event": "ci.passed",
+            "number": 7,
+            "commit": "cafebabe",
+            "missing": [],
+            "failing": [],
+            "timed_out": [],
+            "refused": false,
+            "reason": null
+        }),
+        "{k}"
+    );
+
+    let s = ci_section(&r);
+    assert!(s.contains("CI passed for PR #7 at cafebabe."), "{s}");
+    assert!(!s.contains("ci/build"), "{s}");
+}
+
+#[test]
+fn ci_pending_ci_timed_out_and_a_refused_ci_failed_render_their_details() {
+    let r = rig("");
+    let inbox = Inbox::open(&r.cfg.factory.state_root).unwrap();
+
+    // A pending read with missing required checks.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.pending",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "aaaa1111",
+                    "missing": ["CI / docs", "CI / lint"],
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+    let s = ci_section(&r);
+    assert!(s.contains("CI pending for PR #7 at aaaa1111."), "{s}");
+    assert!(
+        s.contains("Missing required checks: CI / docs, CI / lint."),
+        "{s}"
+    );
+
+    // A timed-out read, with the other failing checks.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.timed_out",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "bbbb2222",
+                    "timed_out": [{"name": "ci/e2e", "url": "https://ci.example.com/e2e/7"}],
+                    "failing": [{"name": "ci/build", "url": "https://ci.example.com/build/7"}],
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+    let s = ci_section(&r);
+    assert!(s.contains("CI timed_out for PR #7 at bbbb2222."), "{s}");
+    assert!(s.contains("Timed-out checks: ci/e2e."), "{s}");
+    assert!(s.contains("Failing checks: ci/build."), "{s}");
+
+    // A refused read: the forge's reason, not a failing check.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "cccc3333",
+                    "refused": true, "reason": "401: the token expired",
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+    let s = ci_section(&r);
+    assert!(s.contains("CI failed for PR #7 at cccc3333."), "{s}");
+    assert!(
+        s.contains("The forge refused the read: 401: the token expired."),
+        "{s}"
+    );
+}
+
+#[test]
+fn another_tickets_ci_events_do_not_show() {
+    let r = rig("");
+    Inbox::open(&r.cfg.factory.state_root)
+        .unwrap()
+        .emit(
+            &Event::new(
+                "ci.passed",
+                "worker",
+                json!({ "ticket": "T-2", "number": 6, "commit": "aaa111" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(k["ci"], Value::Null, "{k}");
+    assert!(ci_section(&r).contains("No CI result recorded."), "{k}");
+}
+
+#[test]
+fn an_operator_template_without_the_ci_placeholder_still_renders() {
+    let r = rig("");
+    let t = r.dir.path().join("brief.md");
+    std::fs::write(
+        &t,
+        "Review {{ticket}} ({{trigger}}).\nFiles:\n{{diff}}\nThen: {{decide}}\n",
+    )
+    .unwrap();
+    let cfg = Config::from_toml_str(&format!(
+        "{}\n[plant_manager]\ntemplate = \"{}\"\n",
+        toml_of(&r),
+        t.display()
+    ))
+    .unwrap();
+    let job = Event::new(
+        "pr.opened",
+        "test",
+        json!({"ticket": "T-1", "plan": "plans/add.md"}),
+    )
+    .unwrap();
+    worker::run_stage(&cfg, Stage::PlantManager, &job).unwrap();
+    let b = r.briefing();
+    assert!(b.starts_with("Review T-1 (pr.opened)."), "{b}");
+    assert!(!b.contains("{{"), "unfilled placeholders: {b}");
+    assert!(!b.contains("## CI"), "{b}");
 }
 
 #[test]

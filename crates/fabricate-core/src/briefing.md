@@ -56,6 +56,10 @@ Review revision {{revision}}. The whole packet, as JSON: `{{packet}}`
 
 {{merge_train}}
 
+## CI
+
+{{ci}}
+
 ## Decide
 
 End with one line, `approve`, `revise` or `respec`, and a note of a few
