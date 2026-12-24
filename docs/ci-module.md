@@ -147,6 +147,16 @@ The section is read-only: it takes no lock, writes nothing, emits no new
 event and adds no config key, and it uses no timers, no polling and no
 sleeps (RULES.md §1).
 
+The Plant Manager shows the same result for the ticket it reviews
+([plant-manager.md](plant-manager.md)): the packet carries a top-level
+`ci` key, the ticket's latest `ci.*` event in the inbox history as this
+same CI result object (`null` when the ticket has none), and the built-in
+briefing's `## CI` section renders it (`No CI result recorded.` when it is
+`null`, otherwise `CI <status> for PR #<number> at <commit>.` with the
+missing, failing and timed-out check names, and the refusal reason when the
+forge refused the read). Both read the history read-only and never change
+it, so the packet and the status never disagree.
+
 ## Off by default
 
 `[ci] enabled` is off by default. A disabled stage makes no forge call,

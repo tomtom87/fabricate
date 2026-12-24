@@ -395,20 +395,22 @@ fn ci_section(open: &[Value], history: &[Event]) -> Value {
 }
 
 /// Whether the event kind is one of the CI result kinds.
-fn is_ci_result(kind: &str) -> bool {
+pub fn is_ci_result(kind: &str) -> bool {
     matches!(
         kind,
         "ci.pending" | "ci.passed" | "ci.failed" | "ci.timed_out"
     )
 }
 
-/// One `ci.*` event as its status entry: `ticket`, the payload `ticket`,
-/// the ticket the entry was found for; `status`, the part of the kind
-/// after `ci.`; `event`, the kind; `number`, `commit` and `reason` from
-/// the payload (null when absent); `missing`, `failing` and `timed_out`
-/// from the payload (empty when absent); `refused`, true only for a
-/// refused read.
-fn ci_result(e: &Event) -> Value {
+/// One `ci.*` event as its CI result object: `ticket`, the payload
+/// `ticket`, the ticket the entry was found for; `status`, the part of
+/// the kind after `ci.`; `event`, the kind; `number`, `commit` and
+/// `reason` from the payload (null when absent); `missing`, `failing`
+/// and `timed_out` from the payload (empty when absent); `refused`,
+/// true only for a refused read. The project status `ci` section and
+/// the Plant Manager packet's `ci` key both use this, so they never
+/// disagree.
+pub fn ci_result(e: &Event) -> Value {
     let p = &e.payload;
     json!({
         "ticket": p["ticket"],
