@@ -1064,3 +1064,232 @@ fn list_projects_status_reports_status_failed_when_the_summary_fails() {
     let text = projects::render_status_table(&v);
     assert!(text.contains("error: status_failed"), "{text}");
 }
+
+// ---- status table: merge train column (GH-48) ----
+
+#[test]
+fn render_status_table_shows_the_merge_train_column() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": "alpha",
+        "projects": [
+            {
+                "name": "alpha",
+                "config": "/x/alpha/fabricate.toml",
+                "selected": true,
+                "exists": true,
+                "status": {
+                    "factory": "demo",
+                    "tickets": { "open": 3, "in_progress": 1 },
+                    "attention": 0,
+                    "overdue": [],
+                    "coverage_percent": 87,
+                    "stages": { "plan": 1, "code": 2 },
+                    "merge_train": {
+                        "queued": 2,
+                        "head": "GH-12",
+                        "deploy_ok": true
+                    }
+                }
+            }
+        ],
+        "counts": { "total": 1 }
+    });
+    let text = projects::render_status_table(&v);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "header + one line per project:\n{text}");
+
+    // The header names the columns in order; MERGE_TRAIN is the last
+    // column, after STAGES.
+    let header = lines[0];
+    let mut pos = 0;
+    for col in [
+        "SELECTED",
+        "NAME",
+        "OPEN",
+        "IN_PROGRESS",
+        "ATTENTION",
+        "OVERDUE",
+        "COVERAGE",
+        "STAGES",
+        "MERGE_TRAIN",
+    ] {
+        let i = header[pos..]
+            .find(col)
+            .unwrap_or_else(|| panic!("header missing {col}: {header}"));
+        pos += i + col.len();
+    }
+    assert!(
+        header.ends_with("MERGE_TRAIN"),
+        "MERGE_TRAIN is the last column: {header:?}"
+    );
+
+    // The existing STAGES cell stays, and the new cell is
+    // <queued>/<head>/<ok|failed|-> with no spaces; the last column is
+    // never padded, so the line ends with the cell.
+    let alpha_line = lines
+        .iter()
+        .find(|l| l.contains("alpha"))
+        .expect("a line per project");
+    assert!(alpha_line.contains("plan=1,code=2"), "{alpha_line:?}");
+    assert!(
+        alpha_line.ends_with("2/GH-12/ok"),
+        "cell <queued>/<head>/<ok|failed|->: {alpha_line:?}"
+    );
+
+    for l in lines {
+        assert!(!l.ends_with(' '), "no trailing spaces: {l:?}");
+    }
+    assert!(text.ends_with('\n'), "ends with a newline");
+}
+
+#[test]
+fn render_status_table_merge_train_defaults_without_train_state() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": "alpha",
+        "projects": [
+            {
+                "name": "alpha",
+                "config": "/x/alpha/fabricate.toml",
+                "selected": true,
+                "exists": true,
+                "status": {
+                    "factory": "demo",
+                    "tickets": { "open": 0, "in_progress": 0 },
+                    "attention": 0,
+                    "overdue": [],
+                    "coverage_percent": null,
+                    "stages": {},
+                    "merge_train": {
+                        "queued": 0,
+                        "head": null,
+                        "deploy_ok": null
+                    }
+                }
+            }
+        ],
+        "counts": { "total": 1 }
+    });
+    let text = projects::render_status_table(&v);
+    let alpha_line = text
+        .lines()
+        .find(|l| l.contains("alpha"))
+        .expect("a line per project");
+    assert!(
+        alpha_line.ends_with("0/-/-"),
+        "empty queue, no head, no deploy recorded: {alpha_line:?}"
+    );
+    assert!(
+        !alpha_line.ends_with(' '),
+        "no trailing spaces: {alpha_line:?}"
+    );
+}
+
+#[test]
+fn render_status_table_failed_deploy_shows_failed() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": "alpha",
+        "projects": [
+            {
+                "name": "alpha",
+                "config": "/x/alpha/fabricate.toml",
+                "selected": true,
+                "exists": true,
+                "status": {
+                    "factory": "demo",
+                    "tickets": { "open": 1, "in_progress": 0 },
+                    "attention": 0,
+                    "overdue": [],
+                    "coverage_percent": null,
+                    "stages": {},
+                    "merge_train": {
+                        "queued": 1,
+                        "head": "GH-7",
+                        "deploy_ok": false
+                    }
+                }
+            }
+        ],
+        "counts": { "total": 1 }
+    });
+    let text = projects::render_status_table(&v);
+    let alpha_line = text
+        .lines()
+        .find(|l| l.contains("alpha"))
+        .expect("a line per project");
+    assert!(
+        alpha_line.ends_with("1/GH-7/failed"),
+        "a last deploy ok: false: {alpha_line:?}"
+    );
+}
+
+#[test]
+fn render_status_table_null_status_shows_a_dash_in_merge_train() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": "alpha",
+        "projects": [
+            {
+                "name": "alpha",
+                "config": "/x/alpha/fabricate.toml",
+                "selected": true,
+                "exists": false,
+                "status": null,
+                "error": {
+                    "reason": "config_unloadable",
+                    "message": "cannot read config"
+                }
+            }
+        ],
+        "counts": { "total": 1 }
+    });
+    let text = projects::render_status_table(&v);
+    let alpha_line = text
+        .lines()
+        .find(|l| l.contains("alpha"))
+        .expect("a line per project");
+    assert!(
+        alpha_line.contains("error: config_unloadable"),
+        "STAGES keeps the reason: {alpha_line:?}"
+    );
+    assert!(
+        alpha_line.ends_with('-'),
+        "MERGE_TRAIN is a dash: {alpha_line:?}"
+    );
+}
+
+#[test]
+fn render_status_table_without_a_merge_train_summary_does_not_panic() {
+    let v = json!({
+        "registry": "/x/projects.toml",
+        "selected": "alpha",
+        "projects": [
+            {
+                "name": "alpha",
+                "config": "/x/alpha/fabricate.toml",
+                "selected": true,
+                "exists": true,
+                "status": {
+                    "factory": "demo",
+                    "tickets": { "open": 1, "in_progress": 0 },
+                    "attention": 0,
+                    "overdue": [],
+                    "coverage_percent": null,
+                    "stages": {}
+                }
+            }
+        ],
+        "counts": { "total": 1 }
+    });
+    let text = projects::render_status_table(&v);
+    let alpha_line = text
+        .lines()
+        .find(|l| l.contains("alpha"))
+        .expect("a line per project");
+    assert!(
+        alpha_line.ends_with("-/-/-"),
+        "a missing merge_train object: {alpha_line:?}"
+    );
+}

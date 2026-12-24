@@ -353,8 +353,9 @@ fn coverage_cell(v: &Value) -> String {
     }
 }
 
-/// The stages cell: "plan=1,code=2" in stage-name order, or "-" when
-/// there are no open stages.
+/// The stages cell: "plan=1,code=2" in stage-name order (the pipeline
+/// order of [`crate::timing::STAGES`], unknown stages last, in
+/// alphabetical order), or "-" when there are no open stages.
 fn stages_cell(v: &Value) -> String {
     let Some(m) = v.as_object() else {
         return "-".to_owned();
@@ -366,7 +367,13 @@ fn stages_cell(v: &Value) -> String {
     if entries.is_empty() {
         return "-".to_owned();
     }
-    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let pos = |k: &str| {
+        crate::timing::STAGES
+            .iter()
+            .position(|s| *s == k)
+            .unwrap_or(usize::MAX)
+    };
+    entries.sort_by(|a, b| pos(a.0).cmp(&pos(b.0)).then_with(|| a.0.cmp(b.0)));
     entries
         .iter()
         .map(|(k, n)| format!("{k}={n}"))
@@ -374,15 +381,35 @@ fn stages_cell(v: &Value) -> String {
         .join(",")
 }
 
+/// The merge-train cell: "<queued>/<head or ->/<ok|failed|->" with no
+/// spaces, from the compact `status.merge_train` (`queued`, `head`,
+/// `deploy_ok`); a missing object or field renders that part as "-".
+fn merge_train_cell(v: &Value) -> String {
+    let head = v["head"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "-".to_owned());
+    let deploy = match v["deploy_ok"] {
+        Value::Bool(true) => "ok".to_owned(),
+        Value::Bool(false) => "failed".to_owned(),
+        _ => "-".to_owned(),
+    };
+    format!("{}/{}/{}", cell(&v["queued"]), head, deploy)
+}
+
 /// The value [`list_projects_status`] returns as a plain text table
 /// (s37a): a header line, then one line per project with the columns
 /// SELECTED ("*" or ""), NAME, OPEN, IN_PROGRESS, ATTENTION, OVERDUE
-/// (count), COVERAGE ("87%" or "-") and STAGES ("plan=1,code=2" in
-/// stage-name order, or "-"). Columns are padded to align and separated
-/// by two spaces; a project whose status is null shows "-" in the
-/// numeric columns and "error: <reason>" in STAGES. No projects render
-/// the single line "no projects registered". No line ends in whitespace
-/// and the output ends with a newline.
+/// (count), COVERAGE ("87%" or "-"), STAGES ("plan=1,code=2" in
+/// stage-name order, or "-") and MERGE_TRAIN
+/// ("<queued>/<head or ->/<ok|failed|->", or "-" when the status is
+/// null; a missing `merge_train` object or field renders that part as
+/// "-"). Columns are padded to align and separated by two spaces,
+/// except the last column, which is never padded; a project whose
+/// status is null shows "-" in the numeric columns and in MERGE_TRAIN
+/// and "error: <reason>" in STAGES. No projects render the single line
+/// "no projects registered". No line ends in whitespace and the output
+/// ends with a newline.
 pub fn render_status_table(v: &Value) -> String {
     let projects = v["projects"].as_array().cloned().unwrap_or_default();
     if projects.is_empty() {
@@ -397,6 +424,7 @@ pub fn render_status_table(v: &Value) -> String {
         "OVERDUE",
         "COVERAGE",
         "STAGES",
+        "MERGE_TRAIN",
     ];
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(projects.len());
     for p in &projects {
@@ -407,31 +435,34 @@ pub fn render_status_table(v: &Value) -> String {
         };
         let name = p["name"].as_str().unwrap_or("").to_owned();
         let status = &p["status"];
-        let (open, in_progress, attention, overdue, coverage, stages) = if status.is_null() {
-            let reason = p["error"]["reason"]
-                .as_str()
-                .unwrap_or(REASON_CONFIG_UNLOADABLE);
-            (
-                "-".to_owned(),
-                "-".to_owned(),
-                "-".to_owned(),
-                "-".to_owned(),
-                "-".to_owned(),
-                format!("error: {reason}"),
-            )
-        } else {
-            (
-                cell(&status["tickets"]["open"]),
-                cell(&status["tickets"]["in_progress"]),
-                cell(&status["attention"]),
-                status["overdue"]
-                    .as_array()
-                    .map(|a| a.len().to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
-                coverage_cell(&status["coverage_percent"]),
-                stages_cell(&status["stages"]),
-            )
-        };
+        let (open, in_progress, attention, overdue, coverage, stages, merge_train) =
+            if status.is_null() {
+                let reason = p["error"]["reason"]
+                    .as_str()
+                    .unwrap_or(REASON_CONFIG_UNLOADABLE);
+                (
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    format!("error: {reason}"),
+                    "-".to_owned(),
+                )
+            } else {
+                (
+                    cell(&status["tickets"]["open"]),
+                    cell(&status["tickets"]["in_progress"]),
+                    cell(&status["attention"]),
+                    status["overdue"]
+                        .as_array()
+                        .map(|a| a.len().to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    coverage_cell(&status["coverage_percent"]),
+                    stages_cell(&status["stages"]),
+                    merge_train_cell(&status["merge_train"]),
+                )
+            };
         rows.push(vec![
             selected,
             name,
@@ -441,6 +472,7 @@ pub fn render_status_table(v: &Value) -> String {
             overdue,
             coverage,
             stages,
+            merge_train,
         ]);
     }
     let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
