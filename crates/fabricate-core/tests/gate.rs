@@ -60,6 +60,27 @@ echo \"error: test failed, to rerun pass ...\"
 exit 1
 ";
 
+/// A failing command check whose first failure line is a test panic, with
+/// a later script error line buried under more than the excerpt budget of
+/// output.
+const PANIC_FAILING_CHECK: &str = "\
+echo running 1 test
+echo \"thread 'adds' panicked at tests/add.sh:2:5\"
+i=1
+while [ $i -le 300 ]; do
+  echo \"later suite output line $i\"
+  i=$((i+1))
+done
+echo \"quickstart: expected 5, got 4\"
+i=1
+while [ $i -le 300 ]; do
+  echo \"trailing output line $i\"
+  i=$((i+1))
+done
+echo \"error: test failed, to rerun pass ...\"
+exit 1
+";
+
 struct Rig {
     _dir: tempfile::TempDir,
     co: PathBuf,
@@ -557,6 +578,42 @@ fn a_long_failing_check_keeps_the_early_failure_line_and_the_end() {
     // So is the end.
     assert!(out.contains("error: test failed, to rerun pass"), "{out}");
     // The cut is marked.
+    assert!(out.contains("bytes omitted"), "{out}");
+    assert!(out.len() <= 3000, "kept {} bytes", out.len());
+    // The saved record keeps the same text.
+    let rec = r.record();
+    let saved = rec.history[0]
+        .checks
+        .iter()
+        .find(|c| c.name == "check")
+        .expect("the check in the record");
+    assert_eq!(saved.tail.as_deref(), Some(out));
+}
+
+#[test]
+fn a_long_failing_check_keeps_the_script_error_line_when_the_first_failure_is_a_test_panic() {
+    // The check's output must be well over the excerpt budget.
+    let o = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(PANIC_FAILING_CHECK)
+        .output()
+        .unwrap();
+    let total = o.stdout.len() + o.stderr.len();
+    assert!(total > 6000, "the check prints only {total} bytes");
+    let r = rig(&format!(
+        "[[gates.checks]]\nname = \"check\"\nkind = \"command\"\ncommand = [\"sh\", \"-c\", \"\"\"\n{PANIC_FAILING_CHECK}\"\"\"]"
+    ));
+    r.good();
+    let (k, p) = r.gate();
+    assert_eq!(k, "gate.failed");
+    let out = check(&p, "check")["tail"].as_str().unwrap();
+    // The test panic, the first failure line, is kept.
+    assert!(out.contains("thread 'adds' panicked at"), "{out}");
+    // So is the later script error line, not only the end.
+    assert!(out.contains("quickstart: expected 5, got 4"), "{out}");
+    // So is the end.
+    assert!(out.contains("error: test failed, to rerun pass"), "{out}");
+    // The cuts are marked.
     assert!(out.contains("bytes omitted"), "{out}");
     assert!(out.len() <= 3000, "kept {} bytes", out.len());
     // The saved record keeps the same text.
