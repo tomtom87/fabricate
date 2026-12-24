@@ -43,6 +43,10 @@ pub const CHECKS: [&str; 5] = ["briefing", "test-first", "coder", "end-of-task",
 /// Output kept per failure: enough to see why, small enough for a brief.
 const TAIL_BYTES: usize = 3000;
 
+/// The window kept around the script's own error line when the first
+/// failure line is a test panic.
+const WINDOW_BYTES: usize = 400;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodeStatus {
@@ -178,9 +182,12 @@ pub(crate) fn tail_of(s: &str) -> String {
 /// What a gate check keeps of a failing command's output. At most
 /// `TAIL_BYTES` is kept whole; longer output keeps the context around the
 /// first failure line (or the start, if no line looks like a failure) and
-/// the end, with the gap between them marked. The result is at most
-/// `TAIL_BYTES` bytes, cut on char boundaries and, where that costs little,
-/// on line boundaries.
+/// the end, with the gap between them marked. When the first failure line
+/// is a test panic or the `failures:` header, a short window around the
+/// first later line that looks like the script's own error is kept between
+/// the panic and the end, so the output says why the script failed, not
+/// only that a test panicked. The result is at most `TAIL_BYTES` bytes,
+/// cut on char boundaries and, where that costs little, on line boundaries.
 pub(crate) fn failure_excerpt(s: &str) -> String {
     if s.len() <= TAIL_BYTES {
         return tail_of(s);
@@ -188,7 +195,17 @@ pub(crate) fn failure_excerpt(s: &str) -> String {
     match first_failure_line(s) {
         // A failure line already inside the plain tail: the plain tail.
         Some(f) if f >= s.len() - TAIL_BYTES => tail_of(s),
-        Some(f) => excerpt(s, f),
+        Some(f) => {
+            // A test panic or the `failures:` header: if a later line
+            // looks like the script's own error, keep a window around it,
+            // between the panic and the end.
+            if is_test_panic(s, f) {
+                if let Some(e) = first_script_error_line(s, line_end(s, f)) {
+                    return excerpt_with_window(s, f, e);
+                }
+            }
+            excerpt(s, f)
+        }
         None => excerpt(s, 0),
     }
 }
@@ -221,6 +238,61 @@ fn excerpt(s: &str, start: usize) -> String {
     out
 }
 
+/// The head from `start` (about half the budget), a marker, a short window
+/// around the line at `window` (the first later script or tool error line),
+/// a second marker, and the end (the rest of the budget). When the window
+/// would overlap the head or the end, the plain excerpt, which already
+/// keeps the line.
+fn excerpt_with_window(s: &str, start: usize, window: usize) -> String {
+    let head_end = cut_after_line(s, start, TAIL_BYTES / 2);
+    let w_start = line_start(s, window);
+    // The line is already in the head: the plain excerpt.
+    if w_start < head_end {
+        return excerpt(s, start);
+    }
+    let w_end = cut_after_line(s, window, WINDOW_BYTES);
+    let head = &s[start..head_end];
+    let window = &s[w_start..w_end];
+    let head_nl = usize::from(!head.ends_with('\n'));
+    let window_nl = usize::from(!window.ends_with('\n'));
+    let n1 = w_start - head_end;
+    let m1 = 24 + n1.to_string().len();
+    // Each marker is one byte longer than its `24 + digits` budget (the
+    // `+ 2` below), and the second marker's length depends on the omitted
+    // byte count, which depends on the marker's length; a few passes settle
+    // it.
+    let (mut n2, mut m2) = (0usize, 0usize);
+    for _ in 0..8 {
+        m2 = 24 + n2.to_string().len();
+        let tail_len = TAIL_BYTES
+            .saturating_sub(head.len() + head_nl + m1 + window.len() + window_nl + m2 + 2);
+        let tail_start = cut_before_line(s, s.len() - tail_len, tail_len);
+        if tail_start <= w_end {
+            // The end would overlap the window; the plain excerpt's end
+            // already keeps the line.
+            return excerpt(s, start);
+        }
+        n2 = tail_start - w_end;
+    }
+    let tail_len = TAIL_BYTES - head.len() - head_nl - m1 - window.len() - window_nl - m2 - 2;
+    let tail_start = cut_before_line(s, s.len() - tail_len, tail_len);
+    let n2 = tail_start - w_end;
+    let tail = &s[tail_start..];
+    let mut out = String::with_capacity(TAIL_BYTES);
+    out.push_str(head);
+    if head_nl == 1 {
+        out.push('\n');
+    }
+    out.push_str(&format!("... ({n1} bytes omitted) ...\n"));
+    out.push_str(window);
+    if window_nl == 1 {
+        out.push('\n');
+    }
+    out.push_str(&format!("... ({n2} bytes omitted) ...\n"));
+    out.push_str(tail);
+    out
+}
+
 /// The byte offset of the first line that looks like a failure, if any.
 fn first_failure_line(s: &str) -> Option<usize> {
     const MARKERS: [&str; 8] = [
@@ -247,6 +319,62 @@ fn first_failure_line(s: &str) -> Option<usize> {
         start = i + 1;
     }
     (start < s.len() && is_failure(&s[start..])).then_some(start)
+}
+
+/// The start of the line containing byte `i`.
+fn line_start(s: &str, i: usize) -> usize {
+    s[..i].rfind('\n').map(|j| j + 1).unwrap_or(0)
+}
+
+/// Just past the end of the line containing byte `i` (its newline, or the
+/// end of the output).
+fn line_end(s: &str, i: usize) -> usize {
+    match s[i..].find('\n') {
+        Some(j) => i + j + 1,
+        None => s.len(),
+    }
+}
+
+/// The line at `f` is a test panic or the `failures:` header: what a test
+/// runner prints when a test fails, not the script's own error message.
+fn is_test_panic(s: &str, f: usize) -> bool {
+    let line = &s[f..line_end(s, f)];
+    line.contains("panicked") || line.contains("failures:")
+}
+
+/// A line that looks like a script or tool error message: it says what was
+/// expected, it is of the form `<tool>: ...`, or it says `error` or
+/// `FAILED`.
+fn is_script_error(line: &str) -> bool {
+    if line.contains("expected") || line.contains("error") || line.contains("FAILED") {
+        return true;
+    }
+    match line.trim_start().split_once(": ") {
+        Some((tool, _)) => {
+            !tool.is_empty()
+                && tool
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        None => false,
+    }
+}
+
+/// The byte offset of the first line at or after `from` that looks like a
+/// script or tool error message, if any.
+fn first_script_error_line(s: &str, from: usize) -> Option<usize> {
+    let rest = &s[from..];
+    let mut start = 0;
+    for (i, c) in rest.char_indices() {
+        if c != '\n' {
+            continue;
+        }
+        if is_script_error(&rest[start..i]) {
+            return Some(from + start);
+        }
+        start = i + 1;
+    }
+    (start < rest.len() && is_script_error(&rest[start..])).then_some(from + start)
 }
 
 /// The head's end: up to `budget` bytes from `start`, ending at a line end

@@ -123,7 +123,13 @@ that looks like a failure (`FAILED`, `failures:`, `assertion`, `panicked`,
 or from the start if there is none, then a `... (N bytes omitted) ...`
 marker, then the end, so an early assertion or fmt diff is not lost behind
 later output. If that first failure line is already within the last 3 KB,
-the plain tail is kept.
+the plain tail is kept. When the first failure line is a test panic
+(`thread '...' panicked at ...`) or the `failures:` header, the excerpt
+also keeps a short window around the first later line that looks like the
+script's own error (a line containing `expected`, of the form `<tool>: ...`,
+or containing `error` or `FAILED`), placed between the panic and the end
+with `... (N bytes omitted) ...` markers, still at most 3 KB, so a stored
+failure says why the script failed, not only that a test panicked.
 
 The coverage command writes its report into the worktree; the gate removes
 the report again if it was not there before, so the next run's "changed"
