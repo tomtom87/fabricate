@@ -375,6 +375,17 @@ impl Rig {
             .collect()
     }
 
+    /// The `checkout.*` events in the inbox, in emit order.
+    fn checkout_events(&self) -> Vec<Event> {
+        let inbox = Inbox::attach(self.dir.path().join("state").as_path());
+        inbox
+            .history()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind.starts_with("checkout."))
+            .collect()
+    }
+
     /// The rig's token (when named) is in no file under the state root.
     fn assert_token_not_in_state(&self) {
         let Some(token) = &self.token else {
@@ -1519,4 +1530,242 @@ fn a_dropped_head_closes_no_issue() {
         r.gh_log()
     );
     assert!(r.close_failed_record(7).is_none());
+}
+
+/// A merged head fast-forwards the `[repo]` checkout to the merged base:
+/// with the checkout behind `origin/main` (the base advanced on the remote
+/// through a throwaway worktree, so the checkout's local `main` is
+/// untouched), the head is approved and merged, and the checkout is
+/// fast-forwarded to `origin/main` — one `checkout.synced` in the inbox
+/// with `ticket`, `number`, `commit` (the checkout's new HEAD SHA, equal to
+/// `origin/main`) and `updated: true`, and the announced result is still
+/// `pr.merged`.
+#[test]
+fn a_merged_head_fast_forwards_the_checkout_to_origin_main_and_announces_checkout_synced() {
+    let r = rig();
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Advance origin/main through a throwaway worktree, so the checkout's
+    // local main is untouched (still at the base commit) and the checkout
+    // is behind origin/main.
+    let throwaway = r.dir.path().join("throwaway");
+    git(
+        &r.checkout,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            throwaway.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(throwaway.join("advance.txt"), "base advance\n").unwrap();
+    git(&throwaway, &["add", "."]);
+    git(&throwaway, &["commit", "-q", "-m", "base advance"]);
+    git(&throwaway, &["push", "-q", "origin", "HEAD:main"]);
+    let origin_main = r.origin_head("main");
+    // The checkout is still at the base, behind origin/main.
+    assert_ne!(git(&r.checkout, &["rev-parse", "HEAD"]), origin_main);
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it; the checkout is
+    // fast-forwarded to origin/main before the train advances.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is unchanged: `pr.merged`.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The checkout was fast-forwarded to origin/main: its HEAD is the
+    // remote's main, still on branch main.
+    assert_eq!(git(&r.checkout, &["rev-parse", "HEAD"]), origin_main);
+    assert_eq!(
+        git(&r.checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    // One `checkout.synced` in the inbox: ticket, number, the checkout's
+    // new HEAD SHA, and `updated: true` (the HEAD moved).
+    let evs = r.checkout_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "checkout.synced");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], origin_main.as_str());
+    assert_eq!(evs[0].payload["updated"], true);
+}
+
+/// With the checkout already at `origin/main`, the merge announces
+/// `checkout.synced` with `updated: false` and `commit` the unchanged HEAD,
+/// the announced result is still `pr.merged`, and the checkout is
+/// untouched.
+#[test]
+fn a_checkout_already_at_origin_main_announces_checkout_synced_with_updated_false() {
+    let r = rig();
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // The checkout is already at origin/main.
+    let before = git(&r.checkout, &["rev-parse", "HEAD"]);
+    assert_eq!(before, r.origin_head("main"));
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it; the checkout is
+    // already at origin/main, so the sync moves nothing.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is unchanged: `pr.merged`.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The checkout is untouched: its HEAD is the unchanged one.
+    assert_eq!(git(&r.checkout, &["rev-parse", "HEAD"]), before);
+    // One `checkout.synced` in the inbox: `updated: false` (the HEAD did
+    // not move) and `commit` the unchanged HEAD.
+    let evs = r.checkout_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "checkout.synced");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], before.as_str());
+    assert_eq!(evs[0].payload["updated"], false);
+}
+
+/// A checkout that cannot be fast-forwarded (an unpushed local commit while
+/// `origin/main` advanced) is left exactly as it was: the merge announces
+/// `checkout.sync.failed` with `ticket`, `number` and a scrubbed `reason`
+/// including git's message, the merge stays (the `gh` log shows
+/// `pr merge`), and the train advances to the next head's `ci.requested`.
+#[test]
+fn a_diverged_checkout_is_left_untouched_announces_checkout_sync_failed_and_the_train_advances() {
+    let r = rig();
+    // Two ticket branches, pushed to origin, so both can be prepared.
+    let t1 = r.ticket_worktree("T-1");
+    let t2 = r.ticket_worktree("T-2");
+    // Advance origin/main through a throwaway worktree, so the checkout's
+    // local main is untouched by the advance...
+    let throwaway = r.dir.path().join("throwaway");
+    git(
+        &r.checkout,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            throwaway.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(throwaway.join("advance.txt"), "base advance\n").unwrap();
+    git(&throwaway, &["add", "."]);
+    git(&throwaway, &["commit", "-q", "-m", "base advance"]);
+    git(&throwaway, &["push", "-q", "origin", "HEAD:main"]);
+    // ...and give the checkout an unpushed local commit, so the checkout's
+    // main and origin/main have diverged.
+    std::fs::write(r.checkout.join("local.txt"), "local\n").unwrap();
+    git(&r.checkout, &["add", "."]);
+    git(&r.checkout, &["commit", "-q", "-m", "local"]);
+    let local_head = git(&r.checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(local_head, r.origin_head("main"));
+    // Approving T-1 prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &t1);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // Approving T-2 queues it at position 2.
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `ci.passed` for T-1's recorded SHA merges T-1; the checkout cannot
+    // be fast-forwarded, so the sync fails and the train advances to T-2.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The train advanced: the next head's `ci.requested` is announced.
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-2");
+    // The merge stays: the forge merged 7.
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(
+        merges,
+        vec!["pr merge 7 --repo o/n --rebase"],
+        "{}",
+        r.gh_log()
+    );
+    // The checkout is left exactly as it was: HEAD and worktree.
+    assert_eq!(git(&r.checkout, &["rev-parse", "HEAD"]), local_head);
+    assert_eq!(
+        std::fs::read_to_string(r.checkout.join("local.txt")).unwrap(),
+        "local\n"
+    );
+    // One `checkout.sync.failed` in the inbox: ticket, number and a
+    // scrubbed reason including git's message; no `checkout.synced`.
+    let evs = r.checkout_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "checkout.sync.failed");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    let reason = evs[0].payload["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("fast-forward"), "{reason}");
+}
+
+/// A dropped head never syncs the checkout: a `ci.failed` for the head's
+/// recorded SHA drops it (`merge.train.failed`, recorded in
+/// `failed.json`), emits neither `checkout.synced` nor
+/// `checkout.sync.failed`, and leaves the checkout untouched.
+#[test]
+fn a_dropped_head_announces_no_checkout_sync_event() {
+    let r = rig();
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Advance origin/main through a throwaway worktree, so a (wrong) sync
+    // would have moved the checkout.
+    let throwaway = r.dir.path().join("throwaway");
+    git(
+        &r.checkout,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            throwaway.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(throwaway.join("advance.txt"), "base advance\n").unwrap();
+    git(&throwaway, &["add", "."]);
+    git(&throwaway, &["commit", "-q", "-m", "base advance"]);
+    git(&throwaway, &["push", "-q", "origin", "HEAD:main"]);
+    let base_head = git(&r.checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(base_head, r.origin_head("main"));
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.failed` for the head's recorded SHA drops it.
+    let reports = r.ci_failed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    // The head is recorded in failed.json.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["ticket"], "T-1");
+    assert_eq!(f[0]["number"], 7);
+    // No checkout sync event, and the checkout is untouched.
+    assert!(r.checkout_events().is_empty());
+    assert_eq!(git(&r.checkout, &["rev-parse", "HEAD"]), base_head);
 }
