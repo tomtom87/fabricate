@@ -207,6 +207,16 @@ The queue is kept in `state/merge-train/queue.json` under the factory state
 root, and the dropped heads in `state/merge-train/failed.json`, both written
 by atomic rename in queue order.
 
+The project status reads the train read-only: `project_status` (and the
+`fabricated project-status` and MCP `project_status` it backs) carries a
+`merge_train` section computed from `queue.json`, `failed.json` and the
+`deploy/` records — the queue in queue order with 1-based positions
+(`state` `head` for position 1, `queued` for the rest), the head, the most
+recently written deploy record without its `output`, and the dropped heads.
+It takes no lock and writes nothing; a missing, unreadable or malformed
+directory or file gives the empty/null values, never an error, so the status
+stays available ([mcp.md](mcp.md)).
+
 ### The deploy hook
 
 When `[deploy] command` is non-empty, the train runs the hook after it

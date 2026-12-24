@@ -110,6 +110,24 @@ unchanged; no new tool or command):
   the greatest `at_ms` (null counts as 0), ties by the later report, then ticket name ascending.
 - `gap`: coverage is measured per gate run over the changed code files only; there is no whole-repo coverage.
 
+Added 2026-12-24 (merge-train-status): `project_status` also returns `merge_train`, computed
+read-only from the files the merge-train stage writes under `<state_root>/state/merge-train/`
+([merge.md](merge.md)):
+- `queue`: the entries of `queue.json` in queue order, each `{position, ticket, number, commit, state}`
+  with `position` 1-based (1 is the head), `commit` the recorded head SHA or null, and `state` `head`
+  for position 1 and `queued` for the rest; empty when the queue is empty or the file is absent.
+- `queued`: the number of queue entries.
+- `head`: `{ticket, number, commit}` of position 1, or null when the queue is empty.
+- `deploy`: the most recently written record in `deploy/` (latest modification time, ties broken by
+  the higher pull request number) as `{ticket, number, commit, ok, exit_code, timed_out}` — without
+  its `output` — or null when no deploy record exists; an unreadable or malformed latest record is
+  null.
+- `failed`: the entries of `failed.json` (`ticket`, `number`, `reason`, `refused`), empty when absent.
+
+A missing, unreadable or malformed directory or file gives the empty/null values, never an error, so
+the status stays available. Read-only: no lock, no write, no new event, no new config key, and no
+timers, no polling, no sleeps (RULES.md §1).
+
 ## Changing the configuration
 
 Added 2026-12-14 (s25): `set_config` (fourteen tools) changes one factory setting in `fabricate.toml` by its
@@ -256,7 +274,7 @@ project's `fabricate.toml`). A missing file is an empty registry. A `selected` t
 
 - `fabricated projects [list]` prints `{"registry", "selected", "projects": [{name, config, selected, exists}], "counts": {"total"}}`.
   The MCP tool `list_projects` returns the same JSON.
-- Portfolio view (s37): `list_projects` with `include_status: true` adds to each project a compact `status`, computed from that project's own config and state root by `project_view::summarize` over the same `project_status` result: `factory`, `tickets` (the counts `total`, `open`, `closed`, `in_progress`, `held_gates`, `escalated`, `awaiting_pm`), `stages` (open tickets counted per stage), `overdue` (the overdue ticket ids), `attention` (count) and `coverage_percent` (the project's latest coverage percent, or null). A project whose config will not load gets `"status": null` and `"error": {"reason": "config_unloadable", "message"}`; a project whose config loads but whose status summary fails gets the same shape with `"reason": "status_failed"` (s38, `projects::REASON_STATUS_FAILED`). Either way the call still succeeds. Without `include_status` the output is unchanged.
+- Portfolio view (s37): `list_projects` with `include_status: true` adds to each project a compact `status`, computed from that project's own config and state root by `project_view::summarize` over the same `project_status` result: `factory`, `tickets` (the counts `total`, `open`, `closed`, `in_progress`, `held_gates`, `escalated`, `awaiting_pm`), `stages` (open tickets counted per stage), `overdue` (the overdue ticket ids), `attention` (count), `coverage_percent` (the project's latest coverage percent, or null) and `merge_train` (merge-train-status: `queued`, the number of queue entries, `head`, the head's ticket or null, and `deploy_ok`, the last deploy's `ok` or null). A project whose config will not load gets `"status": null` and `"error": {"reason": "config_unloadable", "message"}`; a project whose config loads but whose status summary fails gets the same shape with `"reason": "status_failed"` (s38, `projects::REASON_STATUS_FAILED`). Either way the call still succeeds. Without `include_status` the output is unchanged.
 - `fabricated projects status` prints the same portfolio as a table (columns SELECTED, NAME, OPEN, IN_PROGRESS, ATTENTION, OVERDUE, COVERAGE, STAGES; a project that fails shows `error: <reason>`); `--json` prints the same JSON as `list_projects` with `include_status: true`. Both are read-only: the status views attach to the inbox without creating it (`Inbox::attach`), so a missing `state_root` is never created.
 - `fabricated projects add <name> <config> [--dry-run]` stores a relative config path made absolute against the current
   directory, then canonicalizes it (s32: `..` segments and symlinks are resolved) before storing it. The config must be absolute and load as a valid fabricate config. A duplicate name fails with
