@@ -41,11 +41,15 @@ rewritten on each review request:
 | `diff` | files changed against the base, line counts, `git diff --stat` |
 | `tests` | output kept by the coder (failed attempts) and the gate's checks, each capped |
 | `merge` | the pull request and commits, once the merge stage has run |
+| `merge_train` | the merge train, read-only: the ticket's 1-based queue position (`null` when not queued), the number of queued entries, and the ticket's latest deploy record without its `output` (`null` when it has none) |
 
 A section the factory has nothing for says why (`"missing": "..."`) instead of
 failing the review: a plan that escalates before coding has no diff and no gate
 yet, and its packet says so. A `plan.escalated` event names no ticket, so the
-ticket comes from the plan's `Ticket:` line.
+ticket comes from the plan's `Ticket:` line. The `merge_train` section reads
+the merge train's files read-only (no lock, no write); a missing, unreadable
+or malformed queue or deploy file gives the empty/null values and never fails
+the review, so `pm.review.requested` is still announced.
 
 `record.json` keeps every review (revision, trigger, reason, the packet's
 SHA-256) and every decision (revision, decision, note, by, event id), and the
@@ -70,8 +74,8 @@ Bring your own with `[plant_manager] template = "path/to/briefing.md"`.
 `fabricated pm template` prints the built-in one to start from. Placeholders:
 `{{ticket}}`, `{{trigger}}`, `{{reason}}`, `{{revision}}`, `{{packet}}`,
 `{{worktree}}`, `{{refs}}`, `{{spec}}`, `{{plan}}`, `{{grill}}`, `{{code}}`,
-`{{gate}}`, `{{diff}}`, `{{tests}}`, `{{decide}}`. Unknown placeholders are
-left as they are. A template that cannot be read fails the review (the job
+`{{gate}}`, `{{diff}}`, `{{tests}}`, `{{merge_train}}`, `{{decide}}`.
+Unknown placeholders are left as they are. A template that cannot be read fails the review (the job
 finishes failed with the reason) rather than writing an empty briefing.
 
 ## The decision
