@@ -67,6 +67,33 @@ pub struct CiCheck {
     pub url: String,
 }
 
+/// The outcome of one commit status or check run of a pull request head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiCheckOutcome {
+    /// A check run is queued or in progress, or a commit status is pending.
+    Pending,
+    /// Nothing pending or failing: a check run that concluded anything but
+    /// a failing conclusion, or a commit status that is not pending,
+    /// `error` or `failure`.
+    Passed,
+    /// A check run concluded `failure`, `cancelled`, `action_required` or
+    /// `startup_failure`, or a commit status is `error` or `failure`.
+    Failed,
+    /// A check run concluded `timed_out`. A commit status is never
+    /// `timed_out`.
+    TimedOut,
+}
+
+/// One commit status or check run of a pull request head, with its
+/// outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiCheckEntry {
+    pub name: String,
+    pub url: String,
+    pub outcome: CiCheckOutcome,
+}
+
 /// The check runs and the commit statuses of a pull request head, folded
 /// into one result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +154,14 @@ pub trait Forge {
     fn ci_status(&self, _repo: &RepoRef, _sha: &str) -> Result<CiStatus, ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot read CI status".into(),
+        ))
+    }
+    /// The commit statuses and the check runs of commit `sha` in `repo`,
+    /// one entry each with its outcome, statuses first. Forges that cannot
+    /// read them keep the default, which reports it.
+    fn ci_checks(&self, _repo: &RepoRef, _sha: &str) -> Result<Vec<CiCheckEntry>, ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot read CI checks".into(),
         ))
     }
     /// Merge pull request `number` in `repo` with `method` (`rebase` or
@@ -227,6 +262,29 @@ impl GithubCli {
         } else {
             ForgeError::Failed(msg)
         })
+    }
+
+    /// The two read-only `gh api` reads of a SHA's CI: its commit statuses
+    /// and its check runs, parsed. A 401/403 is `Refused`, as for every
+    /// `gh` call.
+    fn ci_reads(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+    ) -> Result<(Vec<CommitStatus>, Vec<CheckRun>), ForgeError> {
+        let out = self.run(&[
+            "api",
+            &format!("repos/{}/commits/{}/statuses", slug(repo), sha),
+        ])?;
+        let statuses: Vec<CommitStatus> = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` statuses: {e}")))?;
+        let out = self.run(&[
+            "api",
+            &format!("repos/{}/commits/{}/check-runs", slug(repo), sha),
+        ])?;
+        let runs: CheckRuns = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` check-runs: {e}")))?;
+        Ok((statuses, runs.check_runs))
     }
 }
 
@@ -329,19 +387,41 @@ impl Forge for GithubCli {
     }
 
     fn ci_status(&self, repo: &RepoRef, sha: &str) -> Result<CiStatus, ForgeError> {
-        let out = self.run(&[
-            "api",
-            &format!("repos/{}/commits/{}/statuses", slug(repo), sha),
-        ])?;
-        let statuses: Vec<CommitStatus> = serde_json::from_str(out.trim())
-            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` statuses: {e}")))?;
-        let out = self.run(&[
-            "api",
-            &format!("repos/{}/commits/{}/check-runs", slug(repo), sha),
-        ])?;
-        let runs: CheckRuns = serde_json::from_str(out.trim())
-            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` check-runs: {e}")))?;
-        Ok(fold_ci(&statuses, &runs.check_runs))
+        let (statuses, runs) = self.ci_reads(repo, sha)?;
+        Ok(fold_ci(&statuses, &runs))
+    }
+
+    fn ci_checks(&self, repo: &RepoRef, sha: &str) -> Result<Vec<CiCheckEntry>, ForgeError> {
+        let (statuses, runs) = self.ci_reads(repo, sha)?;
+        let mut out: Vec<CiCheckEntry> = statuses
+            .iter()
+            .map(|s| CiCheckEntry {
+                name: s.context.clone(),
+                url: s.target_url.clone().unwrap_or_default(),
+                // A commit status is never `timed_out`.
+                outcome: match s.state.as_str() {
+                    "pending" => CiCheckOutcome::Pending,
+                    "error" | "failure" => CiCheckOutcome::Failed,
+                    _ => CiCheckOutcome::Passed,
+                },
+            })
+            .collect();
+        out.extend(runs.iter().map(|r| CiCheckEntry {
+            name: r.name.clone(),
+            url: r.html_url.clone(),
+            outcome: if r.status == "queued" || r.status == "in_progress" {
+                CiCheckOutcome::Pending
+            } else {
+                match r.conclusion.as_deref() {
+                    Some("timed_out") => CiCheckOutcome::TimedOut,
+                    Some("failure" | "cancelled" | "action_required" | "startup_failure") => {
+                        CiCheckOutcome::Failed
+                    }
+                    _ => CiCheckOutcome::Passed,
+                }
+            },
+        }));
+        Ok(out)
     }
 
     fn merge_pr(&self, repo: &RepoRef, number: u64, method: MergeMethod) -> Result<(), ForgeError> {

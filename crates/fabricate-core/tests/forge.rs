@@ -9,7 +9,8 @@ use std::path::Path;
 
 use fabricate_core::config::{Config, MergeMethod};
 use fabricate_core::forge::{
-    forge_for, CiCheck, CiStatus, Forge, ForgeError, Issue, PullRequest, PullRequestSpec, RepoRef,
+    forge_for, CiCheck, CiCheckEntry, CiCheckOutcome, CiStatus, Forge, ForgeError, Issue,
+    PullRequest, PullRequestSpec, RepoRef,
 };
 
 struct Rig {
@@ -577,6 +578,124 @@ fn a_refused_ci_read_is_refused_and_not_retried() {
     };
     assert!(m.contains("403"), "{m}");
     // The first read was refused; the second was never made.
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    let api: Vec<&str> = log.lines().filter(|l| l.starts_with("api ")).collect();
+    assert_eq!(
+        api,
+        vec!["api repos/o/n/commits/deadbeef/statuses"],
+        "{log}"
+    );
+}
+
+/// `Forge::ci_checks` reports one entry per commit status and per check
+/// run of the SHA, statuses first, each with its `name`, `url` and
+/// outcome, through the same two read-only `api` calls as `ci_status`; the
+/// token reaches `gh` only in its environment, never on its command line.
+#[test]
+fn the_forge_reports_each_check_run_and_status_with_its_outcome() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[{{\"state\":\"failure\",\"context\":\"ci/build\",\"target_url\":\"https://ci.example.com/build/7\"}},{{\"state\":\"success\",\"context\":\"ci/lint\",\"target_url\":\"https://ci.example.com/lint/7\"}}]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":2,\"check_runs\":[{{\"name\":\"CI / test\",\"status\":\"completed\",\"conclusion\":\"failure\",\"html_url\":\"https://github.com/o/n/runs/7\"}},{{\"name\":\"CI / lint\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"https://github.com/o/n/runs/8\"}}]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    assert_eq!(
+        f.ci_checks(&spec().repo, "deadbeef").unwrap(),
+        vec![
+            CiCheckEntry {
+                name: "ci/build".into(),
+                url: "https://ci.example.com/build/7".into(),
+                outcome: CiCheckOutcome::Failed,
+            },
+            CiCheckEntry {
+                name: "ci/lint".into(),
+                url: "https://ci.example.com/lint/7".into(),
+                outcome: CiCheckOutcome::Passed,
+            },
+            CiCheckEntry {
+                name: "CI / test".into(),
+                url: "https://github.com/o/n/runs/7".into(),
+                outcome: CiCheckOutcome::Failed,
+            },
+            CiCheckEntry {
+                name: "CI / lint".into(),
+                url: "https://github.com/o/n/runs/8".into(),
+                outcome: CiCheckOutcome::Passed,
+            },
+        ]
+    );
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/statuses"),
+        "{log}"
+    );
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/check-runs"),
+        "{log}"
+    );
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// A check run that concluded `timed_out` is reported `timed_out`, and a
+/// commit status is never `timed_out`: beside a `timed_out` run, a failing
+/// status is `failed`.
+#[test]
+fn a_timed_out_check_run_is_timed_out_and_statuses_are_never_timed_out() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'api repos/o/n/commits/deadbeef/statuses') echo '[{{\"state\":\"failure\",\"context\":\"ci/build\",\"target_url\":\"https://ci.example.com/build/7\"}}]';; 'api repos/o/n/commits/deadbeef/check-runs') echo '{{\"total_count\":1,\"check_runs\":[{{\"name\":\"CI / test\",\"status\":\"completed\",\"conclusion\":\"timed_out\",\"html_url\":\"https://github.com/o/n/runs/7\"}}]}}';; esac"
+        ),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    let checks = f.ci_checks(&spec().repo, "deadbeef").unwrap();
+    assert_eq!(
+        checks,
+        vec![
+            CiCheckEntry {
+                name: "ci/build".into(),
+                url: "https://ci.example.com/build/7".into(),
+                outcome: CiCheckOutcome::Failed,
+            },
+            CiCheckEntry {
+                name: "CI / test".into(),
+                url: "https://github.com/o/n/runs/7".into(),
+                outcome: CiCheckOutcome::TimedOut,
+            },
+        ]
+    );
+    // The commit-status entry is `failed`, never `timed_out`.
+    let status = checks.iter().find(|c| c.name == "ci/build").unwrap();
+    assert_eq!(status.outcome, CiCheckOutcome::Failed);
+}
+
+/// A `gh` 403 on the `ci_checks` read is `Refused`, reported, and not
+/// retried with another credential: the check-runs read is never made.
+#[test]
+fn a_refused_ci_checks_read_is_refused_and_not_retried() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}echo 'HTTP 403: Resource not accessible by personal access token' >&2; exit 1"
+        ),
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .ci_checks(&spec().repo, "deadbeef")
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+    // The first read was refused; the check-runs read was never made.
     let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
     let api: Vec<&str> = log.lines().filter(|l| l.starts_with("api ")).collect();
     assert_eq!(
