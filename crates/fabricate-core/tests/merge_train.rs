@@ -32,11 +32,11 @@ struct Rig {
 }
 
 /// A fake `gh` (logging its args to `gh.log`), a config with a
-/// `merge-train` lane (`stage = "merge-train"`), `pm.approved`, `ci.passed`
-/// and `ci.failed` routes to it, and the default `[merge]` (`auto_merge` on,
-/// `method` rebase). The `[repo]` names the forge and a real checkout (with a
-/// bare `origin` remote), and the `[worktrees]` root holds the ticket
-/// worktrees.
+/// `merge-train` lane (`stage = "merge-train"`), `pm.approved`, `ci.passed`,
+/// `ci.failed` and `ci.timed_out` routes to it, and the default `[merge]`
+/// (`auto_merge` on, `method` rebase). The `[repo]` names the forge and a
+/// real checkout (with a bare `origin` remote), and the `[worktrees]` root
+/// holds the ticket worktrees.
 fn rig() -> Rig {
     rig_with(
         r#"
@@ -217,6 +217,9 @@ lane = "merge-train"
 [[routes]]
 kind = "ci.failed"
 lane = "merge-train"
+[[routes]]
+kind = "ci.timed_out"
+lane = "merge-train"
 "#,
         root = dir_path.display(),
         co = checkout.display(),
@@ -280,6 +283,34 @@ impl Rig {
         self.emit_and_run(
             "ci.failed",
             json!({ "ticket": ticket, "number": number, "commit": commit }),
+        )
+    }
+
+    /// Emit a `ci.timed_out` naming `ticket`, its pull request (`number`)
+    /// and the head `commit`, with `timed_out` the timed-out checks (by
+    /// `name`) and `failing` empty, let the dispatcher route it to the
+    /// `merge-train` lane, and run the lane's workers. Returns the worker
+    /// reports.
+    fn ci_timed_out(
+        &self,
+        ticket: &str,
+        number: u64,
+        commit: &str,
+        timed_out: &[&str],
+    ) -> Vec<worker::WorkReport> {
+        let checks = timed_out
+            .iter()
+            .map(|n| json!({ "name": n, "url": format!("https://github.com/o/n/runs/{number}") }))
+            .collect::<Vec<_>>();
+        self.emit_and_run(
+            "ci.timed_out",
+            json!({
+                "ticket": ticket,
+                "number": number,
+                "commit": commit,
+                "timed_out": checks,
+                "failing": [],
+            }),
         )
     }
 
@@ -878,6 +909,73 @@ fn a_ci_failed_for_the_head_drops_it_and_prepares_the_next() {
     let q = r.queue().unwrap();
     assert_eq!(q.len(), 1, "{q:?}");
     assert_eq!(q[0]["number"], 8);
+}
+
+/// A `ci.timed_out` for the head's recorded SHA drops the head like a
+/// `ci.failed` (the `failed.json` reason names the timed-out checks) and
+/// prepares the next head in the same run, announcing its `ci.requested`.
+#[test]
+fn a_ci_timed_out_for_the_head_drops_it_and_prepares_the_next() {
+    let r = rig();
+    // Two ticket branches, pushed to origin.
+    let t1 = r.ticket_worktree("T-1");
+    let t2 = r.ticket_worktree("T-2");
+    // Approving T-1 prepares it (the head) and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &t1);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let t1_sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // Approving T-2 queues it at position 2.
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `ci.timed_out` for T-1's recorded SHA drops T-1 and prepares T-2.
+    let reports = r.ci_timed_out("T-1", 7, &t1_sha, &["CI / test"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-2");
+    // T-1 is recorded in failed.json, naming the timed-out check.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["ticket"], "T-1");
+    assert_eq!(f[0]["number"], 7);
+    assert_eq!(f[0]["reason"], "ci timed out: CI / test");
+    // The queue is now [T-2]; T-1 is gone.
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 8);
+}
+
+/// A `ci.timed_out` for a SHA that is not the head's recorded SHA changes
+/// nothing: no merge call and no re-preparation, the head stays in the
+/// queue with its recorded SHA, announced as `merge.train.queued`, and
+/// nothing is dropped.
+#[test]
+fn a_ci_timed_out_for_a_stale_sha_changes_nothing() {
+    let r = rig();
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and records the new head SHA.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.timed_out` for a different (stale) SHA changes nothing.
+    let reports = r.ci_timed_out("T-1", 7, "stale-sha", &["CI / test"]);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["ticket"], "T-1");
+    assert_eq!(reports[0].detail["position"], 1);
+    // No merge call and no re-preparation (no push of the head's branch).
+    let log = r.gh_log();
+    assert!(!log.lines().any(|l| l.starts_with("pr merge ")), "{log}");
+    // The head is still in the queue with its recorded SHA, and nothing
+    // was dropped.
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 7);
+    assert_eq!(q[0]["commit"], sha.as_str());
+    assert!(r.failed().is_none(), "{:?}", r.failed());
 }
 
 /// After the merge train merges a head, a successful `[deploy]` hook runs in

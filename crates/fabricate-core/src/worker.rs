@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::atomic::write_json_atomic;
 use crate::config::{Config, MergeMethod, Stage};
 use crate::event::Event;
-use crate::forge::{forge_for, CiStatus, Forge, ForgeError, RepoRef};
+use crate::forge::{forge_for, CiCheck, CiCheckOutcome, CiStatus, Forge, ForgeError, RepoRef};
 use crate::inbox::Inbox;
 use crate::lanes::FinishStatus;
 use crate::procinfo::ProcessId;
@@ -592,12 +592,36 @@ fn run_ci(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
         // No checks reported yet (the `None` fold) or still running.
         Ok(CiStatus::Pending) | Ok(CiStatus::None) => Ok(("ci.pending", base)),
         Ok(CiStatus::Passed) => Ok(("ci.passed", base)),
-        // The failing checks, by name and URL; a `timed_out` conclusion
-        // arrives here as the fold reports it.
         Ok(CiStatus::Failed { failing }) => {
-            let mut payload = base.clone();
-            payload["failing"] = json!(failing);
-            Ok(("ci.failed", payload))
+            // A `Failed` fold whose check runs include a `timed_out`
+            // conclusion announces `ci.timed_out` instead of `ci.failed`,
+            // naming the timed-out checks and the other failing ones.
+            let timed_out: Vec<CiCheck> = match forge.ci_checks(&repo, &commit) {
+                Ok(checks) => checks
+                    .into_iter()
+                    .filter(|c| c.outcome == CiCheckOutcome::TimedOut)
+                    .map(|c| CiCheck {
+                        name: c.name,
+                        url: c.url,
+                    })
+                    .collect(),
+                // The fold just read the same two calls successfully; a
+                // failure here keeps the plain `ci.failed` shape.
+                Err(_) => Vec::new(),
+            };
+            if timed_out.is_empty() {
+                let mut payload = base.clone();
+                payload["failing"] = json!(failing);
+                Ok(("ci.failed", payload))
+            } else {
+                let mut payload = base.clone();
+                payload["timed_out"] = json!(timed_out);
+                payload["failing"] = json!(failing
+                    .into_iter()
+                    .filter(|c| { !timed_out.iter().any(|t| t.name == c.name && t.url == c.url) })
+                    .collect::<Vec<_>>());
+                Ok(("ci.timed_out", payload))
+            }
         }
         // The forge refused the read (401/403): reported, not retried with
         // another credential.
@@ -668,31 +692,34 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// the head, the stage only records the position and announces
 /// `merge.train.queued`, making no git, forge or merge call.
 ///
-/// The stage also runs on `ci.passed` and `ci.failed` (routed to the
-/// merge-train lane). A `ci.passed` for the head's recorded SHA merges the
-/// head through `Forge::merge_pr` with `[merge] method`, removes it from the
-/// queue, closes its linked issue when its ticket is `GH-<n>` with `<n>` a
-/// positive integer (any other ticket makes no forge call; a failed close
-/// is recorded in `state/merge-train/close-failed/<number>.json` and never
-/// undoes the merge or stops the queue), runs the optional `[deploy]` hook
-/// in the `[repo]` checkout (its scrubbed output is recorded in
+/// The stage also runs on `ci.passed`, `ci.failed` and `ci.timed_out`
+/// (routed to the merge-train lane). A `ci.passed` for the head's recorded
+/// SHA merges the head through `Forge::merge_pr` with `[merge] method`,
+/// removes it from the queue, closes its linked issue when its ticket is
+/// `GH-<n>` with `<n>` a positive integer (any other ticket makes no forge
+/// call; a failed close is recorded in
+/// `state/merge-train/close-failed/<number>.json` and never undoes the
+/// merge or stops the queue), runs the optional `[deploy]` hook in the
+/// `[repo]` checkout (its scrubbed output is recorded in
 /// `state/merge-train/deploy/<number>.json` and announced as `deploy.done`
 /// or `deploy.failed` to the inbox directly, leaving the announced result
-/// unchanged) and announces `pr.merged`; a `ci.failed` for the head drops
-/// it. A `ci.passed` or `ci.failed` for another pull request or another SHA
-/// changes nothing and announces `merge.train.queued` for the head
-/// (`merge.train.idle` when the queue is empty).
+/// unchanged) and announces `pr.merged`; a `ci.failed` or a `ci.timed_out`
+/// for the head drops it, the `failed.json` reason naming the failing or
+/// the timed-out checks. A `ci.passed`, a `ci.failed` or a `ci.timed_out`
+/// for another pull request or another SHA changes nothing and announces
+/// `merge.train.queued` for the head (`merge.train.idle` when the queue is
+/// empty).
 ///
 /// After a head is merged or dropped the stage prepares the new head in the
 /// same run and announces its `ci.requested`, so the queue keeps moving
 /// without another approval; when nothing is left it announces the outcome
 /// of the head that just finished (`pr.merged` or `merge.train.failed`). A
 /// rebase or merge conflict (aborted, worktree left clean), a `ci.failed`
-/// for the head, or a refused or otherwise failed merge drops the head,
-/// records it in `state/merge-train/failed.json` with its `reason`, and
-/// announces `merge.train.failed` (`refused: true` for a refusal) — unless
-/// a next head was prepared, in which case that head's `ci.requested` is
-/// announced and the failure is kept in `failed.json`. A refusal is not
+/// or a `ci.timed_out` for the head, or a refused or otherwise failed merge
+/// drops the head, records it in `state/merge-train/failed.json` with its
+/// `reason`, and announces `merge.train.failed` (`refused: true` for a
+/// refusal) — unless a next head was prepared, in which case that head's
+/// `ci.requested` is announced and the failure is kept in `failed.json`. A refusal is not
 /// retried with another credential and the token is never logged. The
 /// deploy hook runs only after a successful merge: a failed or timed-out
 /// hook never undoes the merge or stops the queue, and a dropped head never
@@ -757,7 +784,7 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                 Err((reason, refused)) => drop_and_advance(cfg, head, reason, refused),
             }
         }
-        "ci.passed" | "ci.failed" => {
+        "ci.passed" | "ci.failed" | "ci.timed_out" => {
             let queue = train_queue(cfg)?;
             let Some(head) = queue.first().cloned() else {
                 // The queue is empty: nothing to act on.
@@ -811,8 +838,14 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                     Err(e) => drop_and_advance(cfg, head, e.to_string(), false),
                 }
             } else {
-                // A `ci.failed` for the head: drop it.
-                drop_and_advance(cfg, head, ci_failure_reason(job), false)
+                // A `ci.failed` or a `ci.timed_out` for the head: drop it,
+                // the reason naming the failing or the timed-out checks.
+                let reason = if job.kind == "ci.timed_out" {
+                    ci_timed_out_reason(job)
+                } else {
+                    ci_failure_reason(job)
+                };
+                drop_and_advance(cfg, head, reason, false)
             }
         }
         other => Err(format!("`{other}` is not handled by the merge-train stage")),
@@ -848,6 +881,23 @@ fn ci_failure_reason(job: &Event) -> String {
         "ci failed".to_owned()
     } else {
         format!("ci failed: {}", names.join(", "))
+    }
+}
+
+/// A reason for a `ci.timed_out` drop, naming the timed-out checks when
+/// the event carries them.
+fn ci_timed_out_reason(job: &Event) -> String {
+    let Some(t) = job.payload.get("timed_out").and_then(|v| v.as_array()) else {
+        return "ci timed out".to_owned();
+    };
+    let names: Vec<&str> = t
+        .iter()
+        .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+        .collect();
+    if names.is_empty() {
+        "ci timed out".to_owned()
+    } else {
+        format!("ci timed out: {}", names.join(", "))
     }
 }
 

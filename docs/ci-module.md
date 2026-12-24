@@ -7,9 +7,10 @@ timers (RULES.md §1). It reads the forge, not the ticket's worktree, and
 changes nothing: no commit, no edit, no state of its own.
 
 ```text
-pr.opened      ─▶ ci ─▶ ci.pending   ─▶ (re-read on the next event)
-pr.updated     ├▶ ci.passed    ─▶ operator / merge
-ci.requested   └▶ ci.failed    ─▶ operator (failing checks, or a refused read)
+pr.opened      ─▶ ci ─▶ ci.pending    ─▶ (re-read on the next event)
+pr.updated     ├▶ ci.passed     ─▶ operator / merge
+ci.requested   ├▶ ci.timed_out  ─▶ operator (the timed-out checks)
+               └▶ ci.failed     ─▶ operator (failing checks, or a refused read)
 ```
 
 Which events go where is up to the routes. A typical setup watches the pull
@@ -61,6 +62,16 @@ commit statuses and the check runs of that SHA into one result:
 | `Failed` | a commit status is `error`/`failure`, or a check run concluded `failure`, `cancelled`, `timed_out`, `action_required` or `startup_failure` |
 | `Passed` | there are checks and none is pending or failing |
 
+When the fold is `Failed`, the stage also reads the checks through
+`Forge::ci_checks` (`crates/fabricate-core/src/forge.rs`) to tell a
+timed-out check run from the other failing checks. It reports one entry
+per commit status and per check run of the SHA — `name`, `url` and an
+outcome of `pending`, `passed`, `failed` or `timed_out` — reusing the same
+two `gh api` reads and the same parsing as `ci_status`: a check run that
+concluded `timed_out` is `timed_out`, and a commit status is never
+`timed_out`. A 401/403 is `ForgeError::Refused`, reported and not retried,
+as for `ci_status`.
+
 ## Events
 
 The stage announces exactly one event, and every one carries the `ticket`,
@@ -70,10 +81,15 @@ The stage announces exactly one event, and every one carries the `ticket`,
 |---|---|---|
 | `ci.pending` | the fold is `Pending` or `None` (nothing reported yet) | — |
 | `ci.passed` | the fold is `Passed` | — |
-| `ci.failed` | the fold is `Failed` | `failing`: the failing checks, each with `name` and `url` |
+| `ci.timed_out` | the fold is `Failed` and at least one check run concluded `timed_out` | `timed_out`: the timed-out checks, each with `name` and `url`; `failing`: the other failing checks, may be empty |
+| `ci.failed` | the fold is `Failed` with no timed-out check run | `failing`: the failing checks, each with `name` and `url` |
 | `ci.failed` | the forge refused the read (401/403) | `refused: true`, `reason` |
 
-A `timed_out` check run arrives as `ci.failed` with that check in `failing`.
+When the fold is `Failed` and at least one check run concluded `timed_out`,
+the stage announces `ci.timed_out` with `timed_out` (the timed-out checks,
+each with `name` and `url`) and `failing` (the other failing checks, which
+may be empty); only a `Failed` fold with no timed-out check run arrives as
+`ci.failed`.
 
 When the forge refuses the read — a 401/403, a missing or expired token, a
 lacking permission — the stage announces `ci.failed` with `refused: true` and

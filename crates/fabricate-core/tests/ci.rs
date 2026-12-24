@@ -170,6 +170,15 @@ case "$1 $2" in
 esac
 "#;
 
+/// A `timed_out` check run beside a failing commit status and a failing
+/// check run: the fold is `Failed` with a timed-out run.
+const TIMED_OUT_BESIDE_FAILURE: &str = r#"
+case "$1 $2" in
+  'api repos/o/n/commits/deadbeef/statuses') echo '[{"state":"failure","context":"ci/build","target_url":"https://ci.example.com/build/7"}]' ;;
+  'api repos/o/n/commits/deadbeef/check-runs') echo '{"total_count":2,"check_runs":[{"name":"CI / test","status":"completed","conclusion":"timed_out","html_url":"https://github.com/o/n/runs/7"},{"name":"CI / lint","status":"completed","conclusion":"failure","html_url":"https://github.com/o/n/runs/8"}]}' ;;
+esac
+"#;
+
 /// The forge refuses the read (HTTP 403) and the fake `gh` exits 1.
 const REFUSED: &str = r#"
 echo 'HTTP 403: Resource not accessible by personal access token' >&2; exit 1
@@ -249,14 +258,72 @@ fn a_timed_out_conclusion_announces_ci_failed_with_the_check() {
     let r = rig(TIMED_OUT, true);
     let reports = r.pr_opened();
     assert_eq!(reports.len(), 1, "{reports:?}");
-    assert_eq!(reports[0].result, "ci.failed");
+    assert_eq!(reports[0].result, "ci.timed_out");
     let d = &reports[0].detail;
     assert_eq!(d["ticket"], "T-1");
     assert_eq!(d["number"], 7);
     assert_eq!(d["commit"], "deadbeef");
     assert_eq!(
-        d["failing"],
+        d["timed_out"],
         json!([{"name": "CI / test", "url": "https://github.com/o/n/runs/7"}])
+    );
+    assert_eq!(d["failing"], json!([]));
+}
+
+#[test]
+fn a_timed_out_conclusion_announces_ci_timed_out_with_the_check() {
+    let r = rig(TIMED_OUT, true);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.timed_out");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+    assert_eq!(
+        d["timed_out"],
+        json!([{"name": "CI / test", "url": "https://github.com/o/n/runs/7"}])
+    );
+    assert_eq!(d["failing"], json!([]));
+    // The inbox's history holds exactly one announced `ci.*` event of kind
+    // `ci.timed_out`.
+    let ci_events = r.ci_events();
+    assert_eq!(ci_events.len(), 1, "{ci_events:?}");
+    assert_eq!(ci_events[0].kind, "ci.timed_out");
+    // The gh log holds both `api` reads.
+    let log = r.gh_log();
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/statuses"),
+        "{log}"
+    );
+    assert!(
+        log.contains("api repos/o/n/commits/deadbeef/check-runs"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_timed_out_conclusion_beside_a_failure_announces_ci_timed_out_and_lists_the_other_in_failing() {
+    let r = rig(TIMED_OUT_BESIDE_FAILURE, true);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.timed_out");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+    // Only the timed-out run is in `timed_out`; the other failing checks
+    // (the failing status and the failing run) are in `failing`.
+    assert_eq!(
+        d["timed_out"],
+        json!([{"name": "CI / test", "url": "https://github.com/o/n/runs/7"}])
+    );
+    assert_eq!(
+        d["failing"],
+        json!([
+            {"name": "ci/build", "url": "https://ci.example.com/build/7"},
+            {"name": "CI / lint", "url": "https://github.com/o/n/runs/8"},
+        ])
     );
 }
 

@@ -129,8 +129,8 @@ that cannot close issues keep the trait's default, which reports
 A lane with `stage = "merge-train"` keeps a serialised queue of approved
 pull requests and advances them one at a time, in queue order. It is reached
 by the `pm.approved` route (a recorded Plant Manager approval) and by the
-`ci.passed` and `ci.failed` routes (a CI result for a queued pull request),
-and runs in a worker, like the `ci` stage.
+`ci.passed`, `ci.failed` and `ci.timed_out` routes (a CI result for a
+queued pull request), and runs in a worker, like the `ci` stage.
 
 ```toml
 [[lanes]]
@@ -146,6 +146,9 @@ kind = "ci.passed"
 lane = "merge-train"
 [[routes]]
 kind = "ci.failed"
+lane = "merge-train"
+[[routes]]
+kind = "ci.timed_out"
 lane = "merge-train"
 ```
 
@@ -165,14 +168,17 @@ a `git push --force-with-lease` of the branch. It records the new head SHA
 (`git rev-parse HEAD`) on the queue entry and announces `ci.requested` with
 `ticket`, `number` and `commit` (the new head SHA), with no merge call yet.
 
-The stage also runs on `ci.passed` and `ci.failed`. A `ci.passed` whose
-`number` is the head's and whose `commit` is the head's recorded SHA merges
-the head through `Forge::merge_pr` with `[merge] method`, removes it from the
-queue and announces `pr.merged` with `ticket`, `number` and `commit`. A
-`ci.failed` for the head drops it. A `ci.passed` or `ci.failed` for another
-pull request or another SHA changes nothing and announces
-`merge.train.queued` for the head (`merge.train.idle` when the queue is
-empty). A `ci.pending` is not routed to the lane and is not acted on.
+The stage also runs on `ci.passed`, `ci.failed` and `ci.timed_out`. A
+`ci.passed` whose `number` is the head's and whose `commit` is the head's
+recorded SHA merges the head through `Forge::merge_pr` with `[merge]
+method`, removes it from the queue and announces `pr.merged` with `ticket`,
+`number` and `commit`. A `ci.failed` or a `ci.timed_out` for the head drops
+it, like a `ci.failed` — the `failed.json` reason names the failing or the
+timed-out checks (`ci failed: <names>`, `ci timed out: <names>`). A
+`ci.passed`, a `ci.failed` or a `ci.timed_out` for another pull request or
+another SHA changes nothing and announces `merge.train.queued` for the head
+(`merge.train.idle` when the queue is empty). A `ci.pending` is not routed
+to the lane and is not acted on.
 
 Right after a head is merged and removed from the queue — before the
 `[deploy]` hook runs — the stage closes the head's linked issue when its
@@ -194,9 +200,9 @@ nothing is left it announces the outcome of the head that just finished
 (`pr.merged` or `merge.train.failed`).
 
 A rebase or merge conflict (the update is aborted and the worktree left
-clean), a `ci.failed` for the head, or a refused (401/403) or otherwise
-failed merge **drops** the head from the queue and records it in
-`state/merge-train/failed.json` with its `reason`, announcing
+clean), a `ci.failed` or a `ci.timed_out` for the head, or a refused
+(401/403) or otherwise failed merge **drops** the head from the queue and
+records it in `state/merge-train/failed.json` with its `reason`, announcing
 `merge.train.failed` with `ticket`, `number` and `reason` (`refused: true`
 for a refusal) — unless a next head was prepared, in which case that head's
 `ci.requested` is announced and the failure is kept in `failed.json`. A
@@ -276,7 +282,7 @@ timeout_secs = 600                  # seconds the hook may run before it is kill
 | `merge.train.idle` | a `ci.*` result arrived for an empty queue | `ticket`, `number`, `commit` |
 | `ci.requested` | the head was prepared onto the latest base and pushed | `ticket`, `number`, `commit` (the new head SHA) |
 | `pr.merged` | the head was merged on a `ci.passed` for its recorded SHA | `ticket`, `number`, `commit` |
-| `merge.train.failed` | the head was dropped (conflict, `ci.failed`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
+| `merge.train.failed` | the head was dropped (conflict, `ci.failed`, `ci.timed_out`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
 | `deploy.done` | the `[deploy]` hook ran after a merge and exited 0 (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` |
 | `deploy.failed` | the hook exited non-zero, timed out, or could not start (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `reason`, `output` (scrubbed) |
 
