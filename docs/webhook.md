@@ -131,6 +131,41 @@ job, i.e. a delivery with a new id; a repeated id is still dropped by the
 webhook. Other `forge.issue.*` kinds (`reopened`, `closed`,
 `labeled`) are simply not routed to it. No timers, no polling.
 
+## The backlog feed
+
+`fabricate.toml` takes an optional `[backlog]` section; without it the
+defaults apply, and the feed is off by default.
+
+```toml
+[backlog]
+enabled = false   # default; the feeder is off unless turned on
+label   = "ready" # optional; only open issues carrying it are candidates,
+                  # none means every open issue
+order   = "oldest" # default; `newest` or `milestone`
+```
+
+- `enabled` (bool, default `false`): the feeder is off unless turned on.
+- `label` (optional string, default none): only open issues carrying the
+  label are candidates; without one, every open issue is.
+- `order` (default `oldest`): `oldest` lists the lowest created time
+  first, `newest` the highest created time first, and `milestone` puts
+  issues with a milestone first, by milestone due date, issues without a
+  due date after those with one, then issues without a milestone, ties by
+  oldest first. An unknown `order` value, or an unknown key in
+  `[backlog]`, is a config parse error.
+
+The feed reads its candidates through `Forge::list_issues(repo, label)`,
+a read-only trait method whose default reports `Unsupported` for forges
+that cannot list issues. The GitHub adapter implements it with one
+read-only call, `gh issue list --repo <owner>/<name> --state open
+--limit 1000 --json number,title,labels,createdAt,milestone`, plus
+`--label <label>` when a label is set; `gh issue list` lists issues only,
+never pull requests. A 401/403 is a refusal, any other `gh` failure or
+unreadable JSON is a failure, and the token is never printed.
+
+Nothing reads `[backlog]` yet: no stage, event or route. The feeder stage
+comes in the next slice of #24 (RULES.md §1, §5).
+
 ## Exposure
 
 The listener is plain HTTP and refuses any listen address that is not

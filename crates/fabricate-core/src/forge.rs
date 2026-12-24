@@ -60,6 +60,22 @@ pub struct Issue {
     pub labels: Vec<String>,
 }
 
+/// An open issue as listed from the forge, for the backlog feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedIssue {
+    pub number: u64,
+    pub title: String,
+    /// Label names; `gh` prints labels as `[{"name":...}]`.
+    pub labels: Vec<String>,
+    /// GitHub's `createdAt` (ISO 8601, so string order is time order).
+    pub created_at: String,
+    /// The milestone's title; `None` when the issue has no milestone.
+    pub milestone: Option<String>,
+    /// The milestone's `dueOn`; `None` when the issue has no milestone or
+    /// the milestone has no due date.
+    pub milestone_due: Option<String>,
+}
+
 /// A failing CI check, with where to look at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiCheck {
@@ -132,6 +148,18 @@ pub trait Forge {
     fn issue(&self, _repo: &RepoRef, _number: u64) -> Result<Issue, ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot read issues".into(),
+        ))
+    }
+    /// The open issues of `repo`, only those carrying `label` when one is
+    /// given. Forges that cannot list issues keep the default, which
+    /// reports it.
+    fn list_issues(
+        &self,
+        _repo: &RepoRef,
+        _label: Option<&str>,
+    ) -> Result<Vec<ListedIssue>, ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot list issues".into(),
         ))
     }
     /// Comment `body` on issue or pull request `number` in `repo`. Forges
@@ -367,6 +395,44 @@ impl Forge for GithubCli {
         })
     }
 
+    fn list_issues(
+        &self,
+        repo: &RepoRef,
+        label: Option<&str>,
+    ) -> Result<Vec<ListedIssue>, ForgeError> {
+        // `gh issue list` lists issues only, never pull requests.
+        let s = slug(repo);
+        let mut args: Vec<&str> = vec![
+            "issue",
+            "list",
+            "--repo",
+            &s,
+            "--state",
+            "open",
+            "--limit",
+            "1000",
+            "--json",
+            "number,title,labels,createdAt,milestone",
+        ];
+        if let Some(l) = label {
+            args.push("--label");
+            args.push(l);
+        }
+        let out = self.run(&args)?;
+        let v: Vec<ListedIssueView> = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh issue list` output: {e}")))?;
+        Ok(v.into_iter()
+            .map(|v| ListedIssue {
+                number: v.number,
+                title: v.title,
+                labels: v.labels.into_iter().map(|l| l.name).collect(),
+                created_at: v.created_at,
+                milestone: v.milestone.as_ref().map(|m| m.title.clone()),
+                milestone_due: v.milestone.as_ref().and_then(|m| m.due_on.clone()),
+            })
+            .collect())
+    }
+
     fn comment(&self, repo: &RepoRef, number: u64, body: &str) -> Result<(), ForgeError> {
         // `gh issue comment` takes a pull request number as well.
         self.run(&[
@@ -506,6 +572,34 @@ struct IssueView {
 #[derive(Deserialize)]
 struct Label {
     name: String,
+}
+
+/// The shape of `gh issue list --json number,title,labels,createdAt,milestone`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedIssueView {
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    labels: Vec<Label>,
+    #[serde(default)]
+    created_at: String,
+    /// `null` when the issue has no milestone.
+    #[serde(default)]
+    milestone: Option<MilestoneView>,
+}
+
+/// The milestone of a listed issue.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MilestoneView {
+    #[serde(default)]
+    title: String,
+    /// `null` when the milestone has no due date.
+    #[serde(default)]
+    due_on: Option<String>,
 }
 
 /// The shape of `gh api repos/{o}/{n}/commits/{sha}/statuses`.
