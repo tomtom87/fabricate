@@ -69,7 +69,13 @@ Fabricate's desktop app is a **Tauri v2** shell over the existing Rust core
   section of `gui_project_status`.
 - **Review & Gates:** queue of tickets awaiting Plant Manager review or held
   at a gate; briefing viewer with shareable redaction toggle; Approve / Revise
-  / Respec and Pass / Fail actions with notes.
+  / Respec and Pass / Fail actions with notes. Read-only CI results: each
+  queue row shows a CI badge and the detail shows the selected ticket's CI
+  line under the heading, both from the `ci` section of `gui_project_status`
+  (one entry per open ticket with a CI result) — `CI passed`, `CI pending`,
+  `CI failed` or `CI timed out`, with the missing, failing and timed-out
+  check names and the refusal reason when any; a ticket without a result
+  shows *No CI result recorded.*
 - **Code Graph:** interactive SVG layered dependency graph with Crates &
   packages / Modules toggle and language badges across Rust, Python,
   JavaScript/TypeScript, and Go.

@@ -147,6 +147,14 @@ The section is read-only: it takes no lock, writes nothing, emits no new
 event and adds no config key, and it uses no timers, no polling and no
 sleeps (RULES.md §1).
 
+The desktop app's Review & Gates view shows the same result read-only
+([gui.md](gui.md)): each review-queue row carries a CI badge and the
+selected ticket's detail shows a CI line under the heading, both built by
+the `ciModel` helper (`apps/desktop/ui/lib.js`) from this section — `CI
+passed`, `CI pending`, `CI failed` or `CI timed out`, with the missing,
+failing and timed-out check names and the refusal reason when any, and
+*No CI result recorded.* for a ticket without a result.
+
 The Plant Manager shows the same result for the ticket it reviews
 ([plant-manager.md](plant-manager.md)): the packet carries a top-level
 `ci` key, the ticket's latest `ci.*` event in the inbox history as this

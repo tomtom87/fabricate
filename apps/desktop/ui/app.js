@@ -6,6 +6,7 @@ import {
   projectBadge,
   floorModel,
   reviewQueue,
+  ciModel,
   mergeTrainModel,
   graphModel,
   diffPreview,
@@ -924,6 +925,17 @@ function preserveReviewNote() {
   }
 }
 
+/** The CI badge class for a ciModel tone (a plain "badge" for "none"). */
+function ciBadgeClass(tone) {
+  return tone === "ok"
+    ? "badge tone-ok"
+    : tone === "warn"
+      ? "badge tone-warn"
+      : tone === "bad"
+        ? "badge tone-bad"
+        : "badge";
+}
+
 function renderReview() {
   const main = document.getElementById("main");
   main.replaceChildren();
@@ -960,6 +972,8 @@ function renderReview() {
     if (item.issueUrl) row.append(extLink(item.issueUrl, item.ticket));
     else row.append(el("span", { class: "review-ticket" }, item.ticket));
     row.append(el("span", { class: "review-text" }, item.text.slice(item.ticket.length)));
+    const ci = ciModel(state.status, item.ticket);
+    row.append(el("span", { class: ciBadgeClass(ci.tone) }, ci.text));
     row.addEventListener("click", () => selectReview(item));
     row.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -999,9 +1013,12 @@ function renderReviewDetail() {
   }
 
   const ticketEl = r.issueUrl ? extLink(r.issueUrl, r.ticket) : r.ticket;
+  const ci = ciModel(state.status, r.ticket);
+  const ciLine = el("p", { class: ciBadgeClass(ci.tone) }, ci.text);
 
   if (r.kind === "pm") {
     wrap.append(el("h3", {}, "Briefing — ", ticketEl));
+    wrap.append(ciLine);
     let briefText;
     if (!r.loaded) briefText = "Loading briefing…";
     else if (r.brief && typeof r.brief.briefing === "string")
@@ -1044,6 +1061,7 @@ function renderReviewDetail() {
     if (r.result) wrap.append(el("div", { class: "result" }, resultText("pm", r.result)));
   } else {
     wrap.append(el("h3", {}, "Gate — ", ticketEl));
+    wrap.append(ciLine);
     wrap.append(
       el(
         "label",
