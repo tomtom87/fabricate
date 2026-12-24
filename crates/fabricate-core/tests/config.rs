@@ -185,3 +185,39 @@ fn merge_rejects_an_unknown_method() {
         other => panic!("expected Parse, got {other:?}"),
     }
 }
+
+#[test]
+fn deploy_parses_command_and_timeout_secs() {
+    let s = format!(
+        "{SAMPLE}\n[deploy]\ncommand = [\"./scripts/deploy.sh\", \"--env\", \"prod\"]\ntimeout_secs = 30\n"
+    );
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(
+        cfg.deploy.command,
+        vec!["./scripts/deploy.sh", "--env", "prod"]
+    );
+    assert_eq!(cfg.deploy.timeout_secs, Some(30));
+    assert_eq!(cfg.deploy.timeout_secs(), 30);
+}
+
+#[test]
+fn deploy_defaults_to_an_empty_command_and_600_second_timeout() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(cfg.deploy.command.is_empty());
+    assert_eq!(cfg.deploy.timeout_secs, None);
+    assert_eq!(cfg.deploy.timeout_secs(), 600);
+}
+
+#[test]
+fn deploy_rejects_a_zero_timeout_and_unknown_keys() {
+    let zero = format!("{SAMPLE}\n[deploy]\ncommand = [\"x\"]\ntimeout_secs = 0\n");
+    assert!(matches!(
+        Config::from_toml_str(&zero),
+        Err(ConfigError::ZeroDeployTimeout)
+    ));
+    let unknown = format!("{SAMPLE}\n[deploy]\ntimeout_typo = 30\n");
+    assert!(matches!(
+        Config::from_toml_str(&unknown),
+        Err(ConfigError::Parse(_))
+    ));
+}

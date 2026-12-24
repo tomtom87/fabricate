@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -671,10 +671,14 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// The stage also runs on `ci.passed` and `ci.failed` (routed to the
 /// merge-train lane). A `ci.passed` for the head's recorded SHA merges the
 /// head through `Forge::merge_pr` with `[merge] method`, removes it from the
-/// queue and announces `pr.merged`; a `ci.failed` for the head drops it. A
-/// `ci.passed` or `ci.failed` for another pull request or another SHA
-/// changes nothing and announces `merge.train.queued` for the head
-/// (`merge.train.idle` when the queue is empty).
+/// queue, runs the optional `[deploy]` hook in the `[repo]` checkout (its
+/// scrubbed output is recorded in `state/merge-train/deploy/<number>.json`
+/// and announced as `deploy.done` or `deploy.failed` to the inbox directly,
+/// leaving the announced result unchanged) and announces `pr.merged`; a
+/// `ci.failed` for the head drops it. A `ci.passed` or `ci.failed` for
+/// another pull request or another SHA changes nothing and announces
+/// `merge.train.queued` for the head (`merge.train.idle` when the queue is
+/// empty).
 ///
 /// After a head is merged or dropped the stage prepares the new head in the
 /// same run and announces its `ci.requested`, so the queue keeps moving
@@ -686,7 +690,10 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// announces `merge.train.failed` (`refused: true` for a refusal) — unless
 /// a next head was prepared, in which case that head's `ci.requested` is
 /// announced and the failure is kept in `failed.json`. A refusal is not
-/// retried with another credential and the token is never logged.
+/// retried with another credential and the token is never logged. The
+/// deploy hook runs only after a successful merge: a failed or timed-out
+/// hook never undoes the merge or stops the queue, and a dropped head never
+/// runs it.
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     let ticket = job
         .payload
@@ -774,6 +781,11 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                         let mut q = queue;
                         q.remove(0);
                         save_train_queue(cfg, &q)?;
+                        // The head is merged and out of the queue: run the
+                        // `[deploy]` hook, if one is configured, before the
+                        // train advances. A failed or timed-out hook never
+                        // undoes the merge or stops the train.
+                        run_deploy_hook(cfg, &head)?;
                         advance(
                             cfg,
                             HeadOutcome::Merged {
@@ -1025,4 +1037,239 @@ fn record_failed(
         refused,
     });
     write_json_atomic(&path, &failed).map_err(|e| e.to_string())
+}
+
+/// A deploy hook run, kept in `state/merge-train/deploy/<number>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeployRecord {
+    ticket: String,
+    number: u64,
+    /// The head commit, when the approval named one.
+    commit: Option<String>,
+    /// Whether the hook exited 0.
+    ok: bool,
+    /// The hook's exit code; `null` when the command could not start or
+    /// timed out.
+    exit_code: Option<u32>,
+    /// Whether the hook was killed for running past `[deploy] timeout_secs`.
+    timed_out: bool,
+    /// The hook's stdout and stderr, scrubbed of every secret, at most the
+    /// last 3 KB.
+    output: String,
+}
+
+/// A deploy hook run: `<state_root>/state/merge-train/deploy/<number>.json`.
+fn deploy_record_path(cfg: &Config, number: u64) -> PathBuf {
+    cfg.factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("deploy")
+        .join(format!("{number}.json"))
+}
+
+/// The `[deploy]` hook's outcome for one run.
+enum DeployOutcome {
+    /// The hook ran and exited 0.
+    Done { exit_code: u32, output: String },
+    /// The hook ran and exited non-zero.
+    Failed { exit_code: u32, output: String },
+    /// The hook was killed for running past `[deploy] timeout_secs`.
+    TimedOut { output: String },
+    /// The hook could not start.
+    CannotStart { reason: String },
+}
+
+/// Run the `[deploy]` hook for the merged `head`, when one is configured:
+/// an empty `command` runs nothing, records nothing and announces nothing.
+/// Otherwise `command[0]` runs with `command[1..]` as its arguments — as
+/// argv, never through a shell, so an argument containing shell syntax is
+/// passed through literally — in the `[repo]` checkout, and is killed after
+/// `[deploy] timeout_secs`. The combined stdout and stderr, at most the
+/// last 3 KB, is scrubbed of every `[secrets.*]` value (the `[merge] token`
+/// names one of them, so it is included) and recorded in
+/// `state/merge-train/deploy/<number>.json`; `deploy.done` (exit 0) or
+/// `deploy.failed` (a non-zero exit, a timeout, or a command that could not
+/// start, with `reason` `exit <code>`, `timed_out` or `cannot start: ...`
+/// and the scrubbed `output`) is written to the inbox directly with
+/// `ticket`, `number` and `commit`. A failed or timed-out hook never undoes
+/// the merge or stops the train.
+fn run_deploy_hook(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
+    if cfg.deploy.command.is_empty() {
+        return Ok(());
+    }
+    let outcome = match cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()) {
+        None => DeployOutcome::CannotStart {
+            reason: "no `repo.checkout` is configured to run the deploy hook in".to_owned(),
+        },
+        Some(checkout) => run_deploy_process(cfg, checkout),
+    };
+    let (ok, exit_code, timed_out, kind, reason) = match &outcome {
+        DeployOutcome::Done { exit_code, .. } => {
+            (true, Some(*exit_code), false, "deploy.done", None)
+        }
+        DeployOutcome::Failed { exit_code, .. } => (
+            false,
+            Some(*exit_code),
+            false,
+            "deploy.failed",
+            Some(format!("exit {exit_code}")),
+        ),
+        DeployOutcome::TimedOut { .. } => (
+            false,
+            None,
+            true,
+            "deploy.failed",
+            Some("timed_out".to_owned()),
+        ),
+        DeployOutcome::CannotStart { reason } => (
+            false,
+            None,
+            false,
+            "deploy.failed",
+            Some(format!("cannot start: {reason}")),
+        ),
+    };
+    let raw = match &outcome {
+        DeployOutcome::Done { output, .. }
+        | DeployOutcome::Failed { output, .. }
+        | DeployOutcome::TimedOut { output, .. } => output.as_str(),
+        DeployOutcome::CannotStart { .. } => "",
+    };
+    let scrubbed = scrub_secrets(cfg, raw);
+    let output = tail_3kb(&scrubbed).to_owned();
+    let record = DeployRecord {
+        ticket: head.ticket.clone(),
+        number: head.number,
+        commit: head.commit.clone(),
+        ok,
+        exit_code,
+        timed_out,
+        output: output.clone(),
+    };
+    let path = deploy_record_path(cfg, head.number);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, &record).map_err(|e| e.to_string())?;
+    let mut payload = json!({
+        "ticket": &head.ticket,
+        "number": head.number,
+        "commit": head.commit.as_ref(),
+    });
+    if let Some(reason) = &reason {
+        payload["reason"] = json!(reason);
+    }
+    if kind == "deploy.failed" {
+        payload["output"] = json!(output);
+    }
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let ev = Event::new(kind, "worker", payload).map_err(|e| e.to_string())?;
+    inbox.emit(&ev).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Spawn the hook in the checkout with its watchdog, wait for it, and
+/// classify its outcome.
+fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
+    let command = &cfg.deploy.command;
+    let mut spawn = Command::new(&command[0]);
+    spawn
+        .args(&command[1..])
+        .current_dir(checkout)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = match spawn.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return DeployOutcome::CannotStart {
+                reason: e.to_string(),
+            }
+        }
+    };
+    // The watchdog: a separate process that kills the hook after `[deploy]
+    // timeout_secs`. The timeout lives in that process, so the factory
+    // keeps no timer (RULES.md §1).
+    let watchdog = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "sleep {}; kill -s KILL {} 2>/dev/null",
+            cfg.deploy.timeout_secs(),
+            child.id()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    let waited = child.wait_with_output();
+    // The hook is done; stop the watchdog so it leaves no sleep behind.
+    if let Some(w) = &watchdog {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", &w.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let out = match waited {
+        Ok(out) => out,
+        Err(e) => {
+            return DeployOutcome::CannotStart {
+                reason: e.to_string(),
+            }
+        }
+    };
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match out.status.code() {
+        Some(code) if code == 0 => DeployOutcome::Done {
+            exit_code: code as u32,
+            output,
+        },
+        Some(code) => DeployOutcome::Failed {
+            exit_code: code as u32,
+            output,
+        },
+        // Killed by a signal: the watchdog's kill.
+        None => DeployOutcome::TimedOut { output },
+    }
+}
+
+/// `output` with every `[secrets.*]` value (the `[merge] token` names one
+/// of them, so it is included) replaced by `[redacted]`, longest value
+/// first. A secret that cannot be resolved is left alone: its value is not
+/// known, so it cannot be scrubbed.
+fn scrub_secrets(cfg: &Config, output: &str) -> String {
+    let mut values: Vec<String> = cfg
+        .secrets
+        .values()
+        .filter_map(|r| r.resolve().ok())
+        .map(|s| s.expose().to_owned())
+        .collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = output.to_owned();
+    for v in &values {
+        if !v.is_empty() {
+            out = out.replace(v, "[redacted]");
+        }
+    }
+    out
+}
+
+/// At most the last 3 KB of `s` (3000 bytes, backing to a char boundary).
+fn tail_3kb(s: &str) -> &str {
+    const LIMIT: usize = 3000;
+    if s.len() <= LIMIT {
+        return s;
+    }
+    let mut start = s.len() - LIMIT;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }

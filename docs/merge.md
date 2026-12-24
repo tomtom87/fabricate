@@ -186,6 +186,45 @@ The queue is kept in `state/merge-train/queue.json` under the factory state
 root, and the dropped heads in `state/merge-train/failed.json`, both written
 by atomic rename in queue order.
 
+### The deploy hook
+
+When `[deploy] command` is non-empty, the train runs the hook after it
+merges a head through `Forge::merge_pr` and removes it from the queue,
+before the next head is prepared:
+
+```toml
+[deploy]
+command = ["./scripts/deploy.sh"]   # the hook and its arguments, as argv (default: empty — no hook)
+timeout_secs = 600                  # seconds the hook may run before it is killed (default 600; 0 is refused)
+```
+
+- **Runs in the checkout, as argv.** `command[0]` runs with `command[1..]`
+  as its arguments in the `[repo]` checkout — as argv, never through a
+  shell, so an argument containing shell syntax such as `;` or `$` is
+  passed through literally.
+- **Killed after `timeout_secs`.** A separate watchdog process kills the
+  hook when it runs longer; the factory itself keeps no timer
+  (RULES.md §1).
+- **The output is scrubbed.** The hook's stdout and stderr are combined,
+  and the resolved value of every `[secrets.*]` entry (the `[merge] token`
+  names one of them, so it is included) is replaced by `[redacted]` before
+  anything is recorded or emitted; at most the last 3 KB is kept.
+- **Recorded and announced.** The run is recorded in
+  `state/merge-train/deploy/<number>.json` (`ticket`, `number`, `commit`,
+  `ok`, `exit_code` — `null` when the command could not start or timed
+  out — `timed_out`, and the scrubbed `output`), and `deploy.done` (exit
+  0) or `deploy.failed` (a non-zero exit, a timeout, or a command that
+  could not start, with `reason` `exit <code>`, `timed_out` or
+  `cannot start: ...` and the scrubbed `output`) is written to the inbox
+  directly with `ticket`, `number` and `commit`. The events are unrouted
+  in this slice, and the stage's announced result (`pr.merged`, or the
+  next head's `ci.requested`) is left unchanged.
+- **Never undoes the merge.** A failed or timed-out deploy does not undo
+  the merge and does not stop the queue: the train advances as before. A
+  dropped head (a conflict, `ci.failed`, a refused or failed merge) never
+  runs the hook. With no `[deploy]` section or an empty `command`, nothing
+  runs, no record is written and no `deploy.*` event is emitted.
+
 | Event | When | Payload |
 |---|---|---|
 | `merge.train.queued` | an approved pull request entered the queue (or was already there), or a `ci.*` result did not act on the head | `ticket`, `number`, `position` |
@@ -193,14 +232,15 @@ by atomic rename in queue order.
 | `ci.requested` | the head was prepared onto the latest base and pushed | `ticket`, `number`, `commit` (the new head SHA) |
 | `pr.merged` | the head was merged on a `ci.passed` for its recorded SHA | `ticket`, `number`, `commit` |
 | `merge.train.failed` | the head was dropped (conflict, `ci.failed`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
+| `deploy.done` | the `[deploy]` hook ran after a merge and exited 0 (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` |
+| `deploy.failed` | the hook exited non-zero, timed out, or could not start (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `reason`, `output` (scrubbed) |
 
 The stage is event-driven only: no timers, no polling, no sleeps.
 
 ## Not built yet
 
-- **The rest of the merge-train module**: closing the issue and running a
-  deploy hook after the merge. Those are later slices of the merge-train
-  module.
+- **The rest of the merge-train module**: closing the issue. A later slice
+  of the merge-train module.
 - **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.

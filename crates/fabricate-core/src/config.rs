@@ -26,6 +26,8 @@ pub enum ConfigError {
     UnknownLane { route: String, lane: String },
     #[error("`{field}` names secret `{name}`, which is not declared under [secrets]")]
     UnknownSecret { field: String, name: String },
+    #[error("`[deploy] timeout_secs` must be at least 1")]
+    ZeroDeployTimeout,
     #[error("{0}")]
     Plugin(String),
 }
@@ -68,6 +70,8 @@ pub struct Config {
     pub merge: MergeConfig,
     #[serde(default)]
     pub ci: CiConfig,
+    #[serde(default)]
+    pub deploy: DeployConfig,
     #[serde(default)]
     pub readiness: ReadinessConfig,
     #[serde(default)]
@@ -275,7 +279,9 @@ pub enum Stage {
     /// `pm.approved` -> queue the approved pull request in
     /// `state/merge-train/queue.json` and merge the head of the queue when
     /// `[merge] auto_merge` is on -> `merge.train.queued`, `pr.merged` or
-    /// `merge.train.failed`.
+    /// `merge.train.failed`. After a merge, the optional `[deploy]` hook
+    /// runs in the checkout -> `deploy.done` or `deploy.failed` (written
+    /// to the inbox directly, before the train advances).
     MergeTrain,
 }
 
@@ -451,13 +457,14 @@ impl Config {
             abs(t);
         }
         self.tools.resolve(base);
-        // A reviewer, coder, planner or plan writer given as a relative
-        // path (not a bare name on PATH).
+        // A reviewer, coder, planner, plan writer or deploy hook given as a
+        // relative path (not a bare name on PATH).
         for cmd in [
             self.grill.reviewer.first_mut(),
             self.coder.command.first_mut(),
             self.planner.command.first_mut(),
             self.plan_writer.command.first_mut(),
+            self.deploy.command.first_mut(),
         ]
         .into_iter()
         .flatten()
@@ -493,6 +500,9 @@ impl Config {
                     name: name.clone(),
                 });
             }
+        }
+        if self.deploy.timeout_secs == Some(0) {
+            return Err(ConfigError::ZeroDeployTimeout);
         }
         crate::plugins::validate_plugins(&self.plugins).map_err(ConfigError::Plugin)?;
         Ok(())
@@ -660,6 +670,30 @@ impl MergeConfig {
 pub struct CiConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// The merge-train's post-merge deploy hook (docs/merge.md): an optional
+/// command the train runs in the `[repo]` checkout after it merges a head.
+/// Off by default: an empty `command` runs nothing, records nothing and
+/// announces no `deploy.*` event.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployConfig {
+    /// The hook command and its arguments, run as argv (never through a
+    /// shell). Empty (the default): no hook.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Seconds the hook may run before it is killed. Default 600; 0 is
+    /// refused.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl DeployConfig {
+    /// `[deploy] timeout_secs`: default 600.
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout_secs.unwrap_or(600)
+    }
 }
 
 /// The repo readiness gate (docs/readiness.md). Every command is a program
