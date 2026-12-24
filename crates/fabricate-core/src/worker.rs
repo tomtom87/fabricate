@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::atomic::write_json_atomic;
 use crate::config::{Config, MergeMethod, Stage};
 use crate::event::Event;
-use crate::forge::{forge_for, CiStatus, ForgeError, RepoRef};
+use crate::forge::{forge_for, CiStatus, Forge, ForgeError, RepoRef};
 use crate::inbox::Inbox;
 use crate::lanes::FinishStatus;
 use crate::procinfo::ProcessId;
@@ -671,14 +671,17 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// The stage also runs on `ci.passed` and `ci.failed` (routed to the
 /// merge-train lane). A `ci.passed` for the head's recorded SHA merges the
 /// head through `Forge::merge_pr` with `[merge] method`, removes it from the
-/// queue, runs the optional `[deploy]` hook in the `[repo]` checkout (its
-/// scrubbed output is recorded in `state/merge-train/deploy/<number>.json`
-/// and announced as `deploy.done` or `deploy.failed` to the inbox directly,
-/// leaving the announced result unchanged) and announces `pr.merged`; a
-/// `ci.failed` for the head drops it. A `ci.passed` or `ci.failed` for
-/// another pull request or another SHA changes nothing and announces
-/// `merge.train.queued` for the head (`merge.train.idle` when the queue is
-/// empty).
+/// queue, closes its linked issue when its ticket is `GH-<n>` with `<n>` a
+/// positive integer (any other ticket makes no forge call; a failed close
+/// is recorded in `state/merge-train/close-failed/<number>.json` and never
+/// undoes the merge or stops the queue), runs the optional `[deploy]` hook
+/// in the `[repo]` checkout (its scrubbed output is recorded in
+/// `state/merge-train/deploy/<number>.json` and announced as `deploy.done`
+/// or `deploy.failed` to the inbox directly, leaving the announced result
+/// unchanged) and announces `pr.merged`; a `ci.failed` for the head drops
+/// it. A `ci.passed` or `ci.failed` for another pull request or another SHA
+/// changes nothing and announces `merge.train.queued` for the head
+/// (`merge.train.idle` when the queue is empty).
 ///
 /// After a head is merged or dropped the stage prepares the new head in the
 /// same run and announces its `ci.requested`, so the queue keeps moving
@@ -693,7 +696,7 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// retried with another credential and the token is never logged. The
 /// deploy hook runs only after a successful merge: a failed or timed-out
 /// hook never undoes the merge or stops the queue, and a dropped head never
-/// runs it.
+/// runs it or closes an issue.
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     let ticket = job
         .payload
@@ -781,6 +784,12 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                         let mut q = queue;
                         q.remove(0);
                         save_train_queue(cfg, &q)?;
+                        // The head is merged and out of the queue: close
+                        // its linked issue, when the ticket names one,
+                        // before the `[deploy]` hook runs. A failed close
+                        // is recorded and never undoes the merge or stops
+                        // the train.
+                        close_head_issue(cfg, &*forge, &repo, &head)?;
                         // The head is merged and out of the queue: run the
                         // `[deploy]` hook, if one is configured, before the
                         // train advances. A failed or timed-out hook never
@@ -1037,6 +1046,85 @@ fn record_failed(
         refused,
     });
     write_json_atomic(&path, &failed).map_err(|e| e.to_string())
+}
+
+/// The issue number a `GH-<n>` ticket names, when `<n>` is a positive
+/// integer.
+fn gh_issue_number(ticket: &str) -> Option<u64> {
+    let n = ticket.strip_prefix("GH-")?.parse::<u64>().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// Close the merged `head`'s linked issue, when its ticket names one: a
+/// ticket `GH-<n>` with `<n>` a positive integer closes issue `n` through
+/// `forge.close_issue`; any other ticket makes no forge call. A successful
+/// close writes nothing. A failed close (refused, failed, or unsupported)
+/// is recorded in `state/merge-train/close-failed/<number>.json` with the
+/// scrubbed `reason`, and never undoes the merge or stops the train.
+fn close_head_issue(
+    cfg: &Config,
+    forge: &dyn Forge,
+    repo: &RepoRef,
+    head: &QueueEntry,
+) -> Result<(), String> {
+    let Some(issue) = gh_issue_number(&head.ticket) else {
+        return Ok(());
+    };
+    if let Err(e) = forge.close_issue(repo, issue) {
+        let reason = match &e {
+            ForgeError::Refused(m) | ForgeError::Failed(m) | ForgeError::Unsupported(m) => m,
+        };
+        record_close_failed(cfg, head, issue, reason)?;
+    }
+    Ok(())
+}
+
+/// A failed issue close, kept in
+/// `state/merge-train/close-failed/<number>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloseFailedRecord {
+    /// The merged head's ticket.
+    ticket: String,
+    /// The head's pull request number (the record's file name).
+    number: u64,
+    /// The issue the close tried to close.
+    issue: u64,
+    /// The forge's message, scrubbed of every `[secrets.*]` value.
+    reason: String,
+}
+
+/// A failed issue close:
+/// `<state_root>/state/merge-train/close-failed/<number>.json`.
+fn close_failed_path(cfg: &Config, number: u64) -> PathBuf {
+    cfg.factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("close-failed")
+        .join(format!("{number}.json"))
+}
+
+/// Record a failed issue close for the merged `head`, atomically, in
+/// `state/merge-train/close-failed/<number>.json`, with the `reason`
+/// scrubbed of every `[secrets.*]` value. The record never undoes the merge
+/// or stops the train.
+fn record_close_failed(
+    cfg: &Config,
+    head: &QueueEntry,
+    issue: u64,
+    reason: &str,
+) -> Result<(), String> {
+    let record = CloseFailedRecord {
+        ticket: head.ticket.clone(),
+        number: head.number,
+        issue,
+        reason: scrub_secrets(cfg, reason),
+    };
+    let path = close_failed_path(cfg, head.number);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, &record).map_err(|e| e.to_string())
 }
 
 /// A deploy hook run, kept in `state/merge-train/deploy/<number>.json`.

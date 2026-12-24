@@ -114,6 +114,13 @@ pub trait Forge {
             "this forge cannot post comments".into(),
         ))
     }
+    /// Close issue `number` in `repo`. Forges that cannot close issues keep
+    /// the default, which reports it.
+    fn close_issue(&self, _repo: &RepoRef, _number: u64) -> Result<(), ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot close issues".into(),
+        ))
+    }
     /// The CI status of commit `sha` in `repo`, folded from the check runs
     /// and the commit statuses. Forges that cannot read it keep the
     /// default, which reports it.
@@ -313,6 +320,11 @@ impl Forge for GithubCli {
             "--body",
             body,
         ])?;
+        Ok(())
+    }
+
+    fn close_issue(&self, repo: &RepoRef, number: u64) -> Result<(), ForgeError> {
+        self.run(&["issue", "close", &number.to_string(), "--repo", &slug(repo)])?;
         Ok(())
     }
 
