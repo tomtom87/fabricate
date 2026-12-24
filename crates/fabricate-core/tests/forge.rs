@@ -410,6 +410,51 @@ fn a_refused_merge_is_refused_and_not_retried() {
     );
 }
 
+/// The GitHub adapter closes an issue with `gh issue close`. The token
+/// reaches `gh` only in its environment, never on its command line.
+#[test]
+fn the_github_adapter_closes_an_issue_with_gh() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'issue close') exit 0;; esac"),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    f.close_issue(&spec().repo, 12).unwrap();
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(log.contains("issue close 12 --repo o/n"), "{log}");
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// A forge refusal (401/403) on the issue close is `Refused`, with the
+/// token scrubbed to `[redacted]` and nowhere in the message or its
+/// `Debug` form.
+#[test]
+fn a_failed_issue_close_returns_the_error() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}echo 'HTTP 403: Resource not accessible by personal access token (tok-403)' >&2; exit 1"
+        ),
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .close_issue(&spec().repo, 12)
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+    assert!(!m.contains("tok-403"), "{m}");
+    assert!(m.contains("[redacted]"), "{m}");
+    assert!(!format!("{err:?}{err}").contains("tok-403"));
+}
+
 /// The forge folds the check runs and the commit statuses of a pull
 /// request head's SHA into one result. The fake `gh` answers the two
 /// read-only `api` calls with one failing and one passing entry each;

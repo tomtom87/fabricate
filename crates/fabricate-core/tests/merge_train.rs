@@ -58,23 +58,27 @@ fn rig_with(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
     finish_rig(dir, gh, extra_toml, &tok_toml, token, "", None)
 }
 
-/// The rig, with a `[deploy]` section: `command = [script, args...]` (the
-/// hook written with `common::script`, harmless to run with no arguments)
-/// and `timeout_secs` when given, plus a named `token`.
-fn rig_deploy(
+/// The rig, with a `[deploy]` section and a custom fake `gh` body:
+/// `command = [script, args...]` (the hook written with `common::script`,
+/// harmless to run with no arguments) and `timeout_secs` when given. A
+/// named `token` is the `[merge] token`, so the forge hands it to `gh` in
+/// its environment and scrubs it from what `gh` says.
+fn rig_deploy_gh(
+    gh_body: &str,
     deploy_body: &str,
     deploy_args: &[&str],
     timeout_secs: Option<u64>,
     token: Option<&str>,
 ) -> Rig {
     let dir = tempfile::tempdir().unwrap();
-    let gh = script(
-        dir.path(),
-        "gh",
-        "here=$(dirname \"$0\")\necho \"$*\" >> \"$here/gh.log\"\n",
-    );
+    let gh = script(dir.path(), "gh", gh_body);
     let hook = script(dir.path(), "deploy-hook", deploy_body);
     let (tok_toml, token) = token_section(dir.path(), token);
+    let merge_toml = if token.is_some() {
+        "[merge]\ntoken = \"forge_token\"\n"
+    } else {
+        ""
+    };
     let mut command = vec![hook.to_string_lossy().into_owned()];
     command.extend(deploy_args.iter().map(|a| a.to_string()));
     let command_toml = command
@@ -86,7 +90,34 @@ fn rig_deploy(
         Some(t) => format!("[deploy]\ncommand = [{command_toml}]\ntimeout_secs = {t}\n"),
         None => format!("[deploy]\ncommand = [{command_toml}]\n"),
     };
-    finish_rig(dir, gh, "", &tok_toml, token, &deploy_toml, Some(hook))
+    finish_rig(
+        dir,
+        gh,
+        merge_toml,
+        &tok_toml,
+        token,
+        &deploy_toml,
+        Some(hook),
+    )
+}
+
+/// The rig, with a `[deploy]` section: `command = [script, args...]` (the
+/// hook written with `common::script`, harmless to run with no arguments)
+/// and `timeout_secs` when given, plus a named `token`. The fake `gh` logs
+/// its arguments.
+fn rig_deploy(
+    deploy_body: &str,
+    deploy_args: &[&str],
+    timeout_secs: Option<u64>,
+    token: Option<&str>,
+) -> Rig {
+    rig_deploy_gh(
+        "here=$(dirname \"$0\")\necho \"$*\" >> \"$here/gh.log\"\n",
+        deploy_body,
+        deploy_args,
+        timeout_secs,
+        token,
+    )
 }
 
 /// The `[secrets.forge_token]` file secret for a named `token`, or empty.
@@ -282,6 +313,20 @@ impl Rig {
             .dir
             .path()
             .join("state/state/merge-train/deploy")
+            .join(format!("{number}.json"));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
+    /// The failed close record parsed from
+    /// `state/merge-train/close-failed/<number>.json` (under the state root),
+    /// or `None` when the file is absent.
+    fn close_failed_record(&self, number: u64) -> Option<serde_json::Value> {
+        let path = self
+            .dir
+            .path()
+            .join("state/state/merge-train/close-failed")
             .join(format!("{number}.json"));
         std::fs::read_to_string(path)
             .ok()
@@ -1166,4 +1211,214 @@ echo "ran" > "$here/deploy-marker.txt"
     assert_eq!(f.len(), 1, "{f:?}");
     assert_eq!(f[0]["ticket"], "T-1");
     assert_eq!(f[0]["number"], 7);
+}
+
+/// A merged head whose ticket is `GH-<n>` has its linked issue closed through
+/// the forge right after the merge and before the `[deploy]` hook: the
+/// announced result is still `pr.merged` with `ticket`, `number` and `commit`,
+/// the `gh` log shows the close after the merge, the `gh.log` the deploy hook
+/// saw already contains the close (the close ran before the hook), the hook
+/// ran (`deploy.done`), and a successful close writes no failure record.
+#[test]
+fn a_merged_head_with_a_gh_ticket_closes_the_linked_issue_after_the_merge() {
+    // The hook records the `gh.log` contents and the queue file at run time
+    // (harmless to run with no arguments).
+    let hook = r#"
+here=$(dirname "$0")
+if [ -f "$here/gh.log" ]; then
+  cat "$here/gh.log" > "$here/deploy-gh.log"
+else
+  echo "(absent)" > "$here/deploy-gh.log"
+fi
+if [ -f "$here/state/state/merge-train/queue.json" ]; then
+  cat "$here/state/state/merge-train/queue.json" > "$here/deploy-queue.json"
+else
+  echo "(absent)" > "$here/deploy-queue.json"
+fi
+"#;
+    let r = rig_deploy(hook, &[], None, None);
+    // The head's ticket is `GH-12` (pull request 7).
+    let head = r.ticket_worktree("GH-12");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("GH-12", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges the head and closes
+    // its linked issue, then runs the deploy hook.
+    let reports = r.ci_passed("GH-12", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is unchanged: `pr.merged` with ticket, number and
+    // commit.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "GH-12");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The forge closed the linked issue (12) after it merged the pull request
+    // (7), by rebase.
+    let log = r.gh_log();
+    let lines: Vec<&str> = log.lines().collect();
+    let merge = lines
+        .iter()
+        .position(|l| *l == "pr merge 7 --repo o/n --rebase");
+    let close = lines.iter().position(|l| *l == "issue close 12 --repo o/n");
+    assert!(merge.is_some(), "no `pr merge` in the gh log: {log}");
+    assert!(close.is_some(), "no `issue close` in the gh log: {log}");
+    assert!(
+        close.unwrap() > merge.unwrap(),
+        "the close must come after the merge: {log}"
+    );
+    // The deploy hook saw the close in the `gh` log: the close ran before the
+    // hook.
+    let hook_log = std::fs::read_to_string(r.dir.path().join("deploy-gh.log")).unwrap();
+    assert!(
+        hook_log.contains("issue close 12 --repo o/n"),
+        "the gh log the deploy hook saw must contain the close: {hook_log}"
+    );
+    // The hook ran (`deploy.done`).
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.done");
+    // A successful close writes no failure record.
+    assert!(r.close_failed_record(7).is_none(), "no close-failed record");
+}
+
+/// A failed issue close (a forge refusal) is recorded in
+/// `state/merge-train/close-failed/<number>.json` with `ticket`, `number`
+/// (the pull request's), `issue` and the scrubbed `reason`, and never
+/// undoes the merge or stops the queue: the merge stays, the `[deploy]`
+/// hook still runs, and the train advances to the next head's
+/// `ci.requested` exactly as before.
+#[test]
+fn a_failed_issue_close_writes_the_record_keeps_the_merge_and_advances_the_train() {
+    // The fake `gh` logs its args and refuses the issue close with a 403
+    // that names the token.
+    let gh = r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+case "$1 $2" in
+  'issue close') echo 'HTTP 403: Resource not accessible by personal access token (tok-403)' >&2; exit 1 ;;
+esac
+"#;
+    // The deploy hook writes a marker when it runs (only when given an
+    // argument, so the setup run is a no-op).
+    let hook = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "ran" > "$here/deploy-marker.txt"
+"#;
+    let r = rig_deploy_gh(gh, hook, &["run"], None, Some("tok-403"));
+    // Two heads: GH-12 (the head, pull request 7) and T-2 (next, pull
+    // request 8).
+    let t1 = r.ticket_worktree("GH-12");
+    let t2 = r.ticket_worktree("T-2");
+    // Approving GH-12 prepares it (the head) and asks for CI.
+    let reports = r.pm_approved("GH-12", 7, &t1);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let t1_sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // Approving T-2 queues it at position 2.
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `ci.passed` for the head's recorded SHA merges it; the issue close
+    // is refused, and the train advances to T-2.
+    let reports = r.ci_passed("GH-12", 7, &t1_sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is the next head's `ci.requested`, unchanged by
+    // the failed close.
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-2");
+    // The record: ticket, the pull request number, the issue number and the
+    // scrubbed reason.
+    let rec = r.close_failed_record(7).unwrap();
+    assert_eq!(rec["ticket"], "GH-12");
+    assert_eq!(rec["number"], 7);
+    assert_eq!(rec["issue"], 12);
+    let reason = rec["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("403"), "{reason}");
+    assert!(reason.contains("[redacted]"), "{reason}");
+    assert!(!reason.contains("tok-403"), "{reason}");
+    // The merge stays: the forge merged the pull request.
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"], "{log}");
+    // The deploy hook still ran: its marker and `deploy.done`.
+    assert!(
+        r.dir.path().join("deploy-marker.txt").exists(),
+        "the deploy hook must still run after a failed close"
+    );
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.done");
+    // The train advanced: the queue is now [T-2].
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 8);
+    // The token is in no file under the state root.
+    r.assert_token_not_in_state();
+}
+
+/// A merged head whose ticket is not `GH-<n>` with a positive integer
+/// (`T-1`, `GH-x`, `GH-0`) closes nothing: the head still merges
+/// (`pr.merged`), the forge is never asked to close an issue, and no
+/// close-failed record is written.
+#[test]
+fn a_ticket_that_is_not_a_gh_number_makes_no_issue_close_call() {
+    for ticket in ["T-1", "GH-x", "GH-0"] {
+        let r = rig();
+        let head = r.ticket_worktree(ticket);
+        // Approving the head prepares it and asks for CI.
+        let reports = r.pm_approved(ticket, 7, &head);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].result, "ci.requested");
+        let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+        // A `ci.passed` for the head's recorded SHA merges it.
+        let reports = r.ci_passed(ticket, 7, &sha);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].result, "pr.merged");
+        assert_eq!(reports[0].detail["ticket"], ticket);
+        // No issue close call, and no close-failed record.
+        assert!(
+            !r.gh_log().lines().any(|l| l.starts_with("issue close ")),
+            "{ticket}: {}",
+            r.gh_log()
+        );
+        assert!(
+            r.close_failed_record(7).is_none(),
+            "{ticket}: no close-failed record"
+        );
+    }
+}
+
+/// A dropped head never closes an issue: a `ci.failed` for the head's
+/// recorded SHA drops a `GH-12` head (`merge.train.failed`, recorded in
+/// `failed.json`) with no `issue close` call and no close-failed record.
+#[test]
+fn a_dropped_head_closes_no_issue() {
+    let r = rig();
+    let head = r.ticket_worktree("GH-12");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("GH-12", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.failed` for the head's recorded SHA drops it.
+    let reports = r.ci_failed("GH-12", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    // The head is recorded in failed.json.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["ticket"], "GH-12");
+    assert_eq!(f[0]["number"], 7);
+    // No issue close call, and no close-failed record.
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("issue close ")),
+        "{}",
+        r.gh_log()
+    );
+    assert!(r.close_failed_record(7).is_none());
 }

@@ -84,11 +84,13 @@ pub trait Forge {
     fn find_open(&self, repo: &RepoRef, head: &str) -> Result<Option<PullRequest>, ForgeError>;
     fn open(&self, req: &PullRequestSpec) -> Result<PullRequest, ForgeError>;
     fn merge_pr(&self, repo: &RepoRef, number: u64, method: MergeMethod) -> Result<(), ForgeError>;
+    fn close_issue(&self, repo: &RepoRef, number: u64) -> Result<(), ForgeError>;
 }
 ```
 
 `forge_for(cfg)` picks the adapter from `[repo] forge`. Only `github` exists:
-it drives `gh pr list`, `gh pr create` and `gh pr merge` in the checkout.
+it drives `gh pr list`, `gh pr create`, `gh pr merge` and `gh issue close`
+in the checkout.
 Any other forge is reported as unsupported until someone implements the
 trait and adds it there. Whether v1 ships more than GitHub is still Tom's
 call ([PLAN.md §8](PLAN.md)).
@@ -98,6 +100,12 @@ default) runs `gh pr merge <number> --repo <owner>/<name> --rebase`,
 `merge` runs it with `--merge`. A 401/403 is `ForgeError::Refused`,
 reported and not retried with another credential, the token never in any
 output — the same as every other call.
+
+`close_issue` closes an issue with `gh issue close <number> --repo
+<owner>/<name>`, the token handed to `gh` in its environment only and
+scrubbed from any reported error — the same as every other call. Forges
+that cannot close issues keep the trait's default, which reports
+`ForgeError::Unsupported`.
 
 ### The token
 
@@ -166,6 +174,19 @@ pull request or another SHA changes nothing and announces
 `merge.train.queued` for the head (`merge.train.idle` when the queue is
 empty). A `ci.pending` is not routed to the lane and is not acted on.
 
+Right after a head is merged and removed from the queue — before the
+`[deploy]` hook runs — the stage closes the head's linked issue when its
+ticket is `GH-<n>` with `<n>` a positive integer, through
+`Forge::close_issue`; any other ticket makes no forge call. A failed close
+(refused, failed, or unsupported) is recorded in
+`state/merge-train/close-failed/<number>.json` with `ticket`, `number` (the
+pull request's), `issue` (the issue's) and the scrubbed `reason`, and never
+undoes the merge or stops the queue: the merge stays, the `[deploy]` hook
+still runs, and the train advances and announces exactly as before. A
+successful close writes no record. A dropped head (a conflict, `ci.failed`,
+a refused or failed merge) never closes an issue. The close adds no event
+kind and no config key.
+
 After a head is merged or dropped the stage prepares the new head in the
 same run (update onto base, push, record SHA) and announces its
 `ci.requested`, so the queue keeps moving without another approval; when
@@ -189,8 +210,8 @@ by atomic rename in queue order.
 ### The deploy hook
 
 When `[deploy] command` is non-empty, the train runs the hook after it
-merges a head through `Forge::merge_pr` and removes it from the queue,
-before the next head is prepared:
+merges a head through `Forge::merge_pr`, removes it from the queue and
+closes its linked issue, before the next head is prepared:
 
 ```toml
 [deploy]
@@ -239,8 +260,6 @@ The stage is event-driven only: no timers, no polling, no sleeps.
 
 ## Not built yet
 
-- **The rest of the merge-train module**: closing the issue. A later slice
-  of the merge-train module.
 - **CI and review gates** on the pull request (gates).
 - Forges other than GitHub, and the GitHub API without `gh`.
 - A real reviewer that emits `code.rejected` on the pull request.
