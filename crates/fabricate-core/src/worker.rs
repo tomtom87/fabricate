@@ -760,6 +760,18 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// deploy hook runs only after a successful merge: a failed or timed-out
 /// hook never undoes the merge or stops the queue, and a dropped head never
 /// runs it or closes an issue.
+///
+/// After the deploy hook the stage syncs the `[repo]` checkout to the
+/// merged base — `git fetch <remote> <base>` and
+/// `git merge --ff-only <remote>/<base>` in the checkout, fast-forward
+/// only, with `<remote>` the `[merge] remote` (default `origin`) and
+/// `<base>` the `[merge] base` (default `main`) — writing `checkout.synced`
+/// (with `commit` the checkout's new HEAD SHA and `updated` whether it
+/// moved) or, when the checkout cannot be fast-forwarded,
+/// `checkout.sync.failed` (with the scrubbed `reason`), both to the inbox
+/// directly and unrouted. A failed sync leaves the checkout exactly as it
+/// was, never undoes the merge, never stops the queue and never changes the
+/// announced result, and a dropped head never syncs the checkout.
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     let ticket = job
         .payload
@@ -858,6 +870,12 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                         // train advances. A failed or timed-out hook never
                         // undoes the merge or stops the train.
                         run_deploy_hook(cfg, &head)?;
+                        // The head is merged and out of the queue: sync the
+                        // `[repo]` checkout to the merged base, before the
+                        // train advances. A failed sync never undoes the
+                        // merge, never stops the train and never changes the
+                        // announced result.
+                        sync_checkout(cfg, &head)?;
                         advance(
                             cfg,
                             HeadOutcome::Merged {
@@ -1341,6 +1359,111 @@ fn run_deploy_hook(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
     let ev = Event::new(kind, "worker", payload).map_err(|e| e.to_string())?;
     inbox.emit(&ev).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Sync the `[repo]` checkout to the merged base after a head is merged and
+/// out of the queue: `git fetch <remote> <base>`, then
+/// `git merge --ff-only <remote>/<base>` in the checkout, with `<remote>`
+/// the `[merge] remote` (default `origin`) and `<base>` the `[merge] base`
+/// (default `main`). Fast-forward only: never a `reset`, a `rebase`, a
+/// non-ff merge or anything that discards local work. On success
+/// `checkout.synced` is written to the inbox directly (unrouted, like
+/// `deploy.done`) with `ticket`, `number`, `commit` (the checkout's new
+/// HEAD SHA) and `updated` (`true` when the HEAD moved, `false` when the
+/// checkout was already at `<remote>/<base>`). When the checkout cannot be
+/// fast-forwarded — no `repo.checkout` is configured, the fetch fails, the
+/// checkout is not on branch `<base>`, or the merge cannot fast-forward
+/// (local commits, divergence, local changes) — the checkout is left
+/// exactly as it was and `checkout.sync.failed` is written to the inbox
+/// directly with `ticket`, `number` and `reason` (short, including git's
+/// message, scrubbed of every `[secrets.*]` value). A failed sync never
+/// undoes the merge, never stops the train and never changes the stage's
+/// announced result.
+fn sync_checkout(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
+    let remote = cfg.merge.remote();
+    let base = cfg.merge.base();
+    let upstream = format!("{remote}/{base}");
+    let outcome = match cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()) {
+        None => Err("no `repo.checkout` is configured".to_owned()),
+        Some(checkout) => sync_checkout_git(cfg, checkout, &upstream, remote, base),
+    };
+    let (kind, payload) = match outcome {
+        Ok((commit, updated)) => (
+            "checkout.synced",
+            json!({
+                "ticket": &head.ticket,
+                "number": head.number,
+                "commit": commit,
+                "updated": updated,
+            }),
+        ),
+        Err(reason) => (
+            "checkout.sync.failed",
+            json!({
+                "ticket": &head.ticket,
+                "number": head.number,
+                "reason": scrub_secrets(cfg, &reason),
+            }),
+        ),
+    };
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let ev = Event::new(kind, "worker", payload).map_err(|e| e.to_string())?;
+    inbox.emit(&ev).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The git half of the checkout sync, in `checkout`: `git fetch <remote>
+/// <base>`, then, when the checkout is on branch `<base>`,
+/// `git merge --ff-only <remote>/<base>`. Returns the checkout's new HEAD
+/// SHA and whether it moved; the error is a short reason including git's
+/// message, the checkout left exactly as it was (a failed fast-forward
+/// touches nothing).
+fn sync_checkout_git(
+    cfg: &Config,
+    checkout: &Path,
+    upstream: &str,
+    remote: &str,
+    base: &str,
+) -> Result<(String, bool), String> {
+    let (ok, out) = git_in(cfg, checkout, &["fetch", remote, base]);
+    if !ok {
+        return Err(format!("fetch {remote} {base} failed: {}", out.trim()));
+    }
+    let (ok, branch) = git_in(cfg, checkout, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if !ok {
+        return Err(format!(
+            "cannot read the checkout branch: {}",
+            branch.trim()
+        ));
+    }
+    let branch = branch.trim().to_owned();
+    if branch != base {
+        return Err(format!("the checkout is on branch {branch}, not {base}"));
+    }
+    let (ok, old_head) = git_in(cfg, checkout, &["rev-parse", "HEAD"]);
+    if !ok {
+        return Err(format!(
+            "cannot read the checkout HEAD: {}",
+            old_head.trim()
+        ));
+    }
+    let old_head = old_head.trim().to_owned();
+    let (ok, out) = git_in(cfg, checkout, &["merge", "--ff-only", upstream]);
+    if !ok {
+        // A failed fast-forward touches nothing: the checkout is left
+        // exactly as it was.
+        return Err(format!("merge --ff-only {upstream} failed: {}", out.trim()));
+    }
+    let (ok, new_head) = git_in(cfg, checkout, &["rev-parse", "HEAD"]);
+    if !ok {
+        return Err(format!(
+            "cannot read the checkout HEAD: {}",
+            new_head.trim()
+        ));
+    }
+    let new_head = new_head.trim().to_owned();
+    let updated = new_head != old_head;
+    Ok((new_head, updated))
 }
 
 /// Spawn the hook in the checkout with its watchdog, wait for it, and

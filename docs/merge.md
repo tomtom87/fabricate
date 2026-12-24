@@ -276,6 +276,40 @@ timeout_secs = 600                  # seconds the hook may run before it is kill
   runs the hook. With no `[deploy]` section or an empty `command`, nothing
   runs, no record is written and no `deploy.*` event is emitted.
 
+### The checkout sync
+
+Right after a head is merged through `Forge::merge_pr` and removed from the
+queue — after the linked-issue close and the `[deploy]` hook, before the
+train advances — the stage syncs the `[repo]` checkout to the merged base:
+`git fetch <remote> <base>`, then `git merge --ff-only <remote>/<base>` in
+the checkout, with `<remote>` the `[merge] remote` (default `origin`) and
+`<base>` the `[merge] base` (default `main`).
+
+- **Fast-forward only.** Never a `reset`, a `rebase`, a non-ff merge or
+  anything that discards local work.
+- **Announced to the inbox directly.** On success `checkout.synced` is
+  written to the inbox directly with `ticket`, `number`, `commit` (the
+  checkout's new HEAD SHA) and `updated` (`true` when the HEAD moved,
+  `false` when the checkout was already at `<remote>/<base>`). The event is
+  unrouted in this slice, and the stage's announced result (`pr.merged`, or
+  the next head's `ci.requested`) is left unchanged.
+- **A failed sync leaves the checkout untouched.** When the checkout cannot
+  be fast-forwarded — it has local commits not on `<remote>/<base>` or the
+  branches have diverged, local changes would be overwritten, the checkout
+  is not on branch `<base>`, `<remote>/<base>` cannot be fetched, or no
+  `repo.checkout` is configured — the checkout is left exactly as it was
+  and `checkout.sync.failed` is written to the inbox directly with
+  `ticket`, `number` and `reason` (short, including git's message, scrubbed
+  of every `[secrets.*]` value). A failed sync never undoes the merge and
+  never stops the train: the train advances and announces exactly as
+  before.
+- **A dropped head never syncs the checkout** (a conflict, `ci.failed`,
+  `ci.timed_out`, a refused or failed merge), and emits neither
+  `checkout.synced` nor `checkout.sync.failed`.
+- **No new config key.** The sync reuses `[merge] remote`, `[merge] base`
+  and `[repo] checkout`, and is event-driven only: no timers, no polling,
+  no sleeps (RULES.md §1).
+
 | Event | When | Payload |
 |---|---|---|
 | `merge.train.queued` | an approved pull request entered the queue (or was already there), or a `ci.*` result did not act on the head | `ticket`, `number`, `position` |
@@ -285,6 +319,8 @@ timeout_secs = 600                  # seconds the hook may run before it is kill
 | `merge.train.failed` | the head was dropped (conflict, `ci.failed`, `ci.timed_out`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
 | `deploy.done` | the `[deploy]` hook ran after a merge and exited 0 (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` |
 | `deploy.failed` | the hook exited non-zero, timed out, or could not start (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `reason`, `output` (scrubbed) |
+| `checkout.synced` | the checkout was fast-forwarded to `<remote>/<base>` after a merge (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` (the checkout's new HEAD SHA), `updated` |
+| `checkout.sync.failed` | the checkout could not be fast-forwarded (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `reason` (scrubbed) |
 
 The stage is event-driven only: no timers, no polling, no sleeps.
 
