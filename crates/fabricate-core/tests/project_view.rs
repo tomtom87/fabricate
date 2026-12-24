@@ -474,6 +474,135 @@ fn bugs_lists_the_open_forge_tickets_labelled_bug() {
     assert_eq!(listing(&cfg.factory.state_root), before);
 }
 
+// ---- merge train (merge-train-status) ----
+
+/// No merge-train state at all: the section is the empty/null values,
+/// not an error.
+#[test]
+fn merge_train_is_empty_when_the_merge_train_state_is_absent() {
+    let (_dir, cfg) = factory();
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["merge_train"],
+        json!({
+            "queue": [],
+            "queued": 0,
+            "head": null,
+            "deploy": null,
+            "failed": []
+        })
+    );
+}
+
+/// The merge-train queue, written in queue order (not number order): the
+/// head names its recorded commit, the middle entry names none, the tail
+/// does.
+#[test]
+fn merge_train_queue_shows_positions_states_head_and_count() {
+    let (_dir, cfg) = factory();
+    write_json(
+        &cfg.factory.state_root.join("state/merge-train/queue.json"),
+        &[
+            json!({ "ticket": "GH-13", "number": 103, "commit": "c3head" }),
+            json!({ "ticket": "GH-11", "number": 101 }),
+            json!({ "ticket": "GH-12", "number": 102, "commit": "c2tail" }),
+        ],
+    );
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["merge_train"]["queue"],
+        json!([
+            { "position": 1, "ticket": "GH-13", "number": 103, "commit": "c3head", "state": "head" },
+            { "position": 2, "ticket": "GH-11", "number": 101, "commit": null, "state": "queued" },
+            { "position": 3, "ticket": "GH-12", "number": 102, "commit": "c2tail", "state": "queued" }
+        ])
+    );
+    assert_eq!(v["merge_train"]["queued"], json!(3));
+    assert_eq!(
+        v["merge_train"]["head"],
+        json!({ "ticket": "GH-13", "number": 103, "commit": "c3head" })
+    );
+}
+
+/// The deploy the status shows is the most recently written record in
+/// `deploy/` — its modification time, not its pull request number,
+/// decides — and the record's `output` is never copied into the status.
+#[test]
+fn merge_train_deploy_is_the_latest_record_without_output() {
+    let (_dir, cfg) = factory();
+    let deploy = cfg.factory.state_root.join("state/merge-train/deploy");
+    write_json(
+        &deploy.join("101.json"),
+        &json!({
+            "ticket": "GH-1", "number": 101, "commit": "c101",
+            "ok": true, "exit_code": 0, "timed_out": false,
+            "output": "first deploy output"
+        }),
+    );
+    // The lower-numbered record is written later, so its modification
+    // time is the latest and it is the one the status shows.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_json(
+        &deploy.join("100.json"),
+        &json!({
+            "ticket": "GH-2", "number": 100, "commit": "c100",
+            "ok": false, "exit_code": 2, "timed_out": true,
+            "output": "second deploy output"
+        }),
+    );
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["merge_train"]["deploy"],
+        json!({
+            "ticket": "GH-2", "number": 100, "commit": "c100",
+            "ok": false, "exit_code": 2, "timed_out": true
+        })
+    );
+    // The record keeps its output on disk; the status never carries it.
+    assert!(v["merge_train"]["deploy"].get("output").is_none());
+}
+
+/// The dropped heads of `failed.json` are listed in file order.
+#[test]
+fn merge_train_failed_lists_the_dropped_heads() {
+    let (_dir, cfg) = factory();
+    write_json(
+        &cfg.factory.state_root.join("state/merge-train/failed.json"),
+        &[
+            json!({ "ticket": "GH-7", "number": 107, "reason": "rebase conflict", "refused": false }),
+            json!({ "ticket": "GH-8", "number": 108, "reason": "merge refused", "refused": true }),
+        ],
+    );
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["merge_train"]["failed"],
+        json!([
+            { "ticket": "GH-7", "number": 107, "reason": "rebase conflict", "refused": false },
+            { "ticket": "GH-8", "number": 108, "reason": "merge refused", "refused": true }
+        ])
+    );
+}
+
+/// A malformed `queue.json` gives the empty queue; the status still
+/// succeeds and the rest of it is intact.
+#[test]
+fn merge_train_malformed_queue_json_gives_an_empty_queue_and_status_still_succeeds() {
+    let (_dir, cfg) = factory();
+    let path = cfg.factory.state_root.join("state/merge-train/queue.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ not a queue").unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status still succeeds");
+    assert_eq!(v["merge_train"]["queue"], json!([]));
+    assert_eq!(v["merge_train"]["queued"], json!(0));
+    assert!(v["merge_train"]["head"].is_null());
+    // The rest of the status is intact.
+    assert_eq!(v["tickets"]["total"], json!(0));
+}
+
 // ---- portfolio summary (s37a) ----
 
 #[test]
@@ -509,7 +638,8 @@ fn summarize_copies_counts_and_derives_stages_overdue_and_coverage() {
             "stages": { "plan": 1, "code": 1 },
             "overdue": ["T-1"],
             "attention": 2,
-            "coverage_percent": 87.5
+            "coverage_percent": 87.5,
+            "merge_train": { "queued": 0, "head": null, "deploy_ok": null }
         })
     );
 }
@@ -527,8 +657,36 @@ fn summarize_of_an_empty_status_does_not_panic() {
             "stages": {},
             "overdue": [],
             "attention": 0,
-            "coverage_percent": null
+            "coverage_percent": null,
+            "merge_train": { "queued": 0, "head": null, "deploy_ok": null }
         })
+    );
+}
+
+/// The summary carries the merge train's count, the head's ticket and
+/// the last deploy's ok — and nothing else of the section.
+#[test]
+fn summarize_carries_the_merge_train_queued_head_and_deploy_ok() {
+    let status = json!({
+        "factory": "pv",
+        "tickets": {
+            "total": 0, "open": 0, "closed": 0, "in_progress": 0,
+            "held_gates": 0, "escalated": 0, "awaiting_pm": 0, "items": []
+        },
+        "merge_train": {
+            "queue": [
+                { "position": 1, "ticket": "GH-9", "number": 109, "commit": "c", "state": "head" },
+                { "position": 2, "ticket": "GH-10", "number": 110, "commit": null, "state": "queued" }
+            ],
+            "queued": 2,
+            "head": { "ticket": "GH-9", "number": 109, "commit": "c" },
+            "deploy": { "ticket": "GH-8", "number": 108, "commit": "c8", "ok": false, "exit_code": 1, "timed_out": false },
+            "failed": []
+        }
+    });
+    assert_eq!(
+        project_view::summarize(&status)["merge_train"],
+        json!({ "queued": 2, "head": "GH-9", "deploy_ok": false })
     );
 }
 

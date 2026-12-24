@@ -1,11 +1,15 @@
 //! The project's status as one read-only JSON object (s22, s24): the
 //! factory's version, its repo, the tracked tickets, the gate pass rate,
 //! everything that is waiting on a human, the stage timings with an ETA,
-//! the failing gate checks and the open bugs.
+//! the failing gate checks, the open bugs and the merge-train queue with
+//! the last deploy result.
 //!
 //! Reuses [`ticket_view::list`], [`metrics::summarize`],
 //! [`crate::timing::timing`], [`GateReader::list`] and the inbox audit
 //! trail; it takes no lock and writes nothing.
+
+use std::path::Path;
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
@@ -36,8 +40,9 @@ fn classify(t: &Value) -> Flags {
 
 /// The project's status: the version, the repo, the ticket counts, the
 /// gate pass rate, the open-questions list (everything waiting on a
-/// human), the stage timings with an ETA, the failing gate checks and
-/// the open bugs, in ticket order.
+/// human), the stage timings with an ETA, the failing gate checks, the
+/// open bugs and the merge-train queue with the last deploy result, in
+/// ticket order.
 pub fn project_status(cfg: &Config) -> Result<Value, String> {
     let list = crate::ticket_view::list(cfg)?;
     let inbox = Inbox::attach(&cfg.factory.state_root);
@@ -223,7 +228,143 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
         "bugs": { "open": bugs.len(), "items": bugs },
         "open_questions": open_questions,
         "coverage": crate::coverage::coverage(&gates, &history, &open, &cfg.gates.checks()),
+        "merge_train": merge_train(cfg),
     }))
+}
+
+/// The merge-train section of the status (merge-train-status): the queue
+/// in queue order with 1-based positions, the head, the most recently
+/// written deploy record and the dropped heads. It reads the files the
+/// merge train writes under `<state_root>/state/merge-train/` and never
+/// changes them; a missing, unreadable or malformed directory or file
+/// gives the empty/null values, never an error, so the status stays
+/// available.
+fn merge_train(cfg: &Config) -> Value {
+    let root = cfg.factory.state_root.join("state").join("merge-train");
+    let queue = train_queue(&root);
+    let head = queue.first().cloned().map(|e| {
+        json!({
+            "ticket": e["ticket"],
+            "number": e["number"],
+            "commit": e["commit"],
+        })
+    });
+    json!({
+        "queue": queue,
+        "queued": queue.len() as u64,
+        "head": head,
+        "deploy": train_deploy(&root),
+        "failed": train_failed(&root),
+    })
+}
+
+/// The entries of `queue.json` in queue order, as `{position, ticket,
+/// number, commit, state}`: `position` 1-based (1 is the head), `commit`
+/// the recorded head SHA or null, `state` `"head"` for position 1 and
+/// `"queued"` for the rest. Empty when the file is missing, unreadable
+/// or malformed.
+fn train_queue(root: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(root.join("queue.json")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<Value>>(&text) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let state = if i == 0 { "head" } else { "queued" };
+            json!({
+                "position": i as u64 + 1,
+                "ticket": e["ticket"],
+                "number": e["number"],
+                "commit": e["commit"],
+                "state": state,
+            })
+        })
+        .collect()
+}
+
+/// The most recently written record in `deploy/`, as `{ticket, number,
+/// commit, ok, exit_code, timed_out}` — without its `output` — or null
+/// when no record exists. The latest modification time decides, a tie
+/// going to the higher pull request number; an unreadable or malformed
+/// latest record is null.
+fn train_deploy(root: &Path) -> Value {
+    let Ok(entries) = std::fs::read_dir(root.join("deploy")) else {
+        return Value::Null;
+    };
+    let mut latest: Option<(SystemTime, u64, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(number) = name
+            .strip_suffix(".json")
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let takes_the_place = match &latest {
+            None => true,
+            Some((t, n, _)) => mtime > *t || (mtime == *t && number > *n),
+        };
+        if takes_the_place {
+            latest = Some((mtime, number, entry.path()));
+        }
+    }
+    let Some((_, _, path)) = latest else {
+        return Value::Null;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Value::Null;
+    };
+    let Ok(record) = serde_json::from_str::<Value>(&text) else {
+        return Value::Null;
+    };
+    if !record.is_object() {
+        return Value::Null;
+    }
+    json!({
+        "ticket": record["ticket"],
+        "number": record["number"],
+        "commit": record["commit"],
+        "ok": record["ok"],
+        "exit_code": record["exit_code"],
+        "timed_out": record["timed_out"],
+    })
+}
+
+/// The entries of `failed.json` in file order, as `{ticket, number,
+/// reason, refused}`. Empty when the file is missing, unreadable or
+/// malformed.
+fn train_failed(root: &Path) -> Value {
+    let Ok(text) = std::fs::read_to_string(root.join("failed.json")) else {
+        return json!([]);
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<Value>>(&text) else {
+        return json!([]);
+    };
+    let items = entries
+        .into_iter()
+        .map(|e| {
+            json!({
+                "ticket": e["ticket"],
+                "number": e["number"],
+                "reason": e["reason"],
+                "refused": e["refused"],
+            })
+        })
+        .collect();
+    Value::Array(items)
 }
 
 /// One missing numeric field of a status: 0, never a panic.
@@ -234,9 +375,10 @@ fn count(v: &Value) -> Value {
 /// The compact portfolio summary of one project status (s37a): the
 /// factory name, the ticket counts (without the items), the open
 /// tickets counted per stage, the overdue ticket ids in timing order,
-/// the attention count and the project coverage percent. Pure over the
-/// JSON [`project_status`] returns, so the status stays the one source
-/// of truth; a missing field is null, 0 or empty, never a panic.
+/// the attention count, the project coverage percent and the merge
+/// train's count, head ticket and last deploy ok. Pure over the JSON
+/// [`project_status`] returns, so the status stays the one source of
+/// truth; a missing field is null, 0 or empty, never a panic.
 pub fn summarize(status: &Value) -> Value {
     let tickets = &status["tickets"];
     let mut stages = serde_json::Map::new();
@@ -280,6 +422,11 @@ pub fn summarize(status: &Value) -> Value {
         "overdue": overdue,
         "attention": attention,
         "coverage_percent": coverage_percent,
+        "merge_train": {
+            "queued": count(&status["merge_train"]["queued"]),
+            "head": status["merge_train"]["head"]["ticket"],
+            "deploy_ok": status["merge_train"]["deploy"]["ok"],
+        },
     })
 }
 
