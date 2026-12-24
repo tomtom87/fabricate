@@ -115,6 +115,12 @@ takes no writer lock: it adds one inbox file and updates this ticket's record
 under a per-ticket file lock (the stage takes the same lock), so it is safe next
 to a running daemon.
 
+A decision whose kind has no route in the config is still rejected to
+`state/inbox/rejected/` with its reason, and no job is queued for it —
+routing is unchanged — but the ticket view counts it as one of the ticket's
+events, in emit order, so the ticket's `status`, `stage`, `last_event` and
+the detail's `events` follow the decision.
+
 ## Posting the decision to GitHub (opt-in)
 
 Off by default. With `[plant_manager] post_decisions = true`, `fabricated pm
