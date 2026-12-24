@@ -132,6 +132,7 @@ Each entry is the CI result object:
 
 | Field | Value |
 |---|---|
+| `ticket` | the payload `ticket`: the ticket the entry was found for |
 | `status` | the part of the event kind after `ci.`: `pending`, `passed`, `failed` or `timed_out` |
 | `event` | the event kind (`ci.pending`, `ci.passed`, `ci.failed` or `ci.timed_out`) |
 | `number` | the payload `number`, or null |
