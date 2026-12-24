@@ -293,7 +293,8 @@ fn boundary_after(s: &str, i: usize) -> usize {
     i
 }
 
-/// Run a command in `dir`; returns (success, stdout then stderr).
+/// Run a command in `dir` with the worker's own environment; returns
+/// (success, stdout then stderr).
 pub(crate) fn run(
     cmd: &[String],
     dir: &Path,
@@ -304,14 +305,52 @@ pub(crate) fn run(
         return (false, "empty command".into());
     };
     let mut c = Command::new(prog);
-    c.args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    c.args(args).current_dir(dir);
     for (k, v) in env {
         c.env(k, v);
     }
+    spawn(c, prog, stdin)
+}
+
+/// Run a command in `dir` in a defined environment: the worker's own
+/// environment is cleared first, and only `PATH`, `HOME`, `CARGO_HOME` and
+/// the worker's `FABRICATE_*` variables are passed to the child, then the
+/// given pairs, which win. The gate's checks run this way, so a variable
+/// the operator set for their own tooling cannot change how the repo's
+/// checks behave; returns (success, stdout then stderr).
+pub(crate) fn run_clean(
+    cmd: &[String],
+    dir: &Path,
+    stdin: &str,
+    env: &[(&str, String)],
+) -> (bool, String) {
+    let Some((prog, args)) = cmd.split_first() else {
+        return (false, "empty command".into());
+    };
+    let mut c = Command::new(prog);
+    c.args(args).current_dir(dir).env_clear();
+    for k in ["PATH", "HOME", "CARGO_HOME"] {
+        if let Some(v) = std::env::var_os(k) {
+            c.env(k, v);
+        }
+    }
+    for (k, v) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("FABRICATE_") {
+            c.env(k, v);
+        }
+    }
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    spawn(c, prog, stdin)
+}
+
+/// Spawn `c`, feed it `stdin` and collect its output; returns
+/// (success, stdout then stderr).
+fn spawn(mut c: Command, prog: &str, stdin: &str) -> (bool, String) {
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => return (false, format!("cannot run `{prog}`: {e}")),

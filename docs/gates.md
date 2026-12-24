@@ -107,6 +107,15 @@ detail object. The gate is `gate.failed` if any check failed, else
 `gate.held` if any held, else `gate.passed`.
 
 A check that runs a command (a `command` check, the acceptance test, the
+coverage command) runs in a defined environment: the gate worker's own
+environment is cleared first, and the check sees only `PATH`, `HOME`,
+`CARGO_HOME`, the worker's `FABRICATE_*` variables and its own
+`FABRICATE_PHASE=gate`. A variable the operator set for their own tooling
+(so the dogfood shell's `SETTLE_RAW=1`) cannot change how the repo's checks
+behave: the same change gets the same verdict whether or not the worker's
+environment carries it.
+
+A check that runs a command (a `command` check, the acceptance test, the
 coverage command) keeps at most 3 KB of the output in its `tail`. Output
 that fits is kept whole. Longer output keeps the lines from the first line
 that looks like a failure (`FAILED`, `failures:`, `assertion`, `panicked`,

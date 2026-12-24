@@ -297,6 +297,25 @@ fn command_checks_run_tests_or_lint_in_the_worktree_and_keep_the_output() {
 }
 
 #[test]
+fn a_command_check_verdict_does_not_depend_on_the_workers_environment() {
+    // A command check that fails when an operator variable is visible to
+    // it, as the dogfood shell's SETTLE_RAW=1 would be.
+    let r = rig(
+        "[[gates.checks]]\nname = \"env-clean\"\nkind = \"command\"\ncommand = [\"sh\", \"-c\", 'test -z \"${GATE_ENV_LEAK:-}\"']",
+    );
+    r.good();
+    // The worker's own environment carries the operator variable.
+    std::env::remove_var("GATE_ENV_LEAK");
+    std::env::set_var("GATE_ENV_LEAK", "1");
+    let (k, p) = r.gate();
+    assert_eq!(k, "gate.passed", "{p}");
+    // The same change gets the same verdict once the variable is gone.
+    std::env::remove_var("GATE_ENV_LEAK");
+    let (k, p) = r.gate();
+    assert_eq!(k, "gate.passed", "{p}");
+}
+
+#[test]
 fn coverage_is_fail_closed() {
     // No way to show coverage: the gate does not open.
     let r = rig("[[gates.checks]]\nkind = \"coverage\"");
