@@ -283,6 +283,152 @@ fn a_ticket_at_review_gets_a_packet_with_everything_a_reviewer_needs() {
 }
 
 #[test]
+fn the_packet_and_briefing_show_the_merge_train_position_and_latest_deploy() {
+    let r = rig("");
+    let train = r.root().join("state").join("merge-train");
+    std::fs::create_dir_all(train.join("deploy")).unwrap();
+    // Two entries in queue order: T-2 (number 6) at the head, T-1 (number 7)
+    // second.
+    std::fs::write(
+        train.join("queue.json"),
+        json!([
+            {"ticket": "T-2", "number": 6, "commit": "aaa111"},
+            {"ticket": "T-1", "number": 7, "commit": "bbb222"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // T-1's latest deploy record: a failed hook. Its output must not leak
+    // into the packet or the briefing.
+    std::fs::write(
+        train.join("deploy/7.json"),
+        json!({
+            "ticket": "T-1", "number": 7, "commit": "bbb222",
+            "ok": false, "exit_code": 1, "timed_out": false,
+            "output": "deploy output that must not appear",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(
+        k["merge_train"],
+        json!({
+            "position": 2,
+            "queued": 2,
+            "deploy": {
+                "ticket": "T-1", "number": 7, "commit": "bbb222",
+                "ok": false, "exit_code": 1, "timed_out": false,
+            }
+        }),
+        "{k}"
+    );
+    assert!(
+        k["merge_train"]["deploy"].get("output").is_none(),
+        "the deploy record keeps its output: {k}"
+    );
+
+    let b = r.briefing();
+    assert!(!b.contains("{{"), "unfilled placeholders: {b}");
+    assert!(
+        b.contains("## Merge train"),
+        "no ## Merge train section:\n{b}"
+    );
+    let section = b
+        .split("## Merge train")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    assert!(section.contains("2 of 2"), "{b}");
+    assert!(section.contains("failed"), "{b}");
+    assert!(section.contains("exit code 1"), "{b}");
+    assert!(!b.contains("deploy output that must not appear"), "{b}");
+}
+
+#[test]
+fn a_ticket_not_in_the_merge_train_queue_says_so() {
+    let r = rig("");
+    let train = r.root().join("state").join("merge-train");
+    std::fs::create_dir_all(&train).unwrap();
+    // The queue holds only T-2; T-1 is not queued, and there are no
+    // deploy files.
+    std::fs::write(
+        train.join("queue.json"),
+        json!([{"ticket": "T-2", "number": 6, "commit": "aaa111"}]).to_string(),
+    )
+    .unwrap();
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(k["merge_train"]["position"], Value::Null, "{k}");
+    assert_eq!(k["merge_train"]["queued"], json!(1), "{k}");
+    assert_eq!(k["merge_train"]["deploy"], Value::Null, "{k}");
+
+    let b = r.briefing();
+    let section = b
+        .split("## Merge train")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    assert!(section.contains("Not queued"), "{b}");
+    assert!(section.contains("No deploy yet."), "{b}");
+}
+
+#[test]
+fn a_malformed_merge_train_queue_still_requests_review() {
+    let r = rig("");
+    let train = r.root().join("state").join("merge-train");
+    std::fs::create_dir_all(&train).unwrap();
+    std::fs::write(train.join("queue.json"), "{ not valid json").unwrap();
+    // A malformed queue gives the empty values, never an error: the review
+    // is still requested.
+    r.on_pr();
+    let k = r.packet();
+    assert_eq!(k["merge_train"]["position"], Value::Null, "{k}");
+    assert_eq!(k["merge_train"]["queued"], json!(0), "{k}");
+    assert_eq!(k["merge_train"]["deploy"], Value::Null, "{k}");
+}
+
+#[test]
+fn a_deploy_record_of_another_ticket_does_not_show() {
+    let r = rig("");
+    let train = r.root().join("state").join("merge-train");
+    std::fs::create_dir_all(train.join("deploy")).unwrap();
+    std::fs::write(
+        train.join("queue.json"),
+        json!([
+            {"ticket": "T-2", "number": 6, "commit": "aaa111"},
+            {"ticket": "T-1", "number": 7, "commit": "bbb222"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // A deploy record for T-2, not T-1: it must not show in T-1's packet.
+    std::fs::write(
+        train.join("deploy/6.json"),
+        json!({
+            "ticket": "T-2", "number": 6, "commit": "aaa111",
+            "ok": true, "exit_code": 0, "timed_out": false,
+            "output": "t-2 deploy output",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    r.on_pr();
+
+    let k = r.packet();
+    assert_eq!(k["merge_train"]["position"], json!(2), "{k}");
+    assert_eq!(k["merge_train"]["queued"], json!(2), "{k}");
+    assert_eq!(k["merge_train"]["deploy"], Value::Null, "{k}");
+}
+
+#[test]
 fn escalations_ask_for_review_too_and_say_why() {
     let r = rig("");
     let (k, p) = r

@@ -25,6 +25,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -254,6 +255,89 @@ fn git_text(cfg: &Config, wt: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The merge-train section of the packet: the ticket's 1-based position in
+/// `state/merge-train/queue.json` (`null` when the ticket is not queued),
+/// the number of queued entries, and the ticket's latest record in
+/// `state/merge-train/deploy/<number>.json` without its `output` (`null`
+/// when the ticket has none). It reads the files the merge train writes
+/// under `<state_root>/state/merge-train/` and never changes them; a
+/// missing, unreadable or malformed queue or deploy file gives the
+/// empty/null values, never an error, so the review is still requested.
+fn merge_train(root: &Path, ticket: &str) -> Value {
+    let train = root.join("state").join("merge-train");
+    let queue: Vec<Value> = match fs::read_to_string(train.join("queue.json")) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let position = queue
+        .iter()
+        .position(|e| e.get("ticket").and_then(Value::as_str) == Some(ticket))
+        .map(|i| (i + 1) as u64);
+    json!({
+        "position": position,
+        "queued": queue.len() as u64,
+        "deploy": latest_deploy(&train, ticket),
+    })
+}
+
+/// The ticket's most recently written record in `deploy/`, as
+/// `{ticket, number, commit, ok, exit_code, timed_out}` — without its
+/// `output` — or null when the ticket has none. Only the ticket's own
+/// records are considered; the latest modification time decides, a tie
+/// going to the higher pull request number (mirroring the project
+/// status). An unreadable or malformed directory or record is null.
+fn latest_deploy(train: &Path, ticket: &str) -> Value {
+    let Ok(entries) = fs::read_dir(train.join("deploy")) else {
+        return Value::Null;
+    };
+    let mut latest: Option<(SystemTime, u64, Value)> = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(number) = name
+            .strip_suffix(".json")
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if !record.is_object() || record.get("ticket").and_then(Value::as_str) != Some(ticket) {
+            continue;
+        }
+        let takes_the_place = match &latest {
+            None => true,
+            Some((t, n, _)) => mtime > *t || (mtime == *t && number > *n),
+        };
+        if takes_the_place {
+            latest = Some((mtime, number, record));
+        }
+    }
+    let Some((_, _, record)) = latest else {
+        return Value::Null;
+    };
+    json!({
+        "ticket": record["ticket"],
+        "number": record["number"],
+        "commit": record["commit"],
+        "ok": record["ok"],
+        "exit_code": record["exit_code"],
+        "timed_out": record["timed_out"],
+    })
+}
+
 /// The plant-manager stage: build the packet and briefing, announce
 /// `pm.review.requested`.
 pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
@@ -459,6 +543,7 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
         "diff": diff,
         "tests": tests,
         "merge": merge.as_ref().map(|m| json!({ "pr": m.pr, "commits": m.commits })),
+        "merge_train": merge_train(root, &ticket),
     });
 
     let dir = ticket_dir(root, &ticket);
@@ -649,12 +734,43 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
     if tests.is_empty() {
         tests.push_str("_No test output was recorded._");
     }
+    let merge_train = {
+        let mt = &k["merge_train"];
+        let mut s = String::new();
+        match mt["position"].as_u64() {
+            Some(n) => {
+                let _ = writeln!(
+                    s,
+                    "Position {n} of {} in the merge-train queue.",
+                    mt["queued"].as_u64().unwrap_or(0)
+                );
+            }
+            None => s.push_str("Not queued in the merge train.\n"),
+        }
+        let deploy = &mt["deploy"];
+        if deploy.is_null() {
+            s.push_str("No deploy yet.");
+        } else {
+            let status = if deploy["ok"] == true { "ok" } else { "failed" };
+            let exit = match deploy["exit_code"].as_u64() {
+                Some(c) => format!("exit code {c}"),
+                None => "no exit code".to_owned(),
+            };
+            let timed = if deploy["timed_out"] == true {
+                "timed out"
+            } else {
+                "not timed out"
+            };
+            let _ = write!(s, "Last deploy: {status} ({exit}, {timed}).");
+        }
+        s
+    };
     let decide = format!(
         "```sh\nfabricated pm decide {ticket} approve --note \"...\"\nfabricated pm decide {ticket} revise --note \"...\"\nfabricated pm decide {ticket} respec --note \"...\"\n```"
     );
     let revision = k["revision"].as_u64().unwrap_or(0).to_string();
     let worktree = str_of(r, "worktree").unwrap_or("(none)").to_owned();
-    let pairs: [(&str, String); 15] = [
+    let pairs: [(&str, String); 16] = [
         ("ticket", ticket.to_owned()),
         ("trigger", t["kind"].as_str().unwrap_or("").to_owned()),
         ("reason", reason),
@@ -669,6 +785,7 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
         ("gate", gate),
         ("diff", diff),
         ("tests", tests),
+        ("merge_train", merge_train),
         ("decide", decide),
     ];
     // One pass, so text inside a section is never re-expanded.
