@@ -241,3 +241,154 @@ fn f4_the_default_config_in_the_current_directory_works() {
     assert!(out.contains("ticket_opened"), "{out}");
     assert!(dir.path().join("wt/T-2/README").is_file());
 }
+
+#[test]
+fn f4_a_new_ticket_without_a_base_starts_at_the_fetched_origin_main() {
+    let tools = fake_tools("2.47.3", true);
+    let (dir, cfg) = rig(Some(&tools));
+    let co = dir.path().join("checkout");
+    let origin = dir.path().join("origin.git");
+
+    // A bare `origin` one commit ahead of the checkout. The checkout knows
+    // the remote but has never fetched it, so `origin/main` is not yet a
+    // ref the checkout has: origin is seeded through a throwaway clone,
+    // because a push from the checkout would already create its
+    // `origin/main` remote-tracking ref.
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    let origin_url = origin.to_string_lossy();
+    git(&co, &["remote", "add", "origin", origin_url.as_ref()]);
+    let seed = dir.path().join("seed");
+    git(dir.path(), &["clone", "-q", "checkout", "seed"]);
+    git(&seed, &["remote", "set-url", "origin", origin_url.as_ref()]);
+    git(&seed, &["push", "-q", "origin", "main"]);
+    let ahead = dir.path().join("ahead");
+    git(dir.path(), &["clone", "-q", "origin.git", "ahead"]);
+    std::fs::write(ahead.join("MORE"), "more\n").unwrap();
+    git(&ahead, &["add", "."]);
+    git(&ahead, &["commit", "-q", "-m", "ahead"]);
+    git(&ahead, &["push", "-q", "origin", "main"]);
+
+    let origin_main = git(&origin, &["rev-parse", "refs/heads/main"]);
+    let checkout_head = git(&co, &["rev-parse", "HEAD"]);
+    assert_ne!(checkout_head, origin_main, "setup: origin must be ahead");
+    // Not fetched yet: the checkout has no `origin/main` remote-tracking ref.
+    assert_eq!(git(&co, &["for-each-ref", "refs/remotes/origin/main"]), "");
+
+    // Open without a base, then drain.
+    let out = open_and_drain(&cfg, "T-8");
+    assert_eq!(out["created"], true);
+
+    // The worktree starts at the fetched origin/main, not the checkout's HEAD.
+    let wt_head = git(&dir.path().join("wt/T-8"), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        wt_head, origin_main,
+        "worktree must start at the fetched origin/main"
+    );
+
+    // The fetch created the remote-tracking ref, and the record's base is it.
+    assert_eq!(git(&co, &["rev-parse", "origin/main"]), origin_main);
+    let st = state(&cfg);
+    assert_eq!(st["tickets"][0]["base"], "origin/main");
+}
+
+#[test]
+fn f4_a_checkout_without_a_remote_starts_the_worktree_at_the_checkout_head() {
+    let tools = fake_tools("2.47.3", true);
+    let (dir, cfg) = rig(Some(&tools));
+    let co = dir.path().join("checkout");
+
+    // The checkout has no remote at all: the fetch fails silently, and the
+    // ticket still opens.
+    assert_eq!(git(&co, &["remote"]), "");
+
+    let out = open_and_drain(&cfg, "T-9");
+    assert_eq!(out["created"], true);
+
+    // The worktree starts at the checkout's HEAD, and the record's base is
+    // null.
+    let wt_head = git(&dir.path().join("wt/T-9"), &["rev-parse", "HEAD"]);
+    assert_eq!(wt_head, git(&co, &["rev-parse", "HEAD"]));
+    assert_eq!(state(&cfg)["tickets"][0]["base"], serde_json::Value::Null);
+}
+
+#[test]
+fn f4_an_opened_ticket_that_names_a_base_starts_the_worktree_there() {
+    let tools = fake_tools("2.47.3", true);
+    let (dir, cfg) = rig(Some(&tools));
+    let co = dir.path().join("checkout");
+    let origin = dir.path().join("origin.git");
+
+    // An `origin` the checkout knows but has never fetched: it is seeded
+    // through a throwaway clone, because a push from the checkout would
+    // already create its `origin/main` remote-tracking ref.
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    let origin_url = origin.to_string_lossy();
+    git(&co, &["remote", "add", "origin", origin_url.as_ref()]);
+    let seed = dir.path().join("seed");
+    git(dir.path(), &["clone", "-q", "checkout", "seed"]);
+    git(&seed, &["remote", "set-url", "origin", origin_url.as_ref()]);
+    git(&seed, &["push", "-q", "origin", "main"]);
+    let first = git(&co, &["rev-parse", "HEAD"]);
+
+    // Open with a named base: no fetch, the worktree starts at that commit.
+    run(&cfg, &["open", "T-10", "--base", &first]);
+    let out = run(&cfg, &["drain"]);
+    let opened = out
+        .lines()
+        .map(json)
+        .find(|l| l["outcome"] == "ticket_opened")
+        .unwrap_or_else(|| panic!("no ticket_opened in:\n{out}"));
+    assert_eq!(opened["created"], true);
+
+    let wt = dir.path().join("wt/T-10");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), first);
+    assert_eq!(state(&cfg)["tickets"][0]["base"], first.as_str());
+    // No fetch happened: the remote-tracking ref was never created.
+    assert_eq!(git(&co, &["for-each-ref", "refs/remotes/origin/main"]), "");
+}
+
+#[test]
+fn f4_opening_a_ticket_does_not_move_the_checkout_head() {
+    let tools = fake_tools("2.47.3", true);
+    let (dir, cfg) = rig(Some(&tools));
+    let co = dir.path().join("checkout");
+    let origin = dir.path().join("origin.git");
+
+    // A bare `origin` one commit ahead of the checkout.
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    let origin_url = origin.to_string_lossy();
+    git(&co, &["remote", "add", "origin", origin_url.as_ref()]);
+    git(&co, &["push", "-q", "origin", "main"]);
+    let ahead = dir.path().join("ahead");
+    git(dir.path(), &["clone", "-q", "origin.git", "ahead"]);
+    std::fs::write(ahead.join("MORE"), "more\n").unwrap();
+    git(&ahead, &["add", "."]);
+    git(&ahead, &["commit", "-q", "-m", "ahead"]);
+    git(&ahead, &["push", "-q", "origin", "main"]);
+
+    // The checkout's own state before opening.
+    let head_before = git(&co, &["rev-parse", "HEAD"]);
+    let branch_before = git(&co, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let status_before = git(&co, &["status", "--porcelain"]);
+
+    let out = open_and_drain(&cfg, "T-11");
+    assert_eq!(out["created"], true);
+
+    // The fetch updated only remote-tracking refs: the checkout's own
+    // branch, HEAD and working tree are unchanged.
+    assert_eq!(git(&co, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        git(&co, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch_before
+    );
+    assert_eq!(git(&co, &["status", "--porcelain"]), status_before);
+}
