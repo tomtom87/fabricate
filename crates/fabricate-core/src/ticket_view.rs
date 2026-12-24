@@ -7,7 +7,9 @@
 //! jobs currently running for it. It reuses the existing lock-free readers
 //! ([`TicketReader`], [`PlanReader`], [`CodeReader`], [`GateReader`],
 //! [`PmReader`], [`MergeReader`], [`LaneReader`]) and the inbox audit
-//! trail; it takes no lock and writes nothing.
+//! trail; a Plant Manager decision rejected for having no route counts as
+//! one of the ticket's events, in emit order. It takes no lock and writes
+//! nothing.
 
 use std::collections::HashMap;
 use std::fs;
@@ -33,9 +35,10 @@ const SPEC_BYTES: usize = 16_000;
 /// How many of a ticket's events a detail view keeps.
 const KEEP_EVENTS: usize = 20;
 
-/// What both [`list`] and [`detail`] read once per call: the whole inbox
-/// history and the lane snapshot. Everything per-ticket is derived from
-/// these plus the individual record files.
+/// What both [`list`] and [`detail`] read once per call: the inbox history
+/// — `events/` and `processed/`, plus the Plant Manager decisions that
+/// were rejected for having no route — and the lane snapshot. Everything
+/// per-ticket is derived from these plus the individual record files.
 struct Ctx<'a> {
     cfg: &'a Config,
     history: Vec<Event>,
@@ -45,7 +48,29 @@ struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     fn load(cfg: &'a Config) -> Result<Self, String> {
         let inbox = Inbox::attach(&cfg.factory.state_root);
-        let history = inbox.history().map_err(|e| e.to_string())?;
+        let mut history = inbox.history().map_err(|e| e.to_string())?;
+        // A Plant Manager decision with no route is rejected to
+        // `inbox/rejected/` with its reason and no job is queued, but the
+        // view still counts it as one of the ticket's events; rejected
+        // events of any other kind stay out.
+        if let Ok(rd) = fs::read_dir(inbox.rejected_dir()) {
+            for entry in rd.filter_map(Result::ok) {
+                let path = entry.path();
+                if !path.is_file() || !Inbox::is_event_file(&path) {
+                    continue;
+                }
+                let Ok(event) = inbox.read(&path) else {
+                    continue;
+                };
+                if matches!(
+                    event.kind.as_str(),
+                    "pm.approved" | "pm.revise" | "pm.respec"
+                ) {
+                    history.push(event);
+                }
+            }
+        }
+        history.sort_by(|a, b| a.id.cmp(&b.id));
         let lanes = LaneReader::new(&cfg.factory.state_root, &cfg.lanes)
             .snapshot()
             .map_err(|e| e.to_string())?;
