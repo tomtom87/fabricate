@@ -86,6 +86,8 @@ pub struct Config {
     pub watchdog: WatchdogConfig,
     #[serde(default)]
     pub webhook: WebhookConfig,
+    #[serde(default)]
+    pub backlog: BacklogConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -678,6 +680,57 @@ pub struct CiConfig {
     /// or `pr.updated`.
     #[serde(default)]
     pub required: Vec<String>,
+}
+
+/// The order of the backlog feed's candidates (the feeder stage comes in
+/// the next slice of #24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BacklogOrder {
+    /// Lowest created time first.
+    #[default]
+    Oldest,
+    /// Highest created time first.
+    Newest,
+    /// Issues with a milestone first, by milestone due date; issues
+    /// without a due date after those with one, then issues without a
+    /// milestone; ties by oldest first.
+    Milestone,
+}
+
+/// The backlog feed (the next slice of #24): which open issues are
+/// candidates and in what order. Off by default: the feeder is off
+/// unless turned on. Nothing reads this yet.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogConfig {
+    /// The feeder is off unless turned on. Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Only open issues carrying this label are candidates; none means
+    /// every open issue.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The order of the candidates. Default `oldest`.
+    #[serde(default)]
+    pub order: BacklogOrder,
+}
+
+impl BacklogConfig {
+    /// `[backlog] enabled`: default false, the feeder is off unless
+    /// turned on.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    /// `[backlog] label`: only open issues carrying it are candidates;
+    /// `None` means every open issue.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+    /// `[backlog] order`: default `oldest`.
+    pub fn order(&self) -> BacklogOrder {
+        self.order
+    }
 }
 
 /// The merge-train's post-merge deploy hook (docs/merge.md): an optional

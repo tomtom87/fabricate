@@ -1,4 +1,4 @@
-use fabricate_core::config::{Config, ConfigError, LaneConfig, MergeMethod};
+use fabricate_core::config::{BacklogOrder, Config, ConfigError, LaneConfig, MergeMethod};
 
 const SAMPLE: &str = r#"
 [factory]
@@ -239,4 +239,47 @@ fn deploy_rejects_a_zero_timeout_and_unknown_keys() {
         Config::from_toml_str(&unknown),
         Err(ConfigError::Parse(_))
     ));
+}
+
+#[test]
+fn backlog_defaults_to_disabled_no_label_and_oldest() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(!cfg.backlog.enabled());
+    assert_eq!(cfg.backlog.label(), None);
+    assert_eq!(cfg.backlog.order(), BacklogOrder::Oldest);
+}
+
+#[test]
+fn backlog_parses_enabled_label_and_milestone_order() {
+    let s =
+        format!("{SAMPLE}\n[backlog]\nenabled = true\nlabel = \"ready\"\norder = \"milestone\"\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert!(cfg.backlog.enabled());
+    assert_eq!(cfg.backlog.label(), Some("ready"));
+    assert_eq!(cfg.backlog.order(), BacklogOrder::Milestone);
+}
+
+#[test]
+fn backlog_parses_newest_order() {
+    let s = format!("{SAMPLE}\n[backlog]\norder = \"newest\"\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(cfg.backlog.order(), BacklogOrder::Newest);
+}
+
+#[test]
+fn backlog_rejects_an_unknown_order() {
+    let s = format!("{SAMPLE}\n[backlog]\norder = \"random\"\n");
+    match Config::from_toml_str(&s) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("random"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn backlog_rejects_unknown_keys() {
+    let s = format!("{SAMPLE}\n[backlog]\nshuffle = true\n");
+    match Config::from_toml_str(&s) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("shuffle"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
 }

@@ -10,7 +10,7 @@ use std::path::Path;
 use fabricate_core::config::{Config, MergeMethod};
 use fabricate_core::forge::{
     forge_for, CiCheck, CiCheckEntry, CiCheckOutcome, CiStatus, Forge, ForgeError, Issue,
-    PullRequest, PullRequestSpec, RepoRef,
+    ListedIssue, PullRequest, PullRequestSpec, RepoRef,
 };
 
 struct Rig {
@@ -311,6 +311,130 @@ fn github_reads_an_issue() {
     assert!(
         !log.contains("tok-123"),
         "the token must not be an argument: {log}"
+    );
+}
+
+/// The GitHub adapter lists the open issues with one read-only `gh issue
+/// list` call, issues only, never pull requests. Each issue is parsed into
+/// a `ListedIssue`: the label names, `created_at` from `createdAt` (ISO
+/// 8601, so string order is time order), and the milestone title and due
+/// date when the issue has a milestone with one, `None`/`None` otherwise.
+/// The token reaches `gh` only in its environment, never on its command
+/// line.
+#[test]
+fn github_lists_open_issues_with_gh() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}case \"$1 $2\" in 'issue list') echo '[{{\"number\":12,\"title\":\"T-12: Fix the bug\",\"labels\":[{{\"name\":\"ready\"}},{{\"name\":\"core\"}}],\"createdAt\":\"2026-12-01T10:00:00Z\",\"milestone\":{{\"title\":\"v1\",\"dueOn\":\"2026-12-31\"}}}},{{\"number\":7,\"title\":\"T-7: Add the feature\",\"labels\":[],\"createdAt\":\"2026-11-20T08:30:00Z\",\"milestone\":null}}]';; esac"
+        ),
+        Some("tok-123"),
+    );
+    let f = forge_for(&r.cfg).unwrap();
+    assert_eq!(
+        f.list_issues(&spec().repo, None).unwrap(),
+        vec![
+            ListedIssue {
+                number: 12,
+                title: "T-12: Fix the bug".into(),
+                labels: vec!["ready".into(), "core".into()],
+                created_at: "2026-12-01T10:00:00Z".into(),
+                milestone: Some("v1".into()),
+                milestone_due: Some("2026-12-31".into()),
+            },
+            ListedIssue {
+                number: 7,
+                title: "T-7: Add the feature".into(),
+                labels: Vec::new(),
+                created_at: "2026-11-20T08:30:00Z".into(),
+                milestone: None,
+                milestone_due: None,
+            },
+        ]
+    );
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains(
+            "issue list --repo o/n --state open --limit 1000 --json number,title,labels,createdAt,milestone"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("token-set"), "{log}");
+    assert!(
+        !log.contains("tok-123"),
+        "the token must not be an argument: {log}"
+    );
+}
+
+/// `list_issues` with a label runs the same read-only `gh issue list`
+/// call with `--label <label>` appended.
+#[test]
+fn list_issues_with_a_label_passes_the_label_flag() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'issue list') echo '[]';; esac"),
+        Some("tok-123"),
+    );
+    forge_for(&r.cfg)
+        .unwrap()
+        .list_issues(&spec().repo, Some("ready"))
+        .unwrap();
+    let log = std::fs::read_to_string(r.dir.path().join("gh.log")).unwrap();
+    assert!(
+        log.contains(
+            "issue list --repo o/n --state open --limit 1000 --json number,title,labels,createdAt,milestone --label ready"
+        ),
+        "{log}"
+    );
+}
+
+/// An empty `gh issue list` answer is an empty list, not an error.
+#[test]
+fn an_empty_issue_list_is_an_empty_vec() {
+    let r = rig(
+        "github",
+        &format!("{LOG}case \"$1 $2\" in 'issue list') echo '[]';; esac"),
+        Some("tok-123"),
+    );
+    assert_eq!(
+        forge_for(&r.cfg)
+            .unwrap()
+            .list_issues(&spec().repo, None)
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+/// A forge refusal (401/403) on the issue list is `Refused`, with the
+/// token scrubbed.
+#[test]
+fn github_issue_list_refused_is_refused() {
+    let r = rig(
+        "github",
+        &format!(
+            "{LOG}echo 'HTTP 403: Resource not accessible by personal access token (tok-403)' >&2; exit 1"
+        ),
+        Some("tok-403"),
+    );
+    let err = forge_for(&r.cfg)
+        .unwrap()
+        .list_issues(&spec().repo, None)
+        .unwrap_err();
+    let ForgeError::Refused(m) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(m.contains("403"), "{m}");
+    assert!(!m.contains("tok-403"), "{m}");
+}
+
+/// A forge that does not list issues keeps the trait's default: it
+/// reports `Unsupported` without touching the forge at all.
+#[test]
+fn a_forge_that_does_not_list_issues_reports_unsupported() {
+    let err = NoIssueForge.list_issues(&spec().repo, None).unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::Unsupported("this forge cannot list issues".into())
     );
 }
 
