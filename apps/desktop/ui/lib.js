@@ -235,6 +235,91 @@ export function reviewQueue(statusResult) {
   return out;
 }
 
+const CI_STATUS_TEXT = {
+  passed: "CI passed",
+  pending: "CI pending",
+  failed: "CI failed",
+  timed_out: "CI timed out",
+};
+const CI_STATUS_TONE = {
+  passed: "ok",
+  pending: "warn",
+  failed: "bad",
+  timed_out: "bad",
+};
+
+/**
+ * The check names of one missing/failing/timed_out list: each
+ * entry's `name`, an entry that is a plain string being its own
+ * name; malformed entries are skipped, a non-array list is empty.
+ */
+function ciCheckNames(list) {
+  if (!Array.isArray(list)) return [];
+  const names = [];
+  for (const c of list) {
+    if (typeof c === "string") names.push(c);
+    else if (c !== null && typeof c === "object" && typeof c.name === "string")
+      names.push(c.name);
+  }
+  return names;
+}
+
+/**
+ * The CI result of one ticket in the Review & Gates view, read from
+ * the `ci` section of one gui_project_status result (ci-status): the
+ * entry of `status.ci.items` whose `ticket` equals `ticket`, as
+ * {status, text, tone}. `status` is the entry's status (`"pending"`,
+ * `"passed"`, `"failed"` or `"timed_out"`); `text` is the status line
+ * (`CI passed`, `CI pending`, `CI failed` or `CI timed out`) followed,
+ * when non-empty, by ` · missing: <names>`, ` · failing: <names>` and
+ * ` · timed out: <names>` — the check names from each entry's `name`
+ * (an entry that is a plain string is its own name), joined with `, `
+ * — and, when `refused` is true, by ` · refused: <reason>`; `tone` is
+ * `"ok"` for passed, `"warn"` for pending and `"bad"` for failed and
+ * timed out. A ticket with no entry, a missing statusResult, a missing
+ * status, a missing or non-object ci, or malformed fields give
+ * {status: null, text: "No CI result recorded.", tone: "none"} and
+ * never throw.
+ */
+export function ciModel(statusResult, ticket) {
+  const none = { status: null, text: "No CI result recorded.", tone: "none" };
+  const sr =
+    statusResult !== null && typeof statusResult === "object" ? statusResult : null;
+  const status =
+    sr !== null && sr.status !== null && typeof sr.status === "object"
+      ? sr.status
+      : null;
+  const ci =
+    status !== null &&
+    status.ci !== null &&
+    typeof status.ci === "object" &&
+    !Array.isArray(status.ci)
+      ? status.ci
+      : null;
+  const items = ci !== null && Array.isArray(ci.items) ? ci.items : [];
+  const entry = items.find(
+    (e) =>
+      e !== null && typeof e === "object" && !Array.isArray(e) && e.ticket === ticket,
+  );
+  if (entry === undefined) return none;
+  const line = CI_STATUS_TEXT[entry.status];
+  const tone = CI_STATUS_TONE[entry.status];
+  if (line === undefined || tone === undefined) return none;
+  let text = line;
+  const append = (label, list) => {
+    const names = ciCheckNames(list);
+    if (names.length > 0) text += ` · ${label}: ${names.join(", ")}`;
+  };
+  append("missing", entry.missing);
+  append("failing", entry.failing);
+  append("timed out", entry.timed_out);
+  if (entry.refused === true) {
+    const reason = typeof entry.reason === "string" ? entry.reason : "";
+    text += ` · refused: ${reason}`;
+  }
+  return { status: entry.status, text, tone };
+}
+
 /**
  * The Factory Floor merge-train section of one gui_project_status
  * result: the queue in queue order (position 1 is the head) and the

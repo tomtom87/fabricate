@@ -8,6 +8,7 @@ import {
   projectBadge,
   floorModel,
   reviewQueue,
+  ciModel,
   mergeTrainModel,
   graphModel,
   configRows,
@@ -317,6 +318,142 @@ test("reviewQueue: held gates and PM reviews, in ticket order", () => {
 
 test("reviewQueue: null input is an empty queue", () => {
   assert.deepEqual(reviewQueue(null), []);
+});
+
+// ---- CI result (ci-review-view) ----
+
+const NO_CI_MODEL = { status: null, text: "No CI result recorded.", tone: "none" };
+
+// One `ci` section entry, the shape of `ci_result` in project_view.
+const CI_ENTRY = {
+  ticket: "GH-1",
+  status: "pending",
+  event: "ci.pending",
+  number: 7,
+  commit: "deadbeef",
+  missing: [],
+  failing: [],
+  timed_out: [],
+  refused: false,
+  reason: null,
+};
+
+const withCi = (items) => ({ project: "alpha", status: { ci: { items } } });
+
+test("ciModel: a passed entry gives CI passed with tone ok", () => {
+  const m = ciModel(
+    withCi([{ ...CI_ENTRY, ticket: "GH-105", status: "passed", event: "ci.passed" }]),
+    "GH-105",
+  );
+  assert.deepEqual(m, { status: "passed", text: "CI passed", tone: "ok" });
+});
+
+test("ciModel: a failed entry with failing names the failing checks with tone bad", () => {
+  const m = ciModel(
+    withCi([
+      {
+        ...CI_ENTRY,
+        ticket: "GH-102",
+        status: "failed",
+        event: "ci.failed",
+        failing: [
+          { name: "ci/build", url: "https://ci.example.com/build/7" },
+          { name: "CI / test", url: "https://github.com/tom/alpha/runs/7" },
+        ],
+      },
+    ]),
+    "GH-102",
+  );
+  assert.deepEqual(m, {
+    status: "failed",
+    text: "CI failed · failing: ci/build, CI / test",
+    tone: "bad",
+  });
+});
+
+test("ciModel: a pending entry with missing names the missing checks with tone warn", () => {
+  const m = ciModel(
+    withCi([
+      {
+        ...CI_ENTRY,
+        ticket: "GH-104",
+        status: "pending",
+        event: "ci.pending",
+        missing: ["CI / docs", "CI / lint"],
+      },
+    ]),
+    "GH-104",
+  );
+  assert.deepEqual(m, {
+    status: "pending",
+    text: "CI pending · missing: CI / docs, CI / lint",
+    tone: "warn",
+  });
+});
+
+test("ciModel: a timed-out entry names the timed-out checks with tone bad", () => {
+  const m = ciModel(
+    withCi([
+      {
+        ...CI_ENTRY,
+        ticket: "GH-101",
+        status: "timed_out",
+        event: "ci.timed_out",
+        timed_out: [{ name: "CI / test", url: "https://github.com/tom/alpha/runs/7" }],
+      },
+    ]),
+    "GH-101",
+  );
+  assert.deepEqual(m, {
+    status: "timed_out",
+    text: "CI timed out · timed out: CI / test",
+    tone: "bad",
+  });
+});
+
+test("ciModel: a refused entry mentions the refusal reason", () => {
+  const m = ciModel(
+    withCi([
+      {
+        ...CI_ENTRY,
+        ticket: "GH-103",
+        status: "failed",
+        event: "ci.failed",
+        refused: true,
+        reason: "403 Forbidden",
+      },
+    ]),
+    "GH-103",
+  );
+  assert.deepEqual(m, {
+    status: "failed",
+    text: "CI failed · refused: 403 Forbidden",
+    tone: "bad",
+  });
+});
+
+test("ciModel: a ticket without an entry gives No CI result recorded. without throwing", () => {
+  const r = withCi([
+    { ...CI_ENTRY, ticket: "GH-102", status: "passed", event: "ci.passed" },
+  ]);
+  assert.deepEqual(ciModel(r, "GH-999"), NO_CI_MODEL);
+});
+
+test("ciModel: a missing ci section and null or undefined input give No CI result recorded. without throwing", () => {
+  for (const r of [
+    null,
+    undefined,
+    {},
+    { project: "alpha" },
+    { project: "alpha", status: null },
+    { project: "alpha", status: {} },
+    { project: "alpha", status: { ci: null } },
+    { project: "alpha", status: { ci: "nope" } },
+    { project: "alpha", status: { ci: { items: null } } },
+    { project: "alpha", status: { ci: { items: "nope" } } },
+  ]) {
+    assert.deepEqual(ciModel(r, "GH-102"), NO_CI_MODEL, JSON.stringify(r));
+  }
 });
 
 test("floorModel: real project_status items (no per-item open field) fill the lanes", () => {
