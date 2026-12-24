@@ -336,7 +336,7 @@ fn run_cmd(ctx: &Ctx, cmd: &[String], what: &str) -> Outcome {
             format!("{what}: no command is configured"),
         );
     }
-    let (ok, text) = coder::run(cmd, ctx.wt, "", &[("FABRICATE_PHASE", "gate".into())]);
+    let (ok, text) = coder::run_clean(cmd, ctx.wt, "", &[("FABRICATE_PHASE", "gate".into())]);
     Outcome {
         status: if ok {
             CheckStatus::Pass
