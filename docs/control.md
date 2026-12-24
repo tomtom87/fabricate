@@ -19,6 +19,18 @@ directly.
 | `{"cmd":"resolve","ticket":"T-1","decision":"pass","reason":"..","by":".."}` | `gate.resolve`; `decision` is `pass` or `fail`; refused unless the ticket's gate is held |
 | `{"cmd":"metrics","since_ms":N}` | nothing (read-only; `since_ms` optional); replies `{"ok":true,"metrics":{...}}`, see [metrics.md](metrics.md) |
 
+`open` with no `base` starts the ticket from the fetched remote base: the
+dispatcher first runs `git fetch <remote> <base>` in the `[repo] checkout`
+(best effort — a failed fetch is not an error and rejects nothing), letting
+`<remote>` be `[merge] remote` (default `origin`) and `<base>` be `[merge]
+base` (default `main`). When `<remote>/<base>` exists afterwards the
+worktree and its `fabricate/<ticket>` branch start from it and the ticket's
+`base` is `<remote>/<base>`; when it does not (no such remote, a failed
+fetch, never fetched) they start from the checkout's HEAD with a null
+`base`. A named `base` is used as-is, with no fetch. The fetch updates only
+remote-tracking refs: the checkout's own branch, HEAD and working tree are
+never changed.
+
 A reply is `{"ok":true,"event_id":"...","kind":"..."}` or
 `{"ok":false,"error":"..."}`. Bad JSON, an unknown `cmd`, a missing field
 and an invalid ticket name are errors, not panics, and emit nothing. Kinds

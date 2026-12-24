@@ -121,6 +121,20 @@ pub fn probe_machine(cfg: &Config) -> MachineProfile {
     })
 }
 
+/// Run a git command in `checkout` with the configured git program and
+/// report whether it exited 0. A spawn failure counts as a failure. Used for
+/// the best-effort base fetch when opening a ticket.
+fn git_ok(git: &str, checkout: &Path, args: &[&str]) -> bool {
+    std::process::Command::new(git)
+        .arg("-C")
+        .arg(checkout)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct Dispatcher {
     cfg: Config,
@@ -417,6 +431,37 @@ impl Dispatcher {
             return self.reject(path, file, format!("cannot create {}: {e}", root.display()));
         }
 
+        // A new ticket without a named base starts from the fetched remote
+        // base: fetch `[merge] remote`/`[merge] base` best effort in the
+        // checkout and, when `<remote>/<base>` exists afterwards, start the
+        // worktree and its branch from it. A fetch that fails (no such
+        // remote, offline, or an unsafe configured ref) is not an error and
+        // rejects nothing: the worktree falls back to the checkout's HEAD
+        // and the record's base stays null. A named base is used as-is, and
+        // a replay of an open ticket returned above without fetching.
+        let base = match req.base.as_deref() {
+            Some(named) => Some(named.to_owned()),
+            None => {
+                let remote = self.cfg.merge.remote();
+                let base_ref = self.cfg.merge.base();
+                if worktree::safe_arg("merge remote", remote).is_ok()
+                    && worktree::safe_arg("merge base", base_ref).is_ok()
+                {
+                    // Best effort: a failed fetch is not an error.
+                    let _ = git_ok(self.cfg.tools.git(), checkout, &["fetch", remote, base_ref]);
+                    let tracking = format!("{remote}/{base_ref}");
+                    let exists = git_ok(
+                        self.cfg.tools.git(),
+                        checkout,
+                        &["rev-parse", "--verify", "--quiet", tracking.as_str()],
+                    );
+                    exists.then_some(tracking)
+                } else {
+                    None
+                }
+            }
+        };
+
         let profile = self.record_machine_profile()?;
         let tools = WorktreeTools {
             git: self.cfg.tools.git().to_owned(),
@@ -426,7 +471,7 @@ impl Dispatcher {
             checkout,
             path: &wt_path,
             branch: &branch,
-            base: req.base.as_deref(),
+            base: base.as_deref(),
         };
         if let Err(e) = worktree::add_worktree(profile.backend, &tools, &wt_req) {
             return self.reject(path, file, e.to_string());
@@ -439,7 +484,7 @@ impl Dispatcher {
                 path: wt_path.clone(),
                 backend: profile.backend,
                 reason: profile.reason.clone(),
-                base: req.base.clone(),
+                base: base.clone(),
                 event_id: event.id.clone(),
             },
         )?;
