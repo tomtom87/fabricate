@@ -591,7 +591,43 @@ fn run_ci(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
     match forge.ci_status(&repo, &commit) {
         // No checks reported yet (the `None` fold) or still running.
         Ok(CiStatus::Pending) | Ok(CiStatus::None) => Ok(("ci.pending", base)),
-        Ok(CiStatus::Passed) => Ok(("ci.passed", base)),
+        Ok(CiStatus::Passed) => {
+            // `[ci] required`: the fold passed, but `ci.passed` is
+            // announced only if every required name is present with
+            // outcome `passed`, matched exactly.
+            if !cfg.ci.required.is_empty() {
+                let checks = match forge.ci_checks(&repo, &commit) {
+                    Ok(checks) => checks,
+                    // The fold just read the same two calls successfully;
+                    // a failure here keeps the plain `ci.passed` shape.
+                    Err(_) => return Ok(("ci.passed", base)),
+                };
+                let missing: Vec<&str> = cfg
+                    .ci
+                    .required
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !checks.iter().any(|c| c.name.as_str() == *name))
+                    .collect();
+                if !missing.is_empty() {
+                    // A required check has not reported yet: pending, so a
+                    // later `ci.requested` or `pr.updated` re-reads it.
+                    let mut payload = base.clone();
+                    payload["missing"] = json!(missing);
+                    return Ok(("ci.pending", payload));
+                }
+                let pending = cfg.ci.required.iter().any(|name| {
+                    checks
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .is_some_and(|c| c.outcome != CiCheckOutcome::Passed)
+                });
+                if pending {
+                    return Ok(("ci.pending", base));
+                }
+            }
+            Ok(("ci.passed", base))
+        }
         Ok(CiStatus::Failed { failing }) => {
             // A `Failed` fold whose check runs include a `timed_out`
             // conclusion announces `ci.timed_out` instead of `ci.failed`,

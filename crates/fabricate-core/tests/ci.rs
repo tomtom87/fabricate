@@ -33,6 +33,18 @@ struct Rig {
 /// The `[repo]` names the forge but has no checkout: the stage reads no repo
 /// of the factory's.
 fn rig(dispatch: &str, ci_enabled: bool) -> Rig {
+    let ci = if ci_enabled {
+        "[ci]\nenabled = true\n"
+    } else {
+        ""
+    };
+    rig_with_ci(dispatch, ci)
+}
+
+/// `rig`, but with the `[ci]` section given verbatim (so a test can set
+/// `[ci] required`); an empty section leaves the stage disabled, like
+/// `rig(_, false)`.
+fn rig_with_ci(dispatch: &str, ci: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let gh_body = format!(
         r#"
@@ -43,11 +55,6 @@ echo "$*" >> "$here/gh.log"
         dispatch = dispatch,
     );
     let gh = script(dir.path(), "gh", &gh_body);
-    let ci = if ci_enabled {
-        "[ci]\nenabled = true\n"
-    } else {
-        ""
-    };
     let toml = format!(
         r#"
 [factory]
@@ -236,6 +243,84 @@ fn a_pr_opened_with_a_running_check_announces_ci_pending() {
 #[test]
 fn a_pr_opened_with_all_green_checks_announces_ci_passed() {
     let r = rig(GREEN, true);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.passed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+}
+
+#[test]
+fn a_missing_required_check_announces_ci_pending_with_the_missing_names() {
+    // Every check is green, but the required name `CI / docs` has not
+    // reported yet: the fold would be `Passed`, yet the stage announces
+    // `ci.pending` naming the missing required check in `missing`, so a
+    // later `ci.requested` or `pr.updated` re-reads it.
+    let ci = "[ci]\nenabled = true\nrequired = [\"CI / test\", \"CI / docs\"]\n";
+    let r = rig_with_ci(GREEN, ci);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.pending");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+    assert_eq!(d["missing"], json!(["CI / docs"]));
+    // The inbox's history holds exactly one announced `ci.*` event.
+    let ci_events = r.ci_events();
+    assert_eq!(ci_events.len(), 1, "{ci_events:?}");
+    assert_eq!(ci_events[0].kind, "ci.pending");
+}
+
+#[test]
+fn a_pr_opened_with_every_required_check_passing_announces_ci_passed() {
+    // Every check is green and the only required name is present with
+    // outcome `passed`: the stage announces `ci.passed`.
+    let ci = "[ci]\nenabled = true\nrequired = [\"CI / test\"]\n";
+    let r = rig_with_ci(GREEN, ci);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.passed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+    // The inbox's history holds exactly one announced `ci.*` event.
+    let ci_events = r.ci_events();
+    assert_eq!(ci_events.len(), 1, "{ci_events:?}");
+    assert_eq!(ci_events[0].kind, "ci.passed");
+}
+
+#[test]
+fn a_failing_required_check_announces_ci_failed() {
+    // The required check `CI / test` failed: the `Failed` fold keeps its
+    // current event, `ci.failed` with the failing checks.
+    let ci = "[ci]\nenabled = true\nrequired = [\"CI / test\"]\n";
+    let r = rig_with_ci(FAILING, ci);
+    let reports = r.pr_opened();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.failed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], "deadbeef");
+    assert_eq!(
+        d["failing"],
+        json!([
+            {"name": "ci/build", "url": "https://ci.example.com/build/7"},
+            {"name": "CI / test", "url": "https://github.com/o/n/runs/7"},
+        ])
+    );
+}
+
+#[test]
+fn a_pr_opened_with_an_empty_required_list_announces_ci_passed() {
+    // An empty `required` list changes nothing: the `Passed` fold
+    // announces `ci.passed` as before.
+    let ci = "[ci]\nenabled = true\nrequired = []\n";
+    let r = rig_with_ci(GREEN, ci);
     let reports = r.pr_opened();
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert_eq!(reports[0].result, "ci.passed");

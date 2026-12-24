@@ -209,6 +209,25 @@ fn deploy_defaults_to_an_empty_command_and_600_second_timeout() {
 }
 
 #[test]
+fn ci_required_defaults_to_empty() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(cfg.ci.required.is_empty());
+    let s = format!("{SAMPLE}\n[ci]\nenabled = true\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert!(cfg.ci.enabled);
+    assert!(cfg.ci.required.is_empty());
+}
+
+#[test]
+fn ci_rejects_unknown_keys() {
+    let s = format!("{SAMPLE}\n[ci]\nenabled = true\nenabled_typo = true\n");
+    assert!(matches!(
+        Config::from_toml_str(&s),
+        Err(ConfigError::Parse(_))
+    ));
+}
+
+#[test]
 fn deploy_rejects_a_zero_timeout_and_unknown_keys() {
     let zero = format!("{SAMPLE}\n[deploy]\ncommand = [\"x\"]\ntimeout_secs = 0\n");
     assert!(matches!(

@@ -72,6 +72,26 @@ concluded `timed_out` is `timed_out`, and a commit status is never
 `timed_out`. A 401/403 is `ForgeError::Refused`, reported and not retried,
 as for `ci_status`.
 
+## Required checks
+
+`[ci] required` is a list of check names, default empty. When it is set and
+the fold is `Passed`, the stage reads the checks through `Forge::ci_checks`
+and announces `ci.passed` only if every required name is present with
+outcome `passed`, matched exactly:
+
+```toml
+[ci]
+enabled = true
+required = ["CI / test", "CI / docs"]
+```
+
+A required check that has not reported yet announces `ci.pending` with
+`missing` (the missing names); a required check that is present but still
+`pending` announces `ci.pending`. Both stay pending until the next
+`ci.requested` or `pr.updated` re-reads them. A failing required check
+arrives with the `Failed` fold, as `ci.failed`. With `required` empty (the
+default) the behaviour is unchanged.
+
 ## Events
 
 The stage announces exactly one event, and every one carries the `ticket`,
@@ -79,8 +99,8 @@ The stage announces exactly one event, and every one carries the `ticket`,
 
 | Event | When | Payload (plus ticket, number, commit) |
 |---|---|---|
-| `ci.pending` | the fold is `Pending` or `None` (nothing reported yet) | — |
-| `ci.passed` | the fold is `Passed` | — |
+| `ci.pending` | the fold is `Pending` or `None` (nothing reported yet), or a `[ci] required` check is missing or still `pending` | `missing`: the missing required check names, when any required check has not reported yet |
+| `ci.passed` | the fold is `Passed` and every `[ci] required` name is present with outcome `passed` (or `required` is empty) | — |
 | `ci.timed_out` | the fold is `Failed` and at least one check run concluded `timed_out` | `timed_out`: the timed-out checks, each with `name` and `url`; `failing`: the other failing checks, may be empty |
 | `ci.failed` | the fold is `Failed` with no timed-out check run | `failing`: the failing checks, each with `name` and `url` |
 | `ci.failed` | the forge refused the read (401/403) | `refused: true`, `reason` |
