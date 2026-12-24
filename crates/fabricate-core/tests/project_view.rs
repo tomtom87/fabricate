@@ -728,3 +728,409 @@ fn open_questions_are_the_attention_entries_awaiting_a_person() {
         ])
     );
 }
+
+// ---- ci section (ci-status) ----
+
+/// The `ci` items: one entry per open ticket that has a `ci.*` event,
+/// in `tickets.items` order, each entry the ticket's latest `ci.*`
+/// result — a later `ci.*` event replaces the earlier one — and an
+/// open ticket without a `ci.*` event is left out.
+#[test]
+fn ci_items_shows_the_latest_ci_result_of_each_open_ticket() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+    open_ticket_at(&inbox, &cfg, "T-2", "Two");
+    open_ticket_at(&inbox, &cfg, "T-3", "Three");
+    open_ticket_at(&inbox, &cfg, "T-4", "Four");
+
+    // T-1: pending first, then passed; the passed result is the latest.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.pending",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 7, "commit": "aaa111",
+                    "missing": ["CI / docs"]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.passed",
+                "worker",
+                json!({ "ticket": "T-1", "number": 7, "commit": "bbb222" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // T-2: one failing read.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-2", "number": 8, "commit": "ccc333",
+                    "failing": [{ "name": "ci/build", "url": "https://ci.example.com/build/8" }]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // T-3: one timed-out read, with the other failing checks listed.
+    inbox
+        .emit(
+            &Event::new(
+                "ci.timed_out",
+                "worker",
+                json!({
+                    "ticket": "T-3", "number": 9, "commit": "ddd444",
+                    "timed_out": [{ "name": "CI / test", "url": "https://github.com/o/n/runs/9" }],
+                    "failing": [{ "name": "ci/lint", "url": "https://ci.example.com/lint/9" }]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // T-4: open, but no `ci.*` event.
+
+    let v = project_view::project_status(&cfg).expect("the status");
+
+    // The four tickets are all open, in the order the status lists them.
+    assert_eq!(v["tickets"]["open"], json!(4));
+    let tickets = v["tickets"]["items"].as_array().unwrap();
+    assert_eq!(
+        tickets
+            .iter()
+            .map(|t| t["ticket"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["T-1", "T-2", "T-3", "T-4"]
+    );
+
+    // The `ci` section: one entry per open ticket with a `ci.*` result,
+    // in `tickets.items` order, each the ticket's latest `ci.*` event.
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "passed",
+                    "event": "ci.passed",
+                    "number": 7,
+                    "commit": "bbb222",
+                    "missing": [],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                },
+                {
+                    "status": "failed",
+                    "event": "ci.failed",
+                    "number": 8,
+                    "commit": "ccc333",
+                    "missing": [],
+                    "failing": [{ "name": "ci/build", "url": "https://ci.example.com/build/8" }],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                },
+                {
+                    "status": "timed_out",
+                    "event": "ci.timed_out",
+                    "number": 9,
+                    "commit": "ddd444",
+                    "missing": [],
+                    "failing": [{ "name": "ci/lint", "url": "https://ci.example.com/lint/9" }],
+                    "timed_out": [{ "name": "CI / test", "url": "https://github.com/o/n/runs/9" }],
+                    "refused": false,
+                    "reason": null
+                }
+            ]
+        })
+    );
+}
+
+/// No `ci.*` events at all: the section is `{"items": []}`, even with
+/// open tickets.
+#[test]
+fn ci_items_is_empty_without_ci_events() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+    open_ticket_at(&inbox, &cfg, "T-2", "Two");
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(v["tickets"]["open"], json!(2));
+    assert_eq!(v["ci"], json!({ "items": [] }));
+}
+
+/// A later `ci.*` event for the same ticket replaces the earlier result:
+/// the status shows only the latest.
+#[test]
+fn a_later_ci_passed_replaces_the_earlier_result() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 5, "commit": "old111",
+                    "failing": [{ "name": "ci/build", "url": "https://ci.example.com/build/5" }]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.passed",
+                "worker",
+                json!({ "ticket": "T-1", "number": 6, "commit": "new222" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "passed",
+                    "event": "ci.passed",
+                    "number": 6,
+                    "commit": "new222",
+                    "missing": [],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                }
+            ]
+        })
+    );
+}
+
+/// `ci.pending` and `ci.timed_out` map to their statuses, carrying
+/// their payload arrays.
+#[test]
+fn ci_pending_and_ci_timed_out_map_to_their_statuses() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+    open_ticket_at(&inbox, &cfg, "T-2", "Two");
+
+    inbox
+        .emit(
+            &Event::new(
+                "ci.pending",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 1, "commit": "p111",
+                    "missing": ["CI / docs"]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.timed_out",
+                "worker",
+                json!({
+                    "ticket": "T-2", "number": 2, "commit": "p222",
+                    "timed_out": [{ "name": "CI / test", "url": "https://github.com/o/n/runs/2" }]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "pending",
+                    "event": "ci.pending",
+                    "number": 1,
+                    "commit": "p111",
+                    "missing": ["CI / docs"],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                },
+                {
+                    "status": "timed_out",
+                    "event": "ci.timed_out",
+                    "number": 2,
+                    "commit": "p222",
+                    "missing": [],
+                    "failing": [],
+                    "timed_out": [{ "name": "CI / test", "url": "https://github.com/o/n/runs/2" }],
+                    "refused": false,
+                    "reason": null
+                }
+            ]
+        })
+    );
+}
+
+/// A refused read is a `ci.failed` with `refused: true` and the forge's
+/// reason.
+#[test]
+fn a_refused_ci_read_gives_refused_and_the_reason() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 3, "commit": "r333",
+                    "refused": true, "reason": "401: token expired"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "failed",
+                    "event": "ci.failed",
+                    "number": 3,
+                    "commit": "r333",
+                    "missing": [],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": true,
+                    "reason": "401: token expired"
+                }
+            ]
+        })
+    );
+}
+
+/// A closed ticket with a `ci.*` event is left out of the `ci` items.
+#[test]
+fn a_closed_tickets_ci_result_is_left_out() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+    open_ticket_at(&inbox, &cfg, "T-2", "Two");
+
+    // Both get a `ci.*` event; T-2 is then closed (its record removed).
+    inbox
+        .emit(
+            &Event::new(
+                "ci.passed",
+                "worker",
+                json!({ "ticket": "T-1", "number": 1, "commit": "c111" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "ci.failed",
+                "worker",
+                json!({
+                    "ticket": "T-2", "number": 2, "commit": "c222",
+                    "failing": [{ "name": "ci/build", "url": "https://ci.example.com/build/2" }]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    std::fs::remove_file(cfg.factory.state_root.join("state/tickets/T-2.json")).unwrap();
+
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(v["tickets"]["open"], json!(1));
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "passed",
+                    "event": "ci.passed",
+                    "number": 1,
+                    "commit": "c111",
+                    "missing": [],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                }
+            ]
+        })
+    );
+}
+
+/// The `ci` section is read-only: with `ci.*` events present, the status
+/// shows them and the state tree is unchanged by the call.
+#[test]
+fn project_status_with_ci_events_writes_nothing() {
+    let (_dir, cfg) = factory();
+    let inbox = Inbox::open(&cfg.factory.state_root).unwrap();
+    open_ticket_at(&inbox, &cfg, "T-1", "One");
+    inbox
+        .emit(
+            &Event::new(
+                "ci.pending",
+                "worker",
+                json!({
+                    "ticket": "T-1", "number": 4, "commit": "w444",
+                    "missing": ["CI / docs"]
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let before = listing(&cfg.factory.state_root);
+    let v = project_view::project_status(&cfg).expect("the status");
+    assert_eq!(
+        v["ci"],
+        json!({
+            "items": [
+                {
+                    "status": "pending",
+                    "event": "ci.pending",
+                    "number": 4,
+                    "commit": "w444",
+                    "missing": ["CI / docs"],
+                    "failing": [],
+                    "timed_out": [],
+                    "refused": false,
+                    "reason": null
+                }
+            ]
+        })
+    );
+    // The state tree is unchanged by reading the status.
+    assert_eq!(listing(&cfg.factory.state_root), before);
+}

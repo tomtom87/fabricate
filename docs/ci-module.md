@@ -117,6 +117,35 @@ the forge's message. It is reported, not retried with another credential,
 another endpoint or another tool, as for the merge ([merge.md](merge.md)):
 fix the token, then send the event again.
 
+## Project status
+
+The project status (`project_view::project_status`, the `project_status`
+MCP tool and `fabricated project-status`) carries the CI results read-only
+in a top-level `ci` object, `{"items": [...]}`: one entry per open ticket
+that has a CI result, in the same order as `tickets.items`, each entry the
+ticket's latest `ci.*` event in the inbox history — a later `ci.*` event
+for the same ticket replaces the earlier result. A ticket without a `ci.*`
+event is left out, closed tickets are left out, and with no `ci.*` events
+at all the section is `{"items": []}`.
+
+Each entry is the CI result object:
+
+| Field | Value |
+|---|---|
+| `status` | the part of the event kind after `ci.`: `pending`, `passed`, `failed` or `timed_out` |
+| `event` | the event kind (`ci.pending`, `ci.passed`, `ci.failed` or `ci.timed_out`) |
+| `number` | the payload `number`, or null |
+| `commit` | the payload `commit`, or null |
+| `missing` | the payload `missing` array, or `[]` |
+| `failing` | the payload `failing` array, or `[]` |
+| `timed_out` | the payload `timed_out` array, or `[]` |
+| `refused` | true when the payload has `refused: true`, else false |
+| `reason` | the payload `reason`, or null |
+
+The section is read-only: it takes no lock, writes nothing, emits no new
+event and adds no config key, and it uses no timers, no polling and no
+sleeps (RULES.md §1).
+
 ## Off by default
 
 `[ci] enabled` is off by default. A disabled stage makes no forge call,
