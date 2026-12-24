@@ -215,7 +215,9 @@ The project status reads the train read-only: `project_status` (and the
 recently written deploy record without its `output`, and the dropped heads.
 It takes no lock and writes nothing; a missing, unreadable or malformed
 directory or file gives the empty/null values, never an error, so the status
-stays available ([mcp.md](mcp.md)).
+stays available ([mcp.md](mcp.md)). The plain-text `fabricated projects
+status` table shows the merge-train column (MERGE_TRAIN,
+`<queued>/<head or ->/<ok|failed|->`) as well.
 
 The desktop app's Factory Floor shows the same section read-only: the
 queue in queue order with the head/queued state and the last deploy line,
