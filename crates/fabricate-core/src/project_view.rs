@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::event::Event;
 use crate::gate::{CheckStatus, GateReader};
 use crate::inbox::Inbox;
 use crate::metrics;
@@ -229,6 +230,7 @@ pub fn project_status(cfg: &Config) -> Result<Value, String> {
         "open_questions": open_questions,
         "coverage": crate::coverage::coverage(&gates, &history, &open, &cfg.gates.checks()),
         "merge_train": merge_train(cfg),
+        "ci": ci_section(&open, &history),
     }))
 }
 
@@ -365,6 +367,59 @@ fn train_failed(root: &Path) -> Value {
         })
         .collect();
     Value::Array(items)
+}
+
+/// The `ci` section of the status (ci-status): `{"items": [...]}` with
+/// one entry per open ticket that has a CI result, in open-ticket
+/// order, each entry the ticket's latest `ci.*` event in the history —
+/// a later `ci.*` event for the same ticket replaces the earlier
+/// result. A ticket without a `ci.*` event is left out, so with no
+/// `ci.*` events at all the section is `{"items": []}`. Read-only over
+/// the history: no lock, no write, no new event.
+fn ci_section(open: &[Value], history: &[Event]) -> Value {
+    let mut items = Vec::new();
+    for t in open {
+        let Some(ticket) = t["ticket"].as_str() else {
+            continue;
+        };
+        let Some(latest) = history
+            .iter()
+            .rev()
+            .find(|e| is_ci_result(&e.kind) && e.payload["ticket"] == json!(ticket))
+        else {
+            continue;
+        };
+        items.push(ci_result(latest));
+    }
+    json!({ "items": items })
+}
+
+/// Whether the event kind is one of the CI result kinds.
+fn is_ci_result(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ci.pending" | "ci.passed" | "ci.failed" | "ci.timed_out"
+    )
+}
+
+/// One `ci.*` event as its status entry: `status`, the part of the kind
+/// after `ci.`; `event`, the kind; `number`, `commit` and `reason` from
+/// the payload (null when absent); `missing`, `failing` and `timed_out`
+/// from the payload (empty when absent); `refused`, true only for a
+/// refused read.
+fn ci_result(e: &Event) -> Value {
+    let p = &e.payload;
+    json!({
+        "status": e.kind.strip_prefix("ci.").unwrap_or(e.kind.as_str()),
+        "event": e.kind,
+        "number": p["number"],
+        "commit": p["commit"],
+        "missing": p["missing"].as_array().cloned().unwrap_or_default(),
+        "failing": p["failing"].as_array().cloned().unwrap_or_default(),
+        "timed_out": p["timed_out"].as_array().cloned().unwrap_or_default(),
+        "refused": p["refused"] == json!(true),
+        "reason": p["reason"],
+    })
 }
 
 /// One missing numeric field of a status: 0, never a panic.

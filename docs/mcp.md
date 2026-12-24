@@ -128,6 +128,18 @@ A missing, unreadable or malformed directory or file gives the empty/null values
 the status stays available. Read-only: no lock, no write, no new event, no new config key, and no
 timers, no polling, no sleeps (RULES.md §1).
 
+Added 2026-12-24 (ci-status): `project_status` also returns `ci`, computed read-only from the inbox
+history ([ci-module.md](ci-module.md)): `{"items": [...]}` with one entry per open ticket that has a CI
+result, in the same order as `tickets.items`, each entry the ticket's latest `ci.*` event (kind
+`ci.pending`, `ci.passed`, `ci.failed` or `ci.timed_out`, payload `ticket` naming the ticket) — a later
+`ci.*` event for the same ticket replaces the earlier result. Each entry is `{status, event, number,
+commit, missing, failing, timed_out, refused, reason}`: `status` is the part of the kind after `ci.`,
+`event` is the kind, `number`, `commit` and `reason` are the payload values (null when absent),
+`missing`, `failing` and `timed_out` are the payload arrays (empty when absent), and `refused` is true
+only when the payload has `refused: true`. A ticket without a `ci.*` event is left out, closed tickets
+are left out, and with no `ci.*` events at all `ci` is `{"items": []}`. Read-only: no lock, no write, no
+new event, no new config key, and no timers, no polling, no sleeps (RULES.md §1).
+
 ## Changing the configuration
 
 Added 2026-12-14 (s25): `set_config` (fourteen tools) changes one factory setting in `fabricate.toml` by its
