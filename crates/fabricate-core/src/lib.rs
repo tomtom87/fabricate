@@ -37,6 +37,7 @@ pub mod probe;
 pub mod procinfo;
 pub mod project_view;
 pub mod projects;
+pub mod qa;
 pub mod readiness;
 pub mod recipe;
 pub mod remote_api;
