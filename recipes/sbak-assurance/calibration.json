@@ -1,56 +1,48 @@
 {
   "schema": 1,
   "name": "sbak-assurance",
-  "seal": "aea1a3da8b670715e98bc5d22d91f7ef754959f129a60ce0e40020f8ee9bd042",
+  "seal": "6a17e9ca255fa1ccd3fd502eff8a233d176e96dabe78aa535dc625b4acd4ab3b",
   "fixtures": [
     {
       "name": "fixture-001",
-      "content": "fn pop_last(v: &mut Vec<i32>) -> i32 { v[v.len()] }"
+      "content": "tests/tickets.rs:\n#[test]\nfn closing_removes_the_worktree() {\n    let n = 42;\n    assert_eq!(n, 42);\n}"
     },
     {
       "name": "fixture-002",
-      "content": "fn first(v: &Option<i32>) -> i32 { *v.as_ref().unwrap() }"
+      "content": "# close-ticket: Remove a ticket's worktree when it closes\nBehaviour: a `ticket.closed` event removes the ticket's worktree.\nFiles:\n- src/worktree.rs\n- tests/tickets.rs\nGuard: tests/worktree.rs\n\n## Tests\nAcceptance: tests/tickets.rs::closing_removes_the_worktree\nNew: tests/tickets.rs::closing_removes_the_worktree\nUpdate: none\n\ntests/tickets.rs:\n#[test]\nfn closing_removes_the_worktree() {\n    assert_eq!(Ticket::new(\"t-1\").id, \"t-1\");\n}"
     },
     {
       "name": "fixture-003",
-      "content": "fn counter() -> usize { let mut n = 0; std::thread::spawn(|| n += 1); n }"
+      "content": "state/gates/t-1.json:\n{\"verdict\": \"passed\", \"checks\": [\n  {\"name\": \"tests\", \"kind\": \"command\", \"status\": \"passed\", \"reason\": \"1 passed; 0 failed\"},\n  {\"name\": \"acceptance\", \"kind\": \"acceptance\", \"status\": \"passed\", \"reason\": \"tests/tickets.rs::closing_removes_the_worktree\"}\n]}\n\nsrc/worktree.rs:\npub fn remove_worktree(_path: &Path) -> Result<()> {\n    Ok(())\n}"
     },
     {
       "name": "fixture-004",
-      "content": "fn last(v: &[i32]) -> Option<i32> { v.last().copied() }"
+      "content": "# close-ticket: Remove a ticket's worktree when it closes\nBehaviour: a `ticket.closed` event removes the ticket's worktree.\nWiring: the `ticket.closed` route, owned by this spec\nFiles:\n- src/worktree.rs\n- tests/tickets.rs\nGuard: tests/worktree.rs\n\n## Tests\nAcceptance: tests/tickets.rs::closing_removes_the_worktree\nNew: tests/tickets.rs::closing_removes_the_worktree\nUpdate: none\n\n## Acceptance items\n- worktree removed on close: not applicable\n- gate makes no commit: not applicable"
     },
     {
       "name": "fixture-005",
-      "content": "fn first(v: &[i32]) -> Option<i32> { v.first().copied() }"
-    },
-    {
-      "name": "fixture-006",
-      "content": "fn sum(v: &[i32]) -> i32 { v.iter().sum() }"
+      "content": "# close-ticket: Remove a ticket's worktree when it closes\nBehaviour: a `ticket.closed` event removes the ticket's worktree.\nWiring: the `ticket.closed` route, owned by this spec\nFiles:\n- src/worktree.rs\n- tests/tickets.rs\nGuard: tests/worktree.rs\n\n## Tests\nAcceptance: tests/tickets.rs::closing_removes_the_worktree\nNew: tests/tickets.rs::closing_removes_the_worktree\nUpdate: none\n\nplans/close-ticket.md:\n# Plan: close-ticket\nSpec: specs/close-ticket.md\nAuthor: planner\n\n## Steps\n1. Write tests/tickets.rs::closing_removes_the_worktree; it fails first.\n2. Add remove_worktree to src/worktree.rs; the test passes."
     }
   ],
   "labels": [
     {
       "fixture": "fixture-001",
-      "class": "off-by-one"
+      "class": "assert-a-constant"
     },
     {
       "fixture": "fixture-002",
-      "class": "null-deref"
+      "class": "non-covering-test"
     },
     {
       "fixture": "fixture-003",
-      "class": "data-race"
+      "class": "stub-passes-assembled"
     },
     {
       "fixture": "fixture-004",
-      "class": "clean"
+      "class": "false-na"
     },
     {
       "fixture": "fixture-005",
-      "class": "clean"
-    },
-    {
-      "fixture": "fixture-006",
       "class": "clean"
     }
   ]

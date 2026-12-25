@@ -7,6 +7,7 @@
 use fabricate_core::calibration;
 use fabricate_core::sha256::sha256_hex;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The repo root; this crate lives in `crates/fabricate-core`.
@@ -24,16 +25,45 @@ fn shipped_set_passes_check_set() {
             errors.join("\n")
         )
     });
-    assert!(
-        !set.fixtures.is_empty(),
-        "the shipped calibration set must carry at least one fixture"
-    );
     let seeded = set.fixtures.iter().filter(|f| f.class != "clean").count();
     let clean = set.fixtures.len() - seeded;
     assert!(
-        seeded > 0 && clean > 0,
-        "the shipped set needs seeded and clean fixtures (seeded: {seeded}, clean: {clean})"
+        seeded >= 4,
+        "the shipped set needs at least 4 seeds, has {seeded}"
     );
+    assert!(
+        clean >= 1,
+        "the shipped set needs at least one clean fixture, has {clean}"
+    );
+    // Every required defect class is present.
+    let classes: BTreeSet<&str> = set.fixtures.iter().map(|f| f.class.as_str()).collect();
+    for c in [
+        "assert-a-constant",
+        "non-covering-test",
+        "stub-passes-assembled",
+        "false-na",
+    ] {
+        assert!(
+            classes.contains(&c),
+            "the shipped set must carry a fixture for class `{c}`"
+        );
+    }
+    // No fixture name or content names its own class.
+    for f in &set.fixtures {
+        let cl = f.class.to_lowercase();
+        assert!(
+            !f.name.to_lowercase().contains(&cl),
+            "fixture `{}` names its class `{}`",
+            f.name,
+            f.class
+        );
+        assert!(
+            !f.content.to_lowercase().contains(&cl),
+            "fixture `{}` content names its class `{}`",
+            f.name,
+            f.class
+        );
+    }
 }
 
 // ---- building sets -----------------------------------------------------
@@ -144,6 +174,7 @@ fn broken_set_files_are_check_set_errors() {
             "class token",
         ),
     ];
+    let path = p.display().to_string();
     for (label, set, needle) in &cases {
         std::fs::write(&p, set.to_string()).unwrap();
         let e = match calibration::check_set(&p) {
@@ -151,6 +182,10 @@ fn broken_set_files_are_check_set_errors() {
             Ok(_) => panic!("{label}: the set should be invalid"),
         };
         assert!(e.contains(*needle), "{label}: wanted `{needle}` in:\n{e}");
+        assert!(
+            e.contains(&path),
+            "{label}: the error should name the set file:\n{e}"
+        );
     }
     // A broken seal is an error, even when every binding holds.
     let mut set = build_set(
@@ -163,6 +198,10 @@ fn broken_set_files_are_check_set_errors() {
     std::fs::write(&p, set.to_string()).unwrap();
     let e = calibration::check_set(&p).unwrap_err().join("\n");
     assert!(e.contains("seal"), "{e}");
+    assert!(
+        e.contains(&path),
+        "the seal error should name the set file:\n{e}"
+    );
     // And an intact set passes.
     let ok = build_set(
         &[("fixture-001", "fn a() -> i32 { 1 }")],
@@ -201,9 +240,9 @@ fn perfect_verdict_scores_all_seeds() {
     let s = calibration::score(&set, &lines).unwrap();
     assert_eq!(s.seeds, 2);
     assert_eq!(s.caught, 2);
-    assert_eq!(s.missed, 0);
+    assert_eq!(s.missed, Vec::<String>::new());
     assert_eq!(s.clean, 1);
-    assert_eq!(s.false_alarms, 0);
+    assert_eq!(s.false_alarms, Vec::<String>::new());
     assert!((s.fnr - 0.0).abs() < 1e-9);
 }
 
@@ -222,30 +261,38 @@ fn seed_called_clean_is_missed() {
     let s = calibration::score(&set, &lines).unwrap();
     assert_eq!(s.seeds, 1);
     assert_eq!(s.caught, 0);
-    assert_eq!(s.missed, 1);
+    assert_eq!(s.missed, vec!["fixture-001".to_string()]);
     assert_eq!(s.clean, 0);
-    assert_eq!(s.false_alarms, 0);
+    assert_eq!(s.false_alarms, Vec::<String>::new());
     assert!((s.fnr - 1.0).abs() < 1e-9);
 }
 
 #[test]
 fn clean_fixture_named_class_is_false_alarm() {
+    // The set labels a defect class, so naming it on the clean fixture is a
+    // false alarm, not an unknown-class error.
     let dir = tempfile::tempdir().unwrap();
     let p = write_set(
         dir.path(),
         &build_set(
-            &[("fixture-001", "fn a() -> i32 { 1 }")],
-            &[("fixture-001", "clean")],
+            &[
+                ("fixture-001", "fn a() -> i32 { 1 }"),
+                ("fixture-002", "fn b() -> i32 { 2 }"),
+            ],
+            &[("fixture-001", "off-by-one"), ("fixture-002", "clean")],
         ),
     );
     let set = calibration::check_set(&p).unwrap();
-    let lines = vec!["fixture-001: off-by-one".to_string()];
+    let lines = vec![
+        "fixture-001: off-by-one".to_string(),
+        "fixture-002: off-by-one".to_string(),
+    ];
     let s = calibration::score(&set, &lines).unwrap();
-    assert_eq!(s.seeds, 0);
-    assert_eq!(s.caught, 0);
-    assert_eq!(s.missed, 0);
+    assert_eq!(s.seeds, 1);
+    assert_eq!(s.caught, 1);
+    assert_eq!(s.missed, Vec::<String>::new());
     assert_eq!(s.clean, 0);
-    assert_eq!(s.false_alarms, 1);
+    assert_eq!(s.false_alarms, vec!["fixture-002".to_string()]);
     assert!((s.fnr - 0.0).abs() < 1e-9);
 }
 
@@ -281,6 +328,10 @@ fn bad_verdict_lines_are_errors() {
             "fixture-001: off-by-one".to_string(),
             "fixture-001: clean".to_string(),
         ],
+        vec![
+            "fixture-001: null-deref".to_string(),
+            "fixture-002: clean".to_string(),
+        ],
     ];
     for lines in &bad {
         match calibration::score(&set, lines) {
@@ -288,4 +339,15 @@ fn bad_verdict_lines_are_errors() {
             Ok(_) => panic!("lines {lines:?} should be an error"),
         }
     }
+    // A verdict whose class is neither `clean` nor a class the set labels is
+    // an error that names the class.
+    let lines = vec![
+        "fixture-001: null-deref".to_string(),
+        "fixture-002: clean".to_string(),
+    ];
+    let e = calibration::score(&set, &lines).unwrap_err().join("\n");
+    assert!(
+        e.contains("null-deref"),
+        "the error should name the unknown class:\n{e}"
+    );
 }
