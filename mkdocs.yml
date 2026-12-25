@@ -80,6 +80,9 @@ nav:
       - Release readiness: release-readiness.md
       - Third-party licences: THIRD-PARTY.md
       - CI stub: ci/README.md
+  - Roadmap & Plans:
+      - "v0.3: /land and Async QA": plans/v0.3-land-and-qa.md
+      - "v0.4: Quorum (parked)": plans/v0.4-quorum.md
   - Flows:
       - "F1: Event routed": flow/F1-event-routed.md
       - "F2: Job lifecycle": flow/F2-job-lifecycle.md
