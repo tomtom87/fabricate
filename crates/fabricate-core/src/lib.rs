@@ -3,6 +3,7 @@
 
 pub mod atomic;
 pub mod bench;
+pub mod calibration;
 pub mod code_graph;
 pub mod coder;
 pub mod config;
