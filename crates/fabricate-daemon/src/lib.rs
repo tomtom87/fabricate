@@ -31,6 +31,7 @@
 //! fabricated --remote <name> <call <method> [<json-params>] | projects [list] | project-status | tickets | ticket <id> | config | plugins [list] | graph | probe [--lan] [--targets <spec>] | wizard | state>
 //! fabricated --config fabricate.toml mcp
 //! fabricated --config fabricate.toml wizard
+//! fabricated --config fabricate.toml calibrate [--set <file>]
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
 //! fabricated --all-projects run
@@ -145,6 +146,18 @@
 //! `drain`; next to a running daemon, `emit wizard.requested` and a
 //! `work wizard` process do the same by events.
 //!
+//! `calibrate` (docs/recipes.md) runs the configured `[grill]` reviewer
+//! once, blind, over the sealed calibration set (the default
+//! `recipes/sbak-assurance/calibration.json`, relative to the working
+//! directory, which is the checkout; `--set <file>` names another): the
+//! prompt lists every fixture by name and content in set order plus the
+//! allowed answers — `clean` and each labelled class, each once, sorted —
+//! and never the labels, the seal or any fixture's class. The reply is kept
+//! to its `<fixture>: <class or clean>` lines and scored against the sealed
+//! set; the command prints one JSON object with the verdict lines and the
+//! score. It is read-only and deterministic: no event, no lock, no clock or
+//! polling.
+//!
 //! `pm` is the Plant Manager (docs/plant-manager.md). The `plant-manager`
 //! stage writes a review packet and a briefing per ticket; `pm brief`
 //! prints the briefing for the operator to hand to their own CLI (Fabricate
@@ -199,7 +212,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -348,6 +361,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "control" => control(&cfg),
         "mcp" => mcp(&cfg),
         "wizard" => wizard(&cfg),
+        "calibrate" => calibrate(&cfg, tail),
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
         "watchdog" => watchdog(&cfg, tail),
@@ -1634,6 +1648,36 @@ fn wizard(cfg: &Config) -> Res<()> {
     } else {
         Err(format!("the stability report is a fail: {}", r.reasons.join("; ")).into())
     }
+}
+
+/// `calibrate [--set <file>]` (docs/recipes.md): run the configured `[grill]`
+/// reviewer once, blind, over the sealed calibration set (the default
+/// `recipes/sbak-assurance/calibration.json`, relative to the working
+/// directory, which is the checkout) and print one JSON object with the
+/// verdict lines and the score. No event, no lock, no clock or polling.
+fn calibrate(cfg: &Config, args: &[String]) -> Res<()> {
+    let usage = "usage: fabricated calibrate [--set <file>]";
+    let mut set = PathBuf::from("recipes/sbak-assurance/calibration.json");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--set" => set = it.next().ok_or(usage)?.into(),
+            _ => return Err(usage.into()),
+        }
+    }
+    let (verdicts, score) = fabricate_core::calibration::calibrate(&set, &cfg.grill.reviewer)
+        .map_err(|errors| errors.join("; "))?;
+    print(&json!({
+        "verdicts": verdicts,
+        "score": {
+            "seeds": score.seeds,
+            "caught": score.caught,
+            "missed": score.missed,
+            "clean": score.clean,
+            "false_alarms": score.false_alarms,
+            "fnr": score.fnr,
+        }
+    }))
 }
 
 /// `recipe check|run|verify` (docs/recipes.md).
