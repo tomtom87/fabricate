@@ -43,6 +43,8 @@
 //! fabricated recipe check <recipe>
 //! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
 //! fabricated recipe verify <recipe> <report.json>
+//! fabricated --config fabricate.toml land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]...
+//! fabricated --config fabricate.toml qa status <request_id>
 //! ```
 //!
 //! Only one process writes lane state: `run` and `drain` take the
@@ -138,6 +140,14 @@
 //! (docs/gates.md): it emits `gate.resolve`, which the gate stage handles
 //! like any other event. It takes no lock.
 //!
+//! `land` submits a land or check request: it builds a QA request —
+//! `project` from the global `--project` flag or the factory name — and
+//! calls `qa::submit` directly, never through the control socket, so it
+//! works with no running daemon. It persists the queued record and wakes
+//! the factory with one inbox event, and prints
+//! `{"request_id": "<id>"}`. `qa status <request_id>` prints the stored
+//! record as JSON. Neither takes the writer lock.
+//!
 //! `wizard` is the hardware wizard (docs/wizard.md), CLI only: it emits
 //! `wizard.requested`, then runs the dispatcher and the `wizard` lane's
 //! worker until the events have run their course (`wizard.profiled`, then
@@ -212,7 +222,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -365,6 +375,8 @@ fn real_main(args: &[String]) -> Res<()> {
         "resolve" => resolve(&cfg, tail),
         "pm" => plant_manager(&cfg, tail),
         "watchdog" => watchdog(&cfg, tail),
+        "land" => land(&cfg, project.as_deref(), tail),
+        "qa" => qa_cmd(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
     }
@@ -1499,6 +1511,78 @@ fn resolve(cfg: &Config, args: &[String]) -> Res<()> {
     }
     let v = fabricate_core::gate::resolve_record(cfg, ticket, decision, &reason, &by, "cli")?;
     print(&v)
+}
+
+/// `land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check]
+/// [--job <name>]... [--target <name>]...`: submit a land or check
+/// request. It builds a QA request — `project` from the global
+/// `--project` flag or the factory name — and calls `qa::submit`
+/// directly, never through the control socket, so it works with no
+/// running daemon. It persists the queued record and wakes the factory
+/// with one inbox event, and prints `{"request_id": "<id>"}`. A submit
+/// validation failure (for example neither `ref` nor `patch`) is a
+/// non-zero exit.
+fn land(cfg: &Config, project: Option<&str>, args: &[String]) -> Res<()> {
+    let usage = "usage: fabricated land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]...";
+    let (mut ref_, mut patch) = (None, None);
+    let mut mode = "land".to_owned();
+    let (mut jobs, mut targets) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ref" => {
+                if ref_.is_some() {
+                    return Err("only one ref: use either the positional ref or --ref".into());
+                }
+                ref_ = Some(it.next().ok_or(usage)?.clone());
+            }
+            "--patch" => patch = Some(it.next().ok_or(usage)?.clone()),
+            "--mode" => mode = it.next().ok_or(usage)?.clone(),
+            "--job" => jobs.push(it.next().ok_or(usage)?.clone()),
+            "--target" => targets.push(it.next().ok_or(usage)?.clone()),
+            f if !f.starts_with('-') => {
+                if ref_.is_some() {
+                    return Err(usage.into());
+                }
+                ref_ = Some(f.to_owned());
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    if !matches!(mode.as_str(), "land" | "check") {
+        return Err(usage.into());
+    }
+    let request = fabricate_core::qa::QaRequest {
+        mode: if mode == "check" {
+            fabricate_core::qa::QaMode::Check
+        } else {
+            fabricate_core::qa::QaMode::Land
+        },
+        r#ref: ref_,
+        patch,
+        jobs,
+        targets,
+        project: project.unwrap_or(cfg.factory.name.as_str()).to_owned(),
+    };
+    let request_id =
+        fabricate_core::qa::submit(&cfg.factory.state_root, &request).map_err(|e| e.to_string())?;
+    print(&json!({ "request_id": request_id }))
+}
+
+/// `qa status <request_id>`: print the stored QA record as JSON, read
+/// from `<state_root>/state/qa/<request_id>.json` directly — never
+/// through the control socket — so it works with no running daemon. The
+/// id must be non-empty and contain no `/`, `\` or `..`; an invalid,
+/// missing or non-`status` argument is a non-zero exit.
+fn qa_cmd(cfg: &Config, args: &[String]) -> Res<()> {
+    let [sub, request_id] = args else {
+        return Err(USAGE.into());
+    };
+    if sub != "status" {
+        return Err(USAGE.into());
+    }
+    let record = fabricate_core::mcp::read_qa_record(&cfg.factory.state_root, request_id)?;
+    print(&serde_json::to_value(record)?)
 }
 
 /// The outside watchdog (docs/watchdog.md): one check, then exit.
