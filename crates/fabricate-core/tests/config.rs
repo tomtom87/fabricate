@@ -1,4 +1,7 @@
-use fabricate_core::config::{BacklogOrder, Config, ConfigError, LaneConfig, MergeMethod};
+use fabricate_core::config::{
+    BacklogOrder, Config, ConfigError, DeployTarget, LaneConfig, MergeMethod,
+};
+use fabricate_core::qa::{QaBrowser, QaCheck, QaConfigMode, QaReporter, QaSlots, QaTarget};
 
 const SAMPLE: &str = r#"
 [factory]
@@ -281,5 +284,176 @@ fn backlog_rejects_unknown_keys() {
     match Config::from_toml_str(&s) {
         Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("shuffle"), "{e}"),
         other => panic!("expected Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_config_loads_with_default_qa_and_deploy_targets() {
+    let cfg = Config::from_toml_str(SAMPLE).expect("parse");
+    assert!(!cfg.qa.enabled);
+    assert_eq!(cfg.qa.mode, QaConfigMode::Full);
+    assert_eq!(cfg.qa.slots, QaSlots::Auto);
+    assert_eq!(cfg.qa.reserve_land_slots(), 1);
+    assert_eq!(cfg.qa.fuzz_runs(), 2000);
+    assert!(cfg.deploy.targets.is_empty());
+}
+
+#[test]
+fn parses_full_additive_qa_deploy_and_reporters_schema() {
+    let s = format!(
+        "{SAMPLE}\n\
+         [qa]\n\
+         enabled = true\n\
+         mode = \"full\"\n\
+         slots = 4\n\
+         background = [\"ci\", \"fuzz\"]\n\
+         reserve_land_slots = 2\n\
+         fuzz_runs = 5000\n\
+         \n\
+         [[qa.targets]]\n\
+         name = \"linux-x86_64\"\n\
+         \n\
+         [[qa.checks]]\n\
+         name = \"unit\"\n\
+         command = [\"cargo\", \"test\"]\n\
+         \n\
+         [[qa.browser]]\n\
+         name = \"ui\"\n\
+         command = [\"playwright\", \"test\"]\n\
+         \n\
+         [[qa.reporters]]\n\
+         kind = \"webhook\"\n\
+         url_env = \"FABRICATE_QA_WEBHOOK_URL\"\n\
+         \n\
+         [[qa.reporters]]\n\
+         kind = \"console\"\n\
+         \n\
+         [[deploy.targets]]\n\
+         name = \"prod\"\n\
+         adapter = \"local\"\n"
+    );
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert!(cfg.qa.enabled);
+    assert_eq!(cfg.qa.mode, QaConfigMode::Full);
+    assert_eq!(cfg.qa.slots, QaSlots::Fixed(4));
+    assert_eq!(cfg.qa.background, vec!["ci".to_owned(), "fuzz".to_owned()]);
+    assert_eq!(cfg.qa.reserve_land_slots, Some(2));
+    assert_eq!(cfg.qa.reserve_land_slots(), 2);
+    assert_eq!(cfg.qa.fuzz_runs, Some(5000));
+    assert_eq!(cfg.qa.fuzz_runs(), 5000);
+    assert_eq!(
+        cfg.qa.targets,
+        vec![QaTarget {
+            name: "linux-x86_64".to_owned()
+        }]
+    );
+    assert_eq!(
+        cfg.qa.checks,
+        vec![QaCheck {
+            name: "unit".to_owned(),
+            command: vec!["cargo".to_owned(), "test".to_owned()],
+        }]
+    );
+    assert_eq!(
+        cfg.qa.browser,
+        vec![QaBrowser {
+            name: "ui".to_owned(),
+            command: vec!["playwright".to_owned(), "test".to_owned()],
+        }]
+    );
+    assert_eq!(
+        cfg.qa.reporters,
+        vec![
+            QaReporter {
+                kind: "webhook".to_owned(),
+                url_env: Some("FABRICATE_QA_WEBHOOK_URL".to_owned()),
+            },
+            QaReporter {
+                kind: "console".to_owned(),
+                url_env: None,
+            },
+        ]
+    );
+    assert_eq!(
+        cfg.deploy.targets,
+        vec![DeployTarget {
+            name: "prod".to_owned(),
+            adapter: "local".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn rejects_unknown_qa_background_job_and_unknown_target_adapter() {
+    // `[qa].background` is checked against `KNOWN_JOBS`.
+    let bad = format!("{SAMPLE}\n[qa]\nbackground = [\"nope\"]\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Qa(msg)) => assert!(msg.contains("nope"), "{msg}"),
+        other => panic!("expected Qa, got {other:?}"),
+    }
+
+    // `[[deploy.targets]]` adapters are checked against
+    // `KNOWN_TARGET_ADAPTERS`.
+    let bad =
+        format!("{SAMPLE}\n[[deploy.targets]]\nname = \"prod\"\nadapter = \"carrier-pigeon\"\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Qa(msg)) => assert!(msg.contains("carrier-pigeon"), "{msg}"),
+        other => panic!("expected Qa, got {other:?}"),
+    }
+
+    // `slots = 0` is `QaSlots::Fixed(0)`.
+    let bad = format!("{SAMPLE}\n[qa]\nslots = 0\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Qa(msg)) => assert!(msg.contains("slots"), "{msg}"),
+        other => panic!("expected Qa, got {other:?}"),
+    }
+
+    // Duplicate names in `[[qa.targets]]`, `[[qa.checks]]` and
+    // `[[qa.browser]]`.
+    let dup_targets =
+        format!("{SAMPLE}\n[[qa.targets]]\nname = \"dup\"\n\n[[qa.targets]]\nname = \"dup\"\n");
+    let dup_checks = format!(
+        "{SAMPLE}\n[[qa.checks]]\nname = \"dup\"\ncommand = [\"x\"]\n\n[[qa.checks]]\nname = \"dup\"\ncommand = [\"x\"]\n"
+    );
+    let dup_browser = format!(
+        "{SAMPLE}\n[[qa.browser]]\nname = \"dup\"\ncommand = [\"x\"]\n\n[[qa.browser]]\nname = \"dup\"\ncommand = [\"x\"]\n"
+    );
+    for bad in [dup_targets, dup_checks, dup_browser] {
+        match Config::from_toml_str(&bad) {
+            Err(ConfigError::Qa(msg)) => assert!(msg.contains("dup"), "{msg}"),
+            other => panic!("expected Qa, got {other:?}"),
+        }
+    }
+
+    // Empty names in the same three sections.
+    let empty_targets = format!("{SAMPLE}\n[[qa.targets]]\nname = \"\"\n");
+    let empty_checks = format!("{SAMPLE}\n[[qa.checks]]\nname = \"\"\ncommand = [\"x\"]\n");
+    let empty_browser = format!("{SAMPLE}\n[[qa.browser]]\nname = \"\"\ncommand = [\"x\"]\n");
+    for bad in [empty_targets, empty_checks, empty_browser] {
+        assert!(matches!(
+            Config::from_toml_str(&bad),
+            Err(ConfigError::Qa(_))
+        ));
+    }
+
+    // Empty `command` in `[[qa.checks]]` and `[[qa.browser]]`.
+    let no_check_command = format!("{SAMPLE}\n[[qa.checks]]\nname = \"a\"\ncommand = []\n");
+    let no_browser_command = format!("{SAMPLE}\n[[qa.browser]]\nname = \"a\"\ncommand = []\n");
+    for bad in [no_check_command, no_browser_command] {
+        assert!(matches!(
+            Config::from_toml_str(&bad),
+            Err(ConfigError::Qa(_))
+        ));
+    }
+
+    // A `kind = "webhook"` reporter needs a non-blank `url_env`.
+    let no_url_env = format!("{SAMPLE}\n[[qa.reporters]]\nkind = \"webhook\"\n");
+    let blank_url_env =
+        format!("{SAMPLE}\n[[qa.reporters]]\nkind = \"webhook\"\nurl_env = \"   \"\n");
+    for bad in [no_url_env, blank_url_env] {
+        assert!(matches!(
+            Config::from_toml_str(&bad),
+            Err(ConfigError::Qa(_))
+        ));
     }
 }
