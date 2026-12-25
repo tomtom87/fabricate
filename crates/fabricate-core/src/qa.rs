@@ -275,18 +275,15 @@ fn emit_wake(state_root: &Path, record: &QaRecord) -> Result<(), QaError> {
 // (daemon startup, the `config.changed` reload, the MCP server at
 // startup, the config-edit re-validation) checks it.
 
-/// The known `[[deploy.targets]]` adapters.
-pub const KNOWN_TARGET_ADAPTERS: &[&str] = &["local", "docker", "ssh"];
-
 /// What the QA stage runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum QaConfigMode {
     /// The full QA suite. The default.
     #[default]
     Full,
     /// Checks only: the QA run does not gate a land.
-    Check,
+    QaOnly,
 }
 
 /// How many QA slots the factory runs: `"auto"` (the default) or a fixed
@@ -376,6 +373,20 @@ pub struct QaConfig {
     /// Fuzz runs per QA run. Default 2000.
     #[serde(default)]
     pub fuzz_runs: Option<u32>,
+    /// Flake retries for a failing check. Default 1.
+    #[serde(default)]
+    pub flake_retries: Option<u32>,
+    /// The dependency-audit command a QA run runs (for example
+    /// `["cargo", "deny", "check"]`).
+    #[serde(default)]
+    pub deps_cmd: Vec<String>,
+    /// The code grinder (the `grinder` job).
+    #[serde(default)]
+    pub grinder: QaGrinderConfig,
+    /// The commands that set up and tear down the environment around a QA
+    /// run.
+    #[serde(default)]
+    pub env: QaEnvConfig,
     /// The build targets a QA run covers.
     #[serde(default)]
     pub targets: Vec<QaTarget>,
@@ -399,6 +410,69 @@ impl QaConfig {
     pub fn fuzz_runs(&self) -> u32 {
         self.fuzz_runs.unwrap_or(2000)
     }
+    /// `[qa] flake_retries`: default 1.
+    pub fn flake_retries(&self) -> u32 {
+        self.flake_retries.unwrap_or(1)
+    }
+}
+
+/// The `[qa.grinder]` section: the code grinder (the `grinder` job).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaGrinderConfig {
+    /// The grinder runs. Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Gate the grinder on coverage. Default false.
+    #[serde(default)]
+    pub coverage: bool,
+    /// The deepest call chain the grinder follows. Default 12.
+    #[serde(default)]
+    pub max_call_depth: Option<u32>,
+    /// The minimum token count for a dry run. Default 40.
+    #[serde(default)]
+    pub dry_min_tokens: Option<u32>,
+    /// Security checks the grinder runs.
+    #[serde(default)]
+    pub security_checks: Vec<String>,
+}
+
+impl QaGrinderConfig {
+    /// `[qa.grinder] max_call_depth`: default 12.
+    pub fn max_call_depth(&self) -> u32 {
+        self.max_call_depth.unwrap_or(12)
+    }
+    /// `[qa.grinder] dry_min_tokens`: default 40.
+    pub fn dry_min_tokens(&self) -> u32 {
+        self.dry_min_tokens.unwrap_or(40)
+    }
+}
+
+/// The `[qa.env]` section: the environment around a QA run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaEnvConfig {
+    /// Commands run before the QA run.
+    #[serde(default)]
+    pub setup: Vec<String>,
+    /// Commands run after the QA run.
+    #[serde(default)]
+    pub teardown: Vec<String>,
+}
+
+/// How a `[[qa.targets]]` entry is built and tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaTargetAdapter {
+    /// Built and tested on the factory host. The default.
+    #[default]
+    Local,
+    /// Built and tested on the remote host named by `remote`.
+    Remote,
+    /// Built and tested by EAS.
+    Eas,
+    /// Built and tested by Jenkins.
+    Jenkins,
 }
 
 /// One `[[qa.targets]]` entry: a build target a QA run covers.
@@ -407,6 +481,31 @@ impl QaConfig {
 pub struct QaTarget {
     /// Non-empty; unique within `[[qa.targets]]`.
     pub name: String,
+    /// The target platform (for example `linux`).
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// The target distribution (for example `ubuntu-24.04`).
+    #[serde(default)]
+    pub distro: Option<String>,
+    /// How the target is built and tested. Default `local`.
+    #[serde(default)]
+    pub adapter: QaTargetAdapter,
+    /// `remote` adapter: the remote host.
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// Free-form labels for the target.
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// The format of a `[[qa.checks]]` result file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaResultFormat {
+    /// An XUnit/JUnit XML report.
+    Junit,
+    /// A TAP (test Anything Protocol) report.
+    Tap,
 }
 
 /// One `[[qa.checks]]` entry: an extra check a QA run must pass.
@@ -417,6 +516,12 @@ pub struct QaCheck {
     pub name: String,
     /// The check command and its arguments. Must not be empty.
     pub command: Vec<String>,
+    /// The result file the check writes.
+    #[serde(default)]
+    pub results: Option<String>,
+    /// The format of the result file.
+    #[serde(default)]
+    pub format: Option<QaResultFormat>,
 }
 
 /// One `[[qa.browser]]` entry: a browser suite a QA run must pass.
@@ -427,6 +532,25 @@ pub struct QaBrowser {
     pub name: String,
     /// The suite command and its arguments. Must not be empty.
     pub command: Vec<String>,
+    /// The browsers the suite runs on.
+    #[serde(default)]
+    pub browsers: Vec<String>,
+    /// The viewports the suite runs at.
+    #[serde(default)]
+    pub viewports: Vec<String>,
+    /// The baseline directory for visual diffs.
+    #[serde(default)]
+    pub visual_diff_baseline: Option<String>,
+}
+
+/// The kind of a `[[qa.reporters]]` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QaReporterKind {
+    /// A comment on the pull request.
+    GithubPr,
+    /// A webhook POST. Needs a non-blank `url_env`.
+    Webhook,
 }
 
 /// One `[[qa.reporters]]` entry: where QA results are reported.
@@ -434,10 +558,13 @@ pub struct QaBrowser {
 #[serde(deny_unknown_fields)]
 pub struct QaReporter {
     /// The reporter kind; `webhook` needs a non-blank `url_env`.
-    pub kind: String,
+    pub kind: QaReporterKind,
     /// `webhook`: name of the env var holding the webhook URL.
     #[serde(default)]
     pub url_env: Option<String>,
+    /// The events the reporter fires on.
+    #[serde(default)]
+    pub on: Vec<String>,
 }
 
 /// Validate the `[qa]` and `[[deploy.targets]]` sections of `cfg`. The
@@ -456,16 +583,24 @@ pub fn validate_config(cfg: &crate::config::Config) -> Result<(), String> {
         }
     }
     check_names(
-        "targets",
+        "qa.targets",
         &qa.targets.iter().map(|t| &t.name).collect::<Vec<_>>(),
     )?;
     check_names(
-        "checks",
+        "qa.checks",
         &qa.checks.iter().map(|c| &c.name).collect::<Vec<_>>(),
     )?;
     check_names(
-        "browser",
+        "qa.browser",
         &qa.browser.iter().map(|b| &b.name).collect::<Vec<_>>(),
+    )?;
+    check_names(
+        "deploy.targets",
+        &cfg.deploy
+            .targets
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>(),
     )?;
     for (i, check) in qa.checks.iter().enumerate() {
         if check.command.is_empty() {
@@ -484,42 +619,31 @@ pub fn validate_config(cfg: &crate::config::Config) -> Result<(), String> {
         }
     }
     for (i, reporter) in qa.reporters.iter().enumerate() {
-        if reporter.kind == "webhook"
+        if reporter.kind == QaReporterKind::Webhook
             && reporter
                 .url_env
                 .as_deref()
                 .is_none_or(|env| env.trim().is_empty())
         {
             return Err(format!(
-                "`[[qa.reporters]]` entry {i} (`{}`) needs a non-blank `url_env`",
-                reporter.kind
-            ));
-        }
-    }
-    for (i, target) in cfg.deploy.targets.iter().enumerate() {
-        if !KNOWN_TARGET_ADAPTERS.contains(&target.adapter.as_str()) {
-            return Err(format!(
-                "`[[deploy.targets]]` entry {i} (`{}`) has unknown adapter `{}`; known adapters: {}",
-                target.name,
-                target.adapter,
-                KNOWN_TARGET_ADAPTERS.join(", ")
+                "`[[qa.reporters]]` entry {i} needs a non-blank `url_env`"
             ));
         }
     }
     Ok(())
 }
 
-/// The `[[qa.*]]` name rules: every name non-empty, and unique within
-/// its section.
+/// The `[[qa.*]]` and `[[deploy.targets]]` name rules: every name
+/// non-empty, and unique within its section.
 fn check_names(section: &str, names: &[&String]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for (i, name) in names.iter().enumerate() {
         if name.trim().is_empty() {
-            return Err(format!("`[[qa.{section}]]` entry {i} has an empty `name`"));
+            return Err(format!("`[[{section}]]` entry {i} has an empty `name`"));
         }
         if !seen.insert(name.as_str()) {
             return Err(format!(
-                "`[[qa.{section}]]` name `{name}` is declared more than once"
+                "`[[{section}]]` name `{name}` is declared more than once"
             ));
         }
     }

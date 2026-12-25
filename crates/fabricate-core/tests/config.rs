@@ -1,7 +1,10 @@
 use fabricate_core::config::{
-    BacklogOrder, Config, ConfigError, DeployTarget, LaneConfig, MergeMethod,
+    BacklogOrder, Config, ConfigError, DeployTarget, DeployTargetAdapter, LaneConfig, MergeMethod,
 };
-use fabricate_core::qa::{QaBrowser, QaCheck, QaConfigMode, QaReporter, QaSlots, QaTarget};
+use fabricate_core::qa::{
+    QaBrowser, QaCheck, QaConfigMode, QaEnvConfig, QaGrinderConfig, QaReporter, QaReporterKind,
+    QaResultFormat, QaSlots, QaTarget, QaTargetAdapter,
+};
 
 const SAMPLE: &str = r#"
 [factory]
@@ -304,83 +307,264 @@ fn parses_full_additive_qa_deploy_and_reporters_schema() {
         "{SAMPLE}\n\
          [qa]\n\
          enabled = true\n\
-         mode = \"full\"\n\
-         slots = 4\n\
-         background = [\"ci\", \"fuzz\"]\n\
-         reserve_land_slots = 2\n\
-         fuzz_runs = 5000\n\
+         mode = \"qa-only\"\n\
+         slots = \"auto\"\n\
+         reserve_land_slots = 1\n\
+         flake_retries = 1\n\
+         background = [\"impact\", \"testgen\", \"fuzz\", \"deps\", \"eval\", \"browser\", \"grinder\"]\n\
+         fuzz_runs = 2000\n\
+         deps_cmd = [\"cargo\", \"deny\", \"check\"]\n\
+         \n\
+         [qa.grinder]\n\
+         enabled = true\n\
+         coverage = true\n\
+         max_call_depth = 12\n\
+         dry_min_tokens = 40\n\
+         security_checks = [\"cargo-audit\"]\n\
+         \n\
+         [qa.env]\n\
+         setup = [\"make\", \"env\"]\n\
+         teardown = [\"make\", \"clean\"]\n\
          \n\
          [[qa.targets]]\n\
          name = \"linux-x86_64\"\n\
+         platform = \"linux\"\n\
+         distro = \"ubuntu-24.04\"\n\
+         \n\
+         [[qa.targets]]\n\
+         name = \"remote-arm\"\n\
+         platform = \"linux\"\n\
+         adapter = \"remote\"\n\
+         remote = \"builder-arm\"\n\
+         tags = [\"arm\"]\n\
+         \n\
+         [[qa.targets]]\n\
+         name = \"eas-ios\"\n\
+         adapter = \"eas\"\n\
+         \n\
+         [[qa.targets]]\n\
+         name = \"jenkins-mac\"\n\
+         adapter = \"jenkins\"\n\
          \n\
          [[qa.checks]]\n\
          name = \"unit\"\n\
          command = [\"cargo\", \"test\"]\n\
          \n\
+         [[qa.checks]]\n\
+         name = \"integration\"\n\
+         command = [\"cargo\", \"test\", \"--test\", \"all\"]\n\
+         results = \"qa-junit.xml\"\n\
+         format = \"junit\"\n\
+         \n\
+         [[qa.checks]]\n\
+         name = \"tap\"\n\
+         command = [\"make\", \"tap\"]\n\
+         format = \"tap\"\n\
+         \n\
          [[qa.browser]]\n\
          name = \"ui\"\n\
          command = [\"playwright\", \"test\"]\n\
+         browsers = [\"chromium\", \"firefox\"]\n\
+         viewports = [\"1280x720\"]\n\
+         visual_diff_baseline = \"baselines/ui\"\n\
+         \n\
+         [[qa.reporters]]\n\
+         kind = \"github_pr\"\n\
+         on = [\"qa.done\"]\n\
          \n\
          [[qa.reporters]]\n\
          kind = \"webhook\"\n\
          url_env = \"FABRICATE_QA_WEBHOOK_URL\"\n\
-         \n\
-         [[qa.reporters]]\n\
-         kind = \"console\"\n\
+         on = [\"qa.done\", \"qa.failed\"]\n\
          \n\
          [[deploy.targets]]\n\
          name = \"prod\"\n\
-         adapter = \"local\"\n"
+         adapter = \"local\"\n\
+         command = [\"./scripts/deploy.sh\", \"prod\"]\n\
+         verify = [\"curl\", \"-fsS\", \"https://prod.example/health\"]\n\
+         auto_promote = true\n\
+         rollback = [\"./scripts/deploy.sh\", \"rollback\"]\n\
+         \n\
+         [[deploy.targets]]\n\
+         name = \"staging-ios\"\n\
+         adapter = \"eas-build\"\n\
+         url = \"https://eas.example/staging-ios\"\n\
+         \n\
+         [[deploy.targets]]\n\
+         name = \"prod-ios\"\n\
+         adapter = \"eas-update\"\n\
+         url = \"https://eas.example/prod-ios\"\n"
     );
     let cfg = Config::from_toml_str(&s).expect("parse");
     assert!(cfg.qa.enabled);
-    assert_eq!(cfg.qa.mode, QaConfigMode::Full);
-    assert_eq!(cfg.qa.slots, QaSlots::Fixed(4));
-    assert_eq!(cfg.qa.background, vec!["ci".to_owned(), "fuzz".to_owned()]);
-    assert_eq!(cfg.qa.reserve_land_slots, Some(2));
-    assert_eq!(cfg.qa.reserve_land_slots(), 2);
-    assert_eq!(cfg.qa.fuzz_runs, Some(5000));
-    assert_eq!(cfg.qa.fuzz_runs(), 5000);
+    assert_eq!(cfg.qa.mode, QaConfigMode::QaOnly);
+    assert_eq!(cfg.qa.slots, QaSlots::Auto);
+    assert_eq!(cfg.qa.reserve_land_slots, Some(1));
+    assert_eq!(cfg.qa.reserve_land_slots(), 1);
+    assert_eq!(cfg.qa.flake_retries, Some(1));
+    assert_eq!(cfg.qa.flake_retries(), 1);
+    assert_eq!(
+        cfg.qa.background,
+        vec!["impact", "testgen", "fuzz", "deps", "eval", "browser", "grinder"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(cfg.qa.fuzz_runs, Some(2000));
+    assert_eq!(cfg.qa.fuzz_runs(), 2000);
+    assert_eq!(cfg.qa.deps_cmd, vec!["cargo", "deny", "check"]);
+    assert_eq!(
+        cfg.qa.grinder,
+        QaGrinderConfig {
+            enabled: true,
+            coverage: true,
+            max_call_depth: Some(12),
+            dry_min_tokens: Some(40),
+            security_checks: vec!["cargo-audit".to_owned()],
+        }
+    );
+    assert_eq!(cfg.qa.grinder.max_call_depth(), 12);
+    assert_eq!(cfg.qa.grinder.dry_min_tokens(), 40);
+    assert_eq!(
+        cfg.qa.env,
+        QaEnvConfig {
+            setup: vec!["make".to_owned(), "env".to_owned()],
+            teardown: vec!["make".to_owned(), "clean".to_owned()],
+        }
+    );
     assert_eq!(
         cfg.qa.targets,
-        vec![QaTarget {
-            name: "linux-x86_64".to_owned()
-        }]
+        vec![
+            QaTarget {
+                name: "linux-x86_64".to_owned(),
+                platform: Some("linux".to_owned()),
+                distro: Some("ubuntu-24.04".to_owned()),
+                adapter: QaTargetAdapter::Local,
+                remote: None,
+                tags: vec![],
+            },
+            QaTarget {
+                name: "remote-arm".to_owned(),
+                platform: Some("linux".to_owned()),
+                distro: None,
+                adapter: QaTargetAdapter::Remote,
+                remote: Some("builder-arm".to_owned()),
+                tags: vec!["arm".to_owned()],
+            },
+            QaTarget {
+                name: "eas-ios".to_owned(),
+                platform: None,
+                distro: None,
+                adapter: QaTargetAdapter::Eas,
+                remote: None,
+                tags: vec![],
+            },
+            QaTarget {
+                name: "jenkins-mac".to_owned(),
+                platform: None,
+                distro: None,
+                adapter: QaTargetAdapter::Jenkins,
+                remote: None,
+                tags: vec![],
+            },
+        ]
     );
     assert_eq!(
         cfg.qa.checks,
-        vec![QaCheck {
-            name: "unit".to_owned(),
-            command: vec!["cargo".to_owned(), "test".to_owned()],
-        }]
+        vec![
+            QaCheck {
+                name: "unit".to_owned(),
+                command: vec!["cargo".to_owned(), "test".to_owned()],
+                results: None,
+                format: None,
+            },
+            QaCheck {
+                name: "integration".to_owned(),
+                command: vec![
+                    "cargo".to_owned(),
+                    "test".to_owned(),
+                    "--test".to_owned(),
+                    "all".to_owned(),
+                ],
+                results: Some("qa-junit.xml".to_owned()),
+                format: Some(QaResultFormat::Junit),
+            },
+            QaCheck {
+                name: "tap".to_owned(),
+                command: vec!["make".to_owned(), "tap".to_owned()],
+                results: None,
+                format: Some(QaResultFormat::Tap),
+            },
+        ]
     );
     assert_eq!(
         cfg.qa.browser,
         vec![QaBrowser {
             name: "ui".to_owned(),
             command: vec!["playwright".to_owned(), "test".to_owned()],
+            browsers: vec!["chromium".to_owned(), "firefox".to_owned()],
+            viewports: vec!["1280x720".to_owned()],
+            visual_diff_baseline: Some("baselines/ui".to_owned()),
         }]
     );
     assert_eq!(
         cfg.qa.reporters,
         vec![
             QaReporter {
-                kind: "webhook".to_owned(),
-                url_env: Some("FABRICATE_QA_WEBHOOK_URL".to_owned()),
+                kind: QaReporterKind::GithubPr,
+                url_env: None,
+                on: vec!["qa.done".to_owned()],
             },
             QaReporter {
-                kind: "console".to_owned(),
-                url_env: None,
+                kind: QaReporterKind::Webhook,
+                url_env: Some("FABRICATE_QA_WEBHOOK_URL".to_owned()),
+                on: vec!["qa.done".to_owned(), "qa.failed".to_owned()],
             },
         ]
     );
     assert_eq!(
         cfg.deploy.targets,
-        vec![DeployTarget {
-            name: "prod".to_owned(),
-            adapter: "local".to_owned(),
-        }]
+        vec![
+            DeployTarget {
+                name: "prod".to_owned(),
+                adapter: DeployTargetAdapter::Local,
+                command: vec!["./scripts/deploy.sh".to_owned(), "prod".to_owned()],
+                url: None,
+                verify: vec![
+                    "curl".to_owned(),
+                    "-fsS".to_owned(),
+                    "https://prod.example/health".to_owned(),
+                ],
+                auto_promote: true,
+                rollback: vec!["./scripts/deploy.sh".to_owned(), "rollback".to_owned()],
+            },
+            DeployTarget {
+                name: "staging-ios".to_owned(),
+                adapter: DeployTargetAdapter::EasBuild,
+                command: vec![],
+                url: Some("https://eas.example/staging-ios".to_owned()),
+                verify: vec![],
+                auto_promote: false,
+                rollback: vec![],
+            },
+            DeployTarget {
+                name: "prod-ios".to_owned(),
+                adapter: DeployTargetAdapter::EasUpdate,
+                command: vec![],
+                url: Some("https://eas.example/prod-ios".to_owned()),
+                verify: vec![],
+                auto_promote: false,
+                rollback: vec![],
+            },
+        ]
     );
+}
+
+#[test]
+fn qa_slots_fixed_number_parses() {
+    let s = format!("{SAMPLE}\n[qa]\nenabled = true\nslots = 4\n");
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(cfg.qa.slots, QaSlots::Fixed(4));
 }
 
 #[test]
@@ -392,13 +576,28 @@ fn rejects_unknown_qa_background_job_and_unknown_target_adapter() {
         other => panic!("expected Qa, got {other:?}"),
     }
 
-    // `[[deploy.targets]]` adapters are checked against
-    // `KNOWN_TARGET_ADAPTERS`.
+    // `[[qa.targets]]` adapters are a typed enum: an unknown one is a
+    // parse error.
+    let bad = format!("{SAMPLE}\n[[qa.targets]]\nname = \"prod\"\nadapter = \"carrier-pigeon\"\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("carrier-pigeon"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+
+    // `[[deploy.targets]]` adapters are a typed enum too.
     let bad =
         format!("{SAMPLE}\n[[deploy.targets]]\nname = \"prod\"\nadapter = \"carrier-pigeon\"\n");
     match Config::from_toml_str(&bad) {
-        Err(ConfigError::Qa(msg)) => assert!(msg.contains("carrier-pigeon"), "{msg}"),
-        other => panic!("expected Qa, got {other:?}"),
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("carrier-pigeon"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+
+    // `[[qa.checks]] format` is a typed enum.
+    let bad =
+        format!("{SAMPLE}\n[[qa.checks]]\nname = \"a\"\ncommand = [\"x\"]\nformat = \"nope\"\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("nope"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
     }
 
     // `slots = 0` is `QaSlots::Fixed(0)`.
@@ -408,8 +607,15 @@ fn rejects_unknown_qa_background_job_and_unknown_target_adapter() {
         other => panic!("expected Qa, got {other:?}"),
     }
 
-    // Duplicate names in `[[qa.targets]]`, `[[qa.checks]]` and
-    // `[[qa.browser]]`.
+    // `slots = "bogus"` is neither `"auto"` nor a number.
+    let bad = format!("{SAMPLE}\n[qa]\nslots = \"bogus\"\n");
+    match Config::from_toml_str(&bad) {
+        Err(ConfigError::Parse(e)) => assert!(e.to_string().contains("bogus"), "{e}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+
+    // Duplicate names in `[[qa.targets]]`, `[[qa.checks]]`,
+    // `[[qa.browser]]` and `[[deploy.targets]]`.
     let dup_targets =
         format!("{SAMPLE}\n[[qa.targets]]\nname = \"dup\"\n\n[[qa.targets]]\nname = \"dup\"\n");
     let dup_checks = format!(
@@ -418,18 +624,22 @@ fn rejects_unknown_qa_background_job_and_unknown_target_adapter() {
     let dup_browser = format!(
         "{SAMPLE}\n[[qa.browser]]\nname = \"dup\"\ncommand = [\"x\"]\n\n[[qa.browser]]\nname = \"dup\"\ncommand = [\"x\"]\n"
     );
-    for bad in [dup_targets, dup_checks, dup_browser] {
+    let dup_deploy = format!(
+        "{SAMPLE}\n[[deploy.targets]]\nname = \"dup\"\n\n[[deploy.targets]]\nname = \"dup\"\n"
+    );
+    for bad in [dup_targets, dup_checks, dup_browser, dup_deploy] {
         match Config::from_toml_str(&bad) {
             Err(ConfigError::Qa(msg)) => assert!(msg.contains("dup"), "{msg}"),
             other => panic!("expected Qa, got {other:?}"),
         }
     }
 
-    // Empty names in the same three sections.
+    // Empty names in the same four sections.
     let empty_targets = format!("{SAMPLE}\n[[qa.targets]]\nname = \"\"\n");
     let empty_checks = format!("{SAMPLE}\n[[qa.checks]]\nname = \"\"\ncommand = [\"x\"]\n");
     let empty_browser = format!("{SAMPLE}\n[[qa.browser]]\nname = \"\"\ncommand = [\"x\"]\n");
-    for bad in [empty_targets, empty_checks, empty_browser] {
+    let empty_deploy = format!("{SAMPLE}\n[[deploy.targets]]\nname = \"\"\n");
+    for bad in [empty_targets, empty_checks, empty_browser, empty_deploy] {
         assert!(matches!(
             Config::from_toml_str(&bad),
             Err(ConfigError::Qa(_))
