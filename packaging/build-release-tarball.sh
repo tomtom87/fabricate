@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build a Fabricate release tarball (plus its .sha256 sidecar file) from
-# already-built binaries. The result is ready to attach to a GitHub release.
+# Build a Fabricate release archive (plus its .sha256 sidecar file) from
+# already-built binaries: a .tar.gz for Unix targets, a .zip for Windows
+# targets. The result is ready to attach to a GitHub release.
 set -eu
 
 PROG="build-release-tarball.sh"
@@ -13,9 +14,13 @@ Usage: $PROG [options]
 Stages fabricated, fabricate-watchdog, LICENSE and README.md into
 fabricate-<version>-<target>/ and writes
 <out-dir>/fabricate-<version>-<target>.tar.gz plus a .sha256 sidecar file.
+For Windows targets (any triple containing "windows") the binaries are
+taken from --bin-dir as fabricated.exe and fabricate-watchdog.exe and the
+archive is <out-dir>/fabricate-<version>-<target>.zip instead.
 
 Options:
   --bin-dir <dir>   Directory containing fabricated and fabricate-watchdog
+                    (with a .exe suffix for Windows targets)
                     (default: target/release, relative to the repo root)
   --version <v>     Release version (default: $DEFAULT_VERSION)
   --target <triple> Target triple (default: detected from uname)
@@ -125,9 +130,16 @@ fi
 bin_dir="$(abs_path "$bin_dir")"
 out_dir="$(abs_path "$out_dir")"
 
+# Windows targets (any triple containing "windows") ship .exe binaries and
+# a .zip archive; everything else is treated as a Unix-style target.
+suffix=""
+case "$target" in
+  *windows*) suffix=".exe" ;;
+esac
+
 for required in fabricated fabricate-watchdog; do
-  if [ ! -f "$bin_dir/$required" ]; then
-    err "missing $bin_dir/$required (build the release binaries first)"
+  if [ ! -f "$bin_dir/$required$suffix" ]; then
+    err "missing $bin_dir/$required$suffix (build the release binaries first)"
     exit 1
   fi
 done
@@ -137,16 +149,21 @@ trap 'rm -rf "$workdir"' EXIT
 
 stage="$workdir/fabricate-$version-$target"
 mkdir -p "$stage"
-cp "$bin_dir/fabricated" "$stage/fabricated"
-cp "$bin_dir/fabricate-watchdog" "$stage/fabricate-watchdog"
+cp "$bin_dir/fabricated$suffix" "$stage/fabricated$suffix"
+cp "$bin_dir/fabricate-watchdog$suffix" "$stage/fabricate-watchdog$suffix"
 cp "$repo_root/LICENSE" "$stage/LICENSE"
 cp "$repo_root/README.md" "$stage/README.md"
 
 mkdir -p "$out_dir"
-tarball="$out_dir/fabricate-$version-$target.tar.gz"
-tar -czf "$tarball" -C "$workdir" "fabricate-$version-$target"
+if [ -n "$suffix" ]; then
+  archive="$out_dir/fabricate-$version-$target.zip"
+  (cd "$workdir" && zip -r -q "$archive" "fabricate-$version-$target")
+else
+  archive="$out_dir/fabricate-$version-$target.tar.gz"
+  tar -czf "$archive" -C "$workdir" "fabricate-$version-$target"
+fi
 
-sha="$(sha256_of "$tarball")"
-printf '%s  %s\n' "$sha" "fabricate-$version-$target.tar.gz" >"$tarball.sha256"
+sha="$(sha256_of "$archive")"
+printf '%s  %s\n' "$sha" "$(basename "$archive")" >"$archive.sha256"
 
-printf '%s\n' "$tarball"
+printf '%s\n' "$archive"
