@@ -13,7 +13,7 @@ the review** and **records the decision**. The middle is the operator's.
 pr.opened / pr.updated / gate.held / gate.escalated / plan.escalated / code.escalated / pm.review.request
    │  routed to a lane with stage = "plant-manager"
    ▼
-worker: write state/plant-manager/<ticket>/{packet.json, briefing.md, record.json}
+worker: write state/plant-manager/<ticket>/{packet.json, briefing.md, receipt.html, record.json}
    │
    ▼
 pm.review.requested ──► (routed, e.g. to an operator lane)
@@ -93,6 +93,44 @@ Unknown placeholders are left as they are. A template that does not use
 `{{ci}}` renders as before, without a `## CI` section. A template that
 cannot be read fails the review (the job finishes failed with the reason)
 rather than writing an empty briefing.
+
+## The receipt
+
+`receipt.html` is written beside `packet.json` and `briefing.md` in
+`state/plant-manager/<ticket>/`, and rewritten on every review revision. It is
+a deterministic, self-contained HTML assurance receipt: a record that a review
+was requested, bound to the commit under review and to the packet.
+
+It is **bound to the commit** the review is about: the ticket worktree's
+`HEAD` (`git rev-parse HEAD` in the worktree), falling back to the packet's
+`refs.commit` when the ticket has no open worktree, and to a `missing: ...`
+line when neither is available — reading the commit never fails the review. It
+is **bound to the packet** by its SHA-256, computed exactly as `record.json`
+records it (`sha256_hex(packet.to_string().as_bytes())`), so the receipt and
+the record name the same packet.
+
+Every figure is read from the packet, never re-collected: the ticket, the
+review revision, the trigger kind, the reason and objections, the branch, the
+pull request number, the commit and the packet SHA-256, and one row per
+section — spec, plan, grill (status and rounds), code (status, `red_proven`,
+attempts), gate (status, failures, the latest checks with their name and
+status), diff (files changed), tests (each entry's source, name and ok),
+merge, merge train and CI (status and commit). A section the packet marks
+`missing` shows its `missing` reason. The receipt ends with a derived verdict
+line, `gate passed`, `gate failed` or `no gate result`, taken from the
+packet's gate status.
+
+It is **self-contained** (inline CSS only, no scripts, no external links or
+assets) and **safe**: every value copied from the packet or the repository is
+HTML-escaped, and no local absolute path, the worktree path or the state root
+appears in it. It is **deterministic**: no clock, timestamp, timer, polling or
+random ids — the same packet and commit give byte-identical HTML. It emits no
+event and changes no ticket, plan, gate, decision or packet content.
+
+The receipt is **tamper-evident by its hashes, not signed**: the commit and
+the packet SHA-256 let a reader check that the receipt matches the commit
+under review and the packet `record.json` recorded, but nothing signs who
+wrote it.
 
 ## The decision
 

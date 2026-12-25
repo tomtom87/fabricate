@@ -985,3 +985,271 @@ fn gui_pm_decide_records_a_decision() {
             .unwrap_err();
     assert!(e.contains("already decided"), "{e}");
 }
+
+#[test]
+fn a_review_writes_a_commit_bound_receipt_beside_the_packet() {
+    let r = rig("");
+    r.on_pr();
+
+    // The receipt is written beside the packet and the briefing.
+    let dir = r.root().join("state/plant-manager/T-1");
+    let receipt_path = dir.join("receipt.html");
+    assert!(dir.join("packet.json").is_file(), "the packet is written");
+    assert!(dir.join("briefing.md").is_file(), "the briefing is written");
+    assert!(
+        receipt_path.is_file(),
+        "receipt.html is not written beside the packet"
+    );
+
+    let html = std::fs::read_to_string(&receipt_path).unwrap();
+    let lower = html.to_lowercase();
+
+    // Bound to the review: the ticket, the review revision, the trigger
+    // kind, the branch, the pull request number, the commit and the
+    // packet SHA-256.
+    assert!(
+        html.contains("T-1"),
+        "the receipt does not name the ticket:\n{html}"
+    );
+    assert!(
+        lower.contains("revision"),
+        "the receipt does not name the review revision:\n{html}"
+    );
+    assert!(
+        html.contains("pr.opened"),
+        "the receipt does not name the trigger kind:\n{html}"
+    );
+    let packet = r.packet();
+    let branch = packet["refs"]["branch"].as_str().unwrap();
+    assert!(
+        html.contains(branch),
+        "the receipt does not name the branch {branch}:\n{html}"
+    );
+    assert!(
+        html.contains("7"),
+        "the receipt does not name the pull request number:\n{html}"
+    );
+
+    // The commit: the ticket worktree's HEAD, as `git rev-parse HEAD` reads
+    // it in the worktree.
+    let head = git(&r.wt(), &["rev-parse", "HEAD"]);
+    assert!(
+        html.contains(&head),
+        "the receipt does not name the worktree HEAD {head}:\n{html}"
+    );
+
+    // The packet SHA-256: the same value record.json records for the
+    // revision, computed as sha256_hex(packet.to_string().as_bytes()).
+    let rec = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    let sha = &rec.reviews[0].packet_sha256;
+    assert!(
+        html.contains(sha),
+        "the receipt does not name the packet SHA-256:\n{html}"
+    );
+    let computed = fabricate_core::sha256::sha256_hex(packet.to_string().as_bytes());
+    assert_eq!(
+        computed, *sha,
+        "record.json's packet_sha256 does not match the packet"
+    );
+
+    // One row per section, with the section's figures.
+    // Grill: the rounds and their objections.
+    assert!(
+        html.contains("which test proves it"),
+        "the receipt does not show the grill rounds:\n{html}"
+    );
+    // Gate: the status, the failures and each latest check's name and status.
+    assert_eq!(packet["gate"]["status"], "passed");
+    for c in packet["gate"]["latest"]["checks"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        assert!(
+            html.contains(name),
+            "the receipt does not show the gate check {name}:\n{html}"
+        );
+    }
+    // Diff: the files changed.
+    for f in packet["diff"]["files"].as_array().unwrap() {
+        let f = f.as_str().unwrap();
+        assert!(
+            html.contains(f),
+            "the receipt does not show the changed file {f}:\n{html}"
+        );
+    }
+    // Tests: each entry's source, name and ok.
+    for t in packet["tests"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        assert!(
+            html.contains(name),
+            "the receipt does not show the test entry {name}:\n{html}"
+        );
+    }
+
+    // The derived verdict, from the packet's gate status.
+    assert!(
+        html.contains("gate passed"),
+        "the receipt does not end with the verdict:\n{html}"
+    );
+
+    // Self-contained: inline CSS only, no scripts, no external links or
+    // assets.
+    assert!(
+        !lower.contains("<script"),
+        "the receipt has a script:\n{html}"
+    );
+    assert!(
+        !lower.contains("<link"),
+        "the receipt links an external asset:\n{html}"
+    );
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "the receipt references an external resource:\n{html}"
+    );
+
+    // Safe: no local absolute path, the worktree path or the state root.
+    let wt = r.wt().display().to_string();
+    let root = r.root().display().to_string();
+    assert!(
+        !html.contains(&wt),
+        "the worktree path leaked into the receipt:\n{html}"
+    );
+    assert!(
+        !html.contains(&root),
+        "the state root leaked into the receipt:\n{html}"
+    );
+}
+
+/// The value of a receipt binding-table row: the text of the `<td>` after the
+/// row whose `<th>` is `label`.
+fn receipt_row(html: &str, label: &str) -> String {
+    let row = html
+        .split("<tr>")
+        .find(|r| r.contains(&format!("<th>{label}</th>")))
+        .unwrap_or_else(|| panic!("no {label} row in the receipt:\n{html}"));
+    let td = row
+        .split("<td>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no value in the {label} row:\n{html}"));
+    td.split("</td>").next().unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_second_review_of_an_unchanged_ticket_gives_the_same_receipt_binding() {
+    let r = rig("");
+    r.on_pr();
+
+    let dir = r.root().join("state/plant-manager/T-1");
+    let receipt1 = std::fs::read_to_string(dir.join("receipt.html")).unwrap();
+    let commit1 = receipt_row(&receipt1, "Commit");
+    let sha1 = receipt_row(&receipt1, "Packet SHA-256");
+    // Read the first review's packet back before the second review
+    // overwrites it.
+    let packet: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("packet.json")).unwrap()).unwrap();
+    let rec1 = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    assert_eq!(
+        sha1, rec1.reviews[0].packet_sha256,
+        "receipt 1's packet SHA-256 != record 1's"
+    );
+
+    // A second review of the unchanged ticket binds to the same commit, and
+    // its receipt's SHA-256 is the record's for that revision.
+    r.on_pr();
+    let receipt2 = std::fs::read_to_string(dir.join("receipt.html")).unwrap();
+    let commit2 = receipt_row(&receipt2, "Commit");
+    let sha2 = receipt_row(&receipt2, "Packet SHA-256");
+    let rec2 = PmReader::new(r.root()).get("T-1").unwrap().unwrap();
+    assert_eq!(
+        commit1, commit2,
+        "the second review bound a different commit"
+    );
+    assert_eq!(
+        sha2, rec2.reviews[1].packet_sha256,
+        "receipt 2's packet SHA-256 != record 2's"
+    );
+
+    // Determinism through the public renderer, on the first review's
+    // (packet, commit): a second review's packet necessarily differs
+    // (revision, event id), so this is proven on the first, not by comparing
+    // two reviews' receipts. The same input gives byte-identical HTML, equal
+    // to what the review wrote.
+    let a = fabricate_core::pm::render_receipt(&packet, &commit1);
+    let b = fabricate_core::pm::render_receipt(&packet, &commit1);
+    assert_eq!(a, b, "render_receipt is not deterministic");
+    assert_eq!(
+        a, receipt1,
+        "render_receipt does not match the written receipt"
+    );
+}
+
+#[test]
+fn a_receipt_escapes_packet_values_that_look_like_html() {
+    let r = rig("");
+    let (k, _) = r
+        .review(
+            "gate.escalated",
+            json!({
+                "ticket": "T-1", "plan": "plans/add.md", "spec": "specs/add.md",
+                "reason": "<script>alert(\"x\")</script> & \"quotes\" > <tags>",
+            }),
+        )
+        .unwrap();
+    assert_eq!(k, "pm.review.requested");
+
+    let html =
+        std::fs::read_to_string(r.root().join("state/plant-manager/T-1/receipt.html")).unwrap();
+    let lower = html.to_lowercase();
+    assert!(
+        !lower.contains("<script"),
+        "raw script markup in the receipt:\n{html}"
+    );
+    assert!(
+        html.contains("&lt;script&gt;"),
+        "the reason is not HTML-escaped:\n{html}"
+    );
+    assert!(html.contains("&amp;"), "the & is not escaped:\n{html}");
+    assert!(html.contains("&quot;"), "the quote is not escaped:\n{html}");
+    assert!(html.contains("&gt;"), "the > is not escaped:\n{html}");
+    assert!(
+        html.contains("&lt;tags&gt;"),
+        "the <tags> is not escaped:\n{html}"
+    );
+}
+
+#[test]
+fn a_review_without_an_open_worktree_says_the_commit_is_missing() {
+    let r = rig("");
+    let co = r.dir.path().join("checkout");
+    std::fs::write(co.join("plans/sub.md"), PLAN.replace("T-1", "T-9")).unwrap();
+
+    // No open worktree and no commit in the payload: a `missing:` line.
+    let (k, p) = r
+        .review(
+            "plan.escalated",
+            json!({"plan": "plans/sub.md", "spec": "specs/add.md"}),
+        )
+        .unwrap();
+    assert_eq!(k, "pm.review.requested", "{p}");
+    let html =
+        std::fs::read_to_string(r.root().join("state/plant-manager/T-9/receipt.html")).unwrap();
+    let commit = receipt_row(&html, "Commit");
+    assert!(
+        commit.starts_with("missing:"),
+        "the commit line is not a missing line: {commit}"
+    );
+
+    // A payload that names a commit binds the receipt to it instead.
+    let (k, p) = r
+        .review(
+            "plan.escalated",
+            json!({"plan": "plans/sub.md", "spec": "specs/add.md", "commit": "deadbeef"}),
+        )
+        .unwrap();
+    assert_eq!(k, "pm.review.requested", "{p}");
+    let html =
+        std::fs::read_to_string(r.root().join("state/plant-manager/T-9/receipt.html")).unwrap();
+    let commit = receipt_row(&html, "Commit");
+    assert_eq!(
+        commit, "deadbeef",
+        "the receipt did not bind to the payload commit: {commit}"
+    );
+}

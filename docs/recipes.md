@@ -214,8 +214,8 @@ when no `[grill] reviewer` is configured, the set fails `check_set`, the
 reviewer is missing or fails (the error names the command), or the verdicts
 are not scoreable. It is deterministic — no clock, no timers, no polling —
 emits no event and changes no ticket, plan or gate. The deterministic,
-commit-bound HTML assurance receipt written beside the Plant Manager packet
-is the next slice of #21.
+commit-bound HTML assurance receipt is written beside the Plant Manager
+packet; see [plant-manager.md](plant-manager.md).
 
 ## Not yet
 

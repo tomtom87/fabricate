@@ -30,7 +30,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::atomic::write_json_atomic;
+use crate::atomic::{write_bytes_atomic, write_json_atomic};
 use crate::coder::CodeReader;
 use crate::config::Config;
 use crate::event::Event;
@@ -253,6 +253,29 @@ fn git_text(cfg: &Config, wt: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The commit the receipt is bound to: the ticket worktree's `HEAD`
+/// (`git rev-parse HEAD` in the worktree, through the configured git tool),
+/// falling back to the packet's `refs.commit` when it is a string, and, when
+/// the ticket has no open worktree and no such commit, to a `missing: ...`
+/// line, like the packet's other missing sections. Reading the commit never
+/// fails the review.
+fn resolve_commit(cfg: &Config, wt: Option<&Path>, refs: &Value) -> String {
+    if let Some(wt) = wt {
+        if let Ok(head) = git_text(cfg, wt, &["rev-parse", "HEAD"]) {
+            let head = head.trim().to_owned();
+            if !head.is_empty() {
+                return head;
+            }
+        }
+    }
+    if let Some(c) = refs.get("commit").and_then(Value::as_str) {
+        if !c.is_empty() {
+            return c.to_owned();
+        }
+    }
+    "missing: no open worktree and no commit in the review request".to_owned()
 }
 
 /// The merge-train section of the packet: the ticket's 1-based position in
@@ -580,6 +603,14 @@ pub fn run(cfg: &Config, job: &Event) -> Result<(&'static str, Value), String> {
     write_json_atomic(&packet_path, &packet).map_err(|e| e.to_string())?;
     write_text_atomic(&briefing_path, &briefing)?;
 
+    // The receipt: bound to the commit under review and to the packet's
+    // SHA-256, rendered from the packet alone, and written beside it on
+    // every review revision. Reading the commit never fails the review.
+    let wt = tk.as_ref().map(|t| t.path.clone());
+    let commit = resolve_commit(cfg, wt.as_deref(), &refs);
+    let receipt = render_receipt(&packet, &commit);
+    write_bytes_atomic(&dir.join("receipt.html"), receipt.as_bytes()).map_err(|e| e.to_string())?;
+
     let summary = if reason.is_empty() {
         objections
             .as_array()
@@ -887,6 +918,300 @@ pub fn render(template: &str, k: &Value, packet_path: &Path) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// HTML-escape the five characters that matter in text content: `&`, `<`,
+/// `>` and `"`.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A `<td>` holding a value the packet marks `missing`, or `html` otherwise.
+fn missing_or(v: &Value, html: String) -> String {
+    match v.get("missing").and_then(Value::as_str) {
+        Some(m) => format!("<span class=\"missing\">missing: {}</span>", esc(m)),
+        None => html,
+    }
+}
+
+/// One row of the binding table: a `<th>` label and an already-rendered
+/// (and escaped, where it holds text) value.
+fn row(h: &mut String, label: &str, value: &str) {
+    let _ = writeln!(h, "<tr><th>{label}</th><td>{value}</td></tr>");
+}
+
+/// One row of the sections table: a section name and its rendered details.
+fn section_row(h: &mut String, label: &str, details: &str) {
+    let _ = writeln!(h, "<tr><td>{label}</td><td>{details}</td></tr>");
+}
+
+/// The spec and plan rows: the file's path, or its `missing` reason.
+fn text_ref_detail(v: &Value) -> String {
+    missing_or(v, format!("`{}`", esc(v["path"].as_str().unwrap_or(""))))
+}
+
+/// The grill row: the status and every round with its objections.
+fn grill_detail(v: &Value) -> String {
+    let html = || {
+        let mut s = format!("status: {}", esc(v["status"].as_str().unwrap_or("?")));
+        for rd in v["rounds"].as_array().into_iter().flatten() {
+            let n = rd["round"].as_u64().unwrap_or(0);
+            let _ = writeln!(
+                s,
+                "<br>round {n}: {} (by {})",
+                esc(rd["outcome"].as_str().unwrap_or("?")),
+                esc(rd["by"].as_str().unwrap_or(""))
+            );
+            for o in rd["objections"].as_array().into_iter().flatten() {
+                if let Some(o) = o.as_str() {
+                    let _ = writeln!(s, "<br>&nbsp;&nbsp;objection: {}", esc(o));
+                }
+            }
+        }
+        s
+    };
+    missing_or(v, html())
+}
+
+/// The code row: the status, `red_proven` and the number of attempts.
+fn code_detail(v: &Value) -> String {
+    let html = || {
+        let attempts = v["attempts"].as_array().map(|a| a.len()).unwrap_or(0);
+        format!(
+            "status: {}, red_proven: {}, attempts: {}",
+            esc(v["status"].as_str().unwrap_or("?")),
+            v["red_proven"].as_bool().unwrap_or(false),
+            attempts
+        )
+    };
+    missing_or(v, html())
+}
+
+/// The gate row: the status, the failure count and each latest check's name
+/// and status.
+fn gate_detail(v: &Value) -> String {
+    let html = || {
+        let mut s = format!(
+            "status: {}, failures: {}",
+            esc(v["status"].as_str().unwrap_or("?")),
+            v["failures"].as_u64().unwrap_or(0)
+        );
+        for c in v["latest"]["checks"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                s,
+                "<br>{}: {}",
+                esc(c["name"].as_str().unwrap_or("?")),
+                esc(c["status"].as_str().unwrap_or("?"))
+            );
+        }
+        s
+    };
+    missing_or(v, html())
+}
+
+/// The diff row: the files changed against the base.
+fn diff_detail(v: &Value) -> String {
+    let html = || {
+        let files: Vec<String> = v["files"]
+            .as_array()
+            .map(|f| {
+                f.iter()
+                    .filter_map(Value::as_str)
+                    .map(|f| format!("`{}`", esc(f)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        format!("files: {}", files.join(", "))
+    };
+    missing_or(v, html())
+}
+
+/// The tests row: each entry's source, name and ok.
+fn tests_detail(v: &Value) -> String {
+    let entries = v.as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        return "none recorded".to_owned();
+    }
+    let mut s = String::new();
+    for t in &entries {
+        if !s.is_empty() {
+            s.push_str("<br>");
+        }
+        let _ = write!(
+            s,
+            "{}: {} ({})",
+            esc(t["source"].as_str().unwrap_or("?")),
+            esc(t["name"].as_str().unwrap_or("?")),
+            if t["ok"] == true { "ok" } else { "failed" }
+        );
+    }
+    s
+}
+
+/// The merge row: the commits and whether a pull request is open.
+fn merge_detail(v: &Value) -> String {
+    if v.is_null() {
+        return "(none)".to_owned();
+    }
+    let commits = v["commits"].as_array().map(|c| c.len()).unwrap_or(0);
+    let mut s = format!("{commits} commit(s)");
+    if !v["pr"].is_null() {
+        s.push_str(", pull request open");
+    }
+    s
+}
+
+/// The merge-train row: the position and queue size, and the last deploy.
+fn merge_train_detail(v: &Value) -> String {
+    let queued = v["queued"].as_u64().unwrap_or(0);
+    let mut s = match v["position"].as_u64() {
+        Some(p) => format!("position {p} of {queued}"),
+        None => format!("not queued ({queued} in the queue)"),
+    };
+    if !v["deploy"].is_null() {
+        let ok = v["deploy"]["ok"] == true;
+        s.push_str(&format!(
+            ", last deploy {}",
+            if ok { "ok" } else { "failed" }
+        ));
+    }
+    s
+}
+
+/// The CI row: the status and the commit, or that no result is recorded.
+fn ci_detail(v: &Value) -> String {
+    if v.is_null() {
+        return "no CI result recorded".to_owned();
+    }
+    format!(
+        "status: {}, commit: {}",
+        esc(v["status"].as_str().unwrap_or("?")),
+        esc(v["commit"].as_str().unwrap_or(""))
+    )
+}
+
+/// The verdict line, from the packet's gate status: `gate passed`,
+/// `gate failed` or `no gate result`.
+fn verdict_of(gate: &Value) -> &'static str {
+    match gate["status"].as_str() {
+        Some("passed") => "gate passed",
+        Some("failed") => "gate failed",
+        _ => "no gate result",
+    }
+}
+
+/// Render the receipt HTML for a `packet`, bound to `commit`. Pure: it reads
+/// only its two arguments, touches no file, clock or environment, and
+/// computes the packet's SHA-256 exactly as `record.json` records it
+/// (`sha256_hex(packet.to_string().as_bytes())`), so the receipt and the
+/// record name the same packet. Every value copied from the packet or the
+/// repository is HTML-escaped; the output is self-contained (inline CSS
+/// only, no scripts, no external links or assets) and names no local
+/// absolute path, the worktree path or the state root.
+pub fn render_receipt(packet: &Value, commit: &str) -> String {
+    let sha = sha256_hex(packet.to_string().as_bytes());
+    let ticket = packet["ticket"].as_str().unwrap_or("");
+    let revision = packet["revision"].as_u64().unwrap_or(0);
+    let t = &packet["trigger"];
+    let kind = t["kind"].as_str().unwrap_or("");
+    let reason = t["reason"].as_str().unwrap_or("");
+    let objections: Vec<String> = t["objections"]
+        .as_array()
+        .map(|o| {
+            o.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let r = &packet["refs"];
+    let branch = r["branch"].as_str().unwrap_or("");
+
+    let mut h = String::new();
+    h.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    let _ = writeln!(
+        h,
+        "<title>Plant Manager receipt: {} (revision {})</title>",
+        esc(ticket),
+        revision
+    );
+    h.push_str("<style>\n");
+    h.push_str("body { font-family: ui-monospace, monospace; margin: 2rem; color: #111; }\n");
+    h.push_str("table { border-collapse: collapse; margin: 1rem 0; }\n");
+    h.push_str("th, td { border: 1px solid #bbb; padding: .25rem .5rem; text-align: left; vertical-align: top; }\n");
+    h.push_str("th { background: #f0f0f0; white-space: nowrap; }\n");
+    h.push_str(".missing { color: #a33; font-style: italic; }\n");
+    h.push_str(".verdict { font-weight: bold; margin-top: 1.5rem; }\n");
+    h.push_str("</style>\n</head>\n<body>\n");
+    h.push_str("<h1>Plant Manager receipt</h1>\n");
+
+    // The binding: what the receipt is an assurance about.
+    h.push_str("<table>\n");
+    row(&mut h, "Ticket", &esc(ticket));
+    row(&mut h, "Revision", &revision.to_string());
+    row(&mut h, "Trigger", &esc(kind));
+    row(
+        &mut h,
+        "Reason",
+        &esc(if reason.is_empty() {
+            "No reason was given."
+        } else {
+            reason
+        }),
+    );
+    if !objections.is_empty() {
+        let list = objections
+            .iter()
+            .map(|o| format!("<li>{}</li>", esc(o)))
+            .collect::<Vec<_>>()
+            .join("");
+        row(&mut h, "Objections", &format!("<ul>{list}</ul>"));
+    }
+    row(
+        &mut h,
+        "Branch",
+        &esc(if branch.is_empty() { "(none)" } else { branch }),
+    );
+    row(
+        &mut h,
+        "Pull request",
+        &match r["number"].as_u64() {
+            Some(n) => n.to_string(),
+            None => "(none)".to_owned(),
+        },
+    );
+    row(&mut h, "Commit", &esc(commit));
+    row(&mut h, "Packet SHA-256", &sha);
+    h.push_str("</table>\n");
+
+    // One row per section, every figure read from the packet.
+    h.push_str("<table>\n<tr><th>Section</th><th>Details</th></tr>\n");
+    section_row(&mut h, "Spec", &text_ref_detail(&packet["spec"]));
+    section_row(&mut h, "Plan", &text_ref_detail(&packet["plan"]));
+    section_row(&mut h, "Grill", &grill_detail(&packet["grill"]));
+    section_row(&mut h, "Code", &code_detail(&packet["code"]));
+    section_row(&mut h, "Gate", &gate_detail(&packet["gate"]));
+    section_row(&mut h, "Diff", &diff_detail(&packet["diff"]));
+    section_row(&mut h, "Tests", &tests_detail(&packet["tests"]));
+    section_row(&mut h, "Merge", &merge_detail(&packet["merge"]));
+    section_row(
+        &mut h,
+        "Merge train",
+        &merge_train_detail(&packet["merge_train"]),
+    );
+    section_row(&mut h, "CI", &ci_detail(&packet["ci"]));
+    h.push_str("</table>\n");
+
+    // The derived verdict, from the packet's gate status.
+    h.push_str(&format!(
+        "<p class=\"verdict\">{}</p>\n",
+        esc(verdict_of(&packet["gate"]))
+    ));
+    h.push_str("</body>\n</html>\n");
+    h
 }
 
 /// A copy of a briefing (or any text from a packet) with the local absolute
