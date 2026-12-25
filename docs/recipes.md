@@ -153,9 +153,12 @@ Timings vary from run to run; the verdict, tier and pins should not.
 [`recipes/sbak-assurance/calibration.json`](../recipes/sbak-assurance/calibration.json)
 is a sealed calibration set for the defect scorer: a list of fixtures (a name
 and a content) and a list of labels (a fixture and a class, a defect class or
-`clean`). It is checked by `calibration::check_set` and scored by
-`calibration::score` in `fabricate-core`. There is no command around it yet; it
-is a library-checked artifact.
+`clean`). The shipped set carries one seeded fixture per defect class —
+`assert-a-constant`, `non-covering-test`, `stub-passes-assembled` and
+`false-na` — plus a clean fixture. It is checked by
+`calibration::check_set` and scored by `calibration::score` in
+`fabricate-core`. There is no command around it yet; it is a library-checked
+artifact.
 
 **The format.** `calibration.json`, schema 1. Unknown fields are errors.
 
@@ -165,7 +168,7 @@ is a library-checked artifact.
   "name": "sbak-assurance",
   "seal": "<64 hex digits>",
   "fixtures": [ { "name": "fixture-001", "content": "..." } ],
-  "labels":   [ { "fixture": "fixture-001", "class": "off-by-one" } ]
+  "labels":   [ { "fixture": "fixture-001", "class": "assert-a-constant" } ]
 }
 ```
 
@@ -183,17 +186,24 @@ every error at once:
 - no fixture's name carries a class token (a defect class, not `clean`).
 
 A fixture that named or spelled its own class would let a scorer cheat, so such
-a set is refused rather than scored.
+a set is refused rather than scored. Every `check_set` error names the set
+file and the reason, so a refused set says where and why.
 
 **The scorer.** `score` takes one verdict line per fixture,
 `<fixture>: <class or clean>`, and compares them against the sealed labels. It
 reports `seeds` (seeded fixtures), `caught` (seeded fixtures called back with
-their class), `missed` (seeded fixtures not caught), `clean` (clean fixtures
-called back clean), `false_alarms` (clean fixtures called back with a class),
-and `fnr` (the false-negative rate, `missed / seeds`). It is deterministic: it
-walks the fixtures in set order, with no clock, no timers, no polling. A
-verdict line that is malformed, names an unknown fixture, or is duplicated is
-an error, as is a wrong number of lines.
+their class), `missed` (the names of the seeded fixtures not caught, sorted),
+`clean` (clean fixtures called back clean), `false_alarms` (the names of the
+clean fixtures called back with a class, sorted), and `fnr` (the
+false-negative rate, `missed / seeds`). It is deterministic: it walks the
+fixtures in set order, with no clock, no timers, no polling. A verdict line
+that is malformed, names an unknown fixture, names a class the set does not
+label (an error that names the class), or is duplicated is an error, as is a
+wrong number of lines.
+
+**The reviewer.** Running the configured `[grill]` reviewer over the set — one
+verdict line per fixture — comes in the next slice of #21. Until then the set
+is checked and scored by the library only.
 
 ## Not yet
 

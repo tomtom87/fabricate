@@ -12,10 +12,12 @@
 //!   seeded, its class name, and the name carries no class token. Every error
 //!   is reported at once.
 //! - [`score`] compares one verdict line per fixture (`<fixture>: <class or
-//!   clean>`) against the sealed labels, reporting seeds, caught, missed,
-//!   clean, false alarms and the false-negative rate. It is deterministic:
-//!   it walks the fixtures in set order, with no clock, no timers, no
-//!   polling.
+//!   clean>`) against the sealed labels, reporting the seed and clean counts,
+//!   the names of the missed seeds and the false alarms (each sorted), and
+//!   the false-negative rate. A verdict whose class is neither `clean` nor a
+//!   class the set labels is an error that names the class. It is
+//!   deterministic: it walks the fixtures in set order, with no clock, no
+//!   timers, no polling.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -84,17 +86,13 @@ fn seal_of(file: &SetFile) -> String {
 /// Load a calibration set file, verify its seal, and check the bindings.
 /// Every error is reported, not just the first.
 pub fn check_set(path: &Path) -> Result<Set, Vec<String>> {
-    let bytes = fs::read(path).map_err(|e| {
-        vec![format!(
-            "cannot read calibration set {}: {e}",
-            path.display()
-        )]
-    })?;
-    let text =
-        String::from_utf8(bytes).map_err(|_| vec![format!("{} is not UTF-8", path.display())])?;
+    let display = path.display().to_string();
+    let bytes =
+        fs::read(path).map_err(|e| vec![format!("cannot read calibration set {display}: {e}")])?;
+    let text = String::from_utf8(bytes).map_err(|_| vec![format!("{display} is not UTF-8")])?;
     let file: SetFile = match serde_json::from_str(&text) {
         Ok(f) => f,
-        Err(e) => return Err(vec![format!("{}: {e}", path.display())]),
+        Err(e) => return Err(vec![format!("{display}: {e}")]),
     };
     let mut errs = Vec::new();
     if file.schema != SCHEMA {
@@ -129,7 +127,11 @@ pub fn check_set(path: &Path) -> Result<Set, Vec<String>> {
             fixtures,
         })
     } else {
-        Err(errs)
+        // Every error names the set file and the reason.
+        Err(errs
+            .into_iter()
+            .map(|e| format!("{display}: {e}"))
+            .collect())
     }
 }
 
@@ -208,12 +210,12 @@ pub struct Score {
     pub seeds: usize,
     /// Seeded fixtures called back with their class.
     pub caught: usize,
-    /// Seeded fixtures not called back with their class.
-    pub missed: usize,
+    /// Names of the seeded fixtures not called back with their class, sorted.
+    pub missed: Vec<String>,
     /// Clean fixtures called back clean.
     pub clean: usize,
-    /// Clean fixtures called back with a defect class.
-    pub false_alarms: usize,
+    /// Names of the clean fixtures called back with a defect class, sorted.
+    pub false_alarms: Vec<String>,
     /// False-negative rate: `missed / seeds` (0 when there are no seeds).
     pub fnr: f64,
 }
@@ -230,8 +232,10 @@ fn parse_line(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Compare one verdict line per fixture (`<fixture>: <class or clean>`)
-/// against the sealed labels. Deterministic: it reports seeds, caught,
-/// missed, clean, false alarms and the false-negative rate.
+/// against the sealed labels. Deterministic: it reports the seed and clean
+/// counts, the names of the missed seeds and the false alarms (each sorted),
+/// and the false-negative rate. A verdict whose class is neither `clean` nor
+/// a class the set labels is an error that names the class.
 pub fn score(set: &Set, lines: &[String]) -> Result<Score, Vec<String>> {
     let mut errs = Vec::new();
     let mut parsed: Vec<(String, String)> = Vec::new();
@@ -260,14 +264,24 @@ pub fn score(set: &Set, lines: &[String]) -> Result<Score, Vec<String>> {
             errs.push(format!("two verdict lines for fixture `{name}`"));
         }
     }
+    // A verdict whose class is neither `clean` nor a class the set labels is
+    // an error that names the class.
+    let classes: BTreeSet<&str> = set.fixtures.iter().map(|f| f.class.as_str()).collect();
+    for (name, verdict) in &parsed {
+        if verdict != CLEAN && !classes.contains(verdict.as_str()) {
+            errs.push(format!(
+                "verdict for fixture `{name}`: unknown class `{verdict}`"
+            ));
+        }
+    }
     if !errs.is_empty() {
         return Err(errs);
     }
     let mut seeds = 0;
     let mut caught = 0;
-    let mut missed = 0;
+    let mut missed: Vec<String> = Vec::new();
     let mut clean = 0;
-    let mut false_alarms = 0;
+    let mut false_alarms: Vec<String> = Vec::new();
     for f in &set.fixtures {
         let verdict = parsed
             .iter()
@@ -278,21 +292,23 @@ pub fn score(set: &Set, lines: &[String]) -> Result<Score, Vec<String>> {
             if verdict == CLEAN {
                 clean += 1;
             } else {
-                false_alarms += 1;
+                false_alarms.push(f.name.clone());
             }
         } else {
             seeds += 1;
             if verdict == f.class {
                 caught += 1;
             } else {
-                missed += 1;
+                missed.push(f.name.clone());
             }
         }
     }
+    missed.sort();
+    false_alarms.sort();
     let fnr = if seeds == 0 {
         0.0
     } else {
-        missed as f64 / seeds as f64
+        missed.len() as f64 / seeds as f64
     };
     Ok(Score {
         seeds,
