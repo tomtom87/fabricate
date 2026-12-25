@@ -213,7 +213,9 @@ verdict lines and the score. It exits non-zero, with the error on stderr,
 when no `[grill] reviewer` is configured, the set fails `check_set`, the
 reviewer is missing or fails (the error names the command), or the verdicts
 are not scoreable. It is deterministic — no clock, no timers, no polling —
-emits no event and changes no ticket, plan or gate.
+emits no event and changes no ticket, plan or gate. The deterministic,
+commit-bound HTML assurance receipt written beside the Plant Manager packet
+is the next slice of #21.
 
 ## Not yet
 
