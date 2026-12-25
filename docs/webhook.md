@@ -163,8 +163,47 @@ read-only call, `gh issue list --repo <owner>/<name> --state open
 never pull requests. A 401/403 is a refusal, any other `gh` failure or
 unreadable JSON is a failure, and the token is never printed.
 
-Nothing reads `[backlog]` yet: no stage, event or route. The feeder stage
-comes in the next slice of #24 (RULES.md §1, §5).
+The `backlog` stage (`stage = "backlog"`) is the feeder. It runs on a
+`backlog.check` job — a job of any other kind is an error naming the kind —
+and routes like any other stage:
+
+```toml
+[[lanes]]
+name = "backlog"
+slots = 1
+stage = "backlog"
+
+[[routes]]
+kind = "backlog.check"
+lane = "backlog"
+[[routes]]
+kind = "forge.issue.opened"
+lane = "issue-source"
+```
+
+When `[backlog] enabled` is false (the default), the job makes no forge
+call, emits nothing and announces `backlog.disabled`. Otherwise it lists
+the open issues through `Forge::list_issues(repo, label)`, orders them by
+`[backlog] order`, skips the issues already taken, and picks the first
+left: it emits `forge.issue.opened` for the pick to the inbox directly,
+with `number`, `title` and `repo` (`<owner>/<name>`), and announces
+`backlog.picked` with the pick's `number` and `title`. The `forge.issue.opened`
+routes on to the `issue-source` stage above, which fetches the issue and
+opens the ticket. An issue is taken when its file
+(`<state_root>/issues/<n>.md`) exists, its ticket (`GH-<n>`) exists, or the
+inbox history holds an `issue.fetched`, `ticket.opened` or `pr.opened` for
+it, or a `forge.issue.opened` or `backlog.picked` for its number. When
+nothing is left, the job announces `backlog.empty` and emits nothing else.
+A forge refusal or failure fails the job with the scrubbed reason and
+emits no `forge.issue.opened`. One pick per `backlog.check`; no timers,
+no polling (RULES.md §1, §5).
+
+The merge train wakes the feeder after a head is merged (after the
+checkout sync): when `[backlog] enabled` and a route matches
+`backlog.check`, it emits `backlog.check` to the inbox directly (an empty
+payload, unrouted in this slice — the route above sends it to the
+`backlog` lane); otherwise it emits nothing. A dropped head never emits
+it, and the train's announced result is unchanged.
 
 ## Exposure
 

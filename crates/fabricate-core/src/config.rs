@@ -285,6 +285,15 @@ pub enum Stage {
     /// runs in the checkout -> `deploy.done` or `deploy.failed` (written
     /// to the inbox directly, before the train advances).
     MergeTrain,
+    /// `backlog.check` -> list the repo's open issues through
+    /// `Forge::list_issues`, order them by `[backlog] order`, skip the
+    /// issues already taken, and pick the first left -> emit
+    /// `forge.issue.opened` for it to the inbox and announce
+    /// `backlog.picked` with its `number` and `title`; `backlog.empty`
+    /// when nothing is left, `backlog.disabled` when `[backlog] enabled`
+    /// is false (the default: no forge call, nothing emitted), and a forge
+    /// refusal or failure fails the job with the scrubbed reason.
+    Backlog,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.
@@ -682,8 +691,7 @@ pub struct CiConfig {
     pub required: Vec<String>,
 }
 
-/// The order of the backlog feed's candidates (the feeder stage comes in
-/// the next slice of #24).
+/// The order of the backlog feed's candidates (the `backlog` stage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BacklogOrder {
@@ -698,9 +706,9 @@ pub enum BacklogOrder {
     Milestone,
 }
 
-/// The backlog feed (the next slice of #24): which open issues are
+/// The backlog feed (the `backlog` stage): which open issues are
 /// candidates and in what order. Off by default: the feeder is off
-/// unless turned on. Nothing reads this yet.
+/// unless turned on.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BacklogConfig {

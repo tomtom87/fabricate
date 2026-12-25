@@ -17,12 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::atomic::write_json_atomic;
-use crate::config::{Config, MergeMethod, Stage};
+use crate::config::{BacklogOrder, Config, MergeMethod, Stage};
 use crate::event::Event;
-use crate::forge::{forge_for, CiCheck, CiCheckOutcome, CiStatus, Forge, ForgeError, RepoRef};
+use crate::forge::{
+    forge_for, CiCheck, CiCheckOutcome, CiStatus, Forge, ForgeError, ListedIssue, RepoRef,
+};
 use crate::inbox::Inbox;
 use crate::lanes::FinishStatus;
 use crate::procinfo::ProcessId;
+use crate::router::Router;
+use crate::tickets::TicketReader;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkOrder {
@@ -363,6 +367,11 @@ pub fn run_stage(
     if stage == Stage::MergeTrain {
         return run_merge_train(cfg, job);
     }
+    // The backlog feeder lists the repo's open issues from the forge; it
+    // reads no repo of the factory's.
+    if stage == Stage::Backlog {
+        return run_backlog(cfg, job);
+    }
     let checkout = cfg
         .repo
         .as_ref()
@@ -542,7 +551,8 @@ pub fn run_stage(
         | Stage::Recipe
         | Stage::PlantManager
         | Stage::Ci
-        | Stage::MergeTrain => {
+        | Stage::MergeTrain
+        | Stage::Backlog => {
             unreachable!("handled before the repo is read")
         }
         Stage::Merge => {
@@ -671,6 +681,124 @@ fn run_ci(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
     }
 }
 
+/// The `backlog` feeder stage (docs/webhook.md): on a `backlog.check` it
+/// lists the repo's open issues through `Forge::list_issues`, orders them
+/// by `[backlog] order`, skips the issues already taken, picks the first
+/// left, emits `forge.issue.opened` for it to the inbox directly, and
+/// announces `backlog.picked` with its `number` and `title`. It reads no
+/// repo of the factory's. Off by default: when `[backlog] enabled` is false
+/// it makes no forge call, emits nothing and announces `backlog.disabled`.
+/// A forge refusal or failure fails the job with the scrubbed reason (the
+/// forge already scrubs the token) and emits no `forge.issue.opened`. One
+/// pick per `backlog.check`, no timers, no polling (RULES.md §1, §5).
+fn run_backlog(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
+    if job.kind != "backlog.check" {
+        return Err(format!(
+            "the backlog stage runs on `backlog.check`, not `{}`",
+            job.kind
+        ));
+    }
+    // Off by default: no forge call, nothing emitted.
+    if !cfg.backlog.enabled() {
+        return Ok(("backlog.disabled", json!({})));
+    }
+    let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
+    let forge = forge_for(cfg).map_err(|e| e.to_string())?;
+    // A refusal or any other failure fails the job with the scrubbed
+    // reason and emits no `forge.issue.opened`.
+    let mut issues = forge
+        .list_issues(&repo, cfg.backlog.label())
+        .map_err(|e| match e {
+            ForgeError::Refused(reason) => reason,
+            other => other.to_string(),
+        })?;
+    // Order the candidates by `[backlog] order`; ties by oldest first, then
+    // by number, so the order is deterministic.
+    issues.sort_by(|a, b| match cfg.backlog.order() {
+        BacklogOrder::Oldest => a
+            .created_at
+            .cmp(&b.created_at)
+            .then(a.number.cmp(&b.number)),
+        BacklogOrder::Newest => b
+            .created_at
+            .cmp(&a.created_at)
+            .then(a.number.cmp(&b.number)),
+        BacklogOrder::Milestone => backlog_milestone_key(a).cmp(&backlog_milestone_key(b)),
+    });
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    // Skip the issues already taken; pick the first left.
+    match issues
+        .iter()
+        .find(|i| !backlog_issue_taken(cfg, &inbox, i.number))
+    {
+        Some(issue) => {
+            // The pick goes to the inbox directly: the operator's
+            // `forge.issue.opened` route sends it to the `issue-source`
+            // lane.
+            let ev = Event::new(
+                "forge.issue.opened",
+                "backlog",
+                json!({
+                    "number": issue.number,
+                    "title": &issue.title,
+                    "repo": format!("{}/{}", repo.owner, repo.name),
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+            inbox.emit(&ev).map_err(|e| e.to_string())?;
+            Ok((
+                "backlog.picked",
+                json!({ "number": issue.number, "title": &issue.title }),
+            ))
+        }
+        None => Ok(("backlog.empty", json!({}))),
+    }
+}
+
+/// The `milestone` order's sort key: issues with a milestone first, by
+/// milestone due date, issues without a due date after those with one,
+/// then issues without a milestone; ties by oldest first, then by number.
+fn backlog_milestone_key(i: &ListedIssue) -> (u8, String, String, u64) {
+    match (i.milestone.as_ref(), i.milestone_due.as_ref()) {
+        (Some(_), Some(due)) => (0, due.clone(), i.created_at.clone(), i.number),
+        (Some(_), None) => (1, String::new(), i.created_at.clone(), i.number),
+        (None, _) => (2, String::new(), i.created_at.clone(), i.number),
+    }
+}
+
+/// Whether issue `n` is already taken: its issue file
+/// (`<state_root>/issues/<n>.md`) exists, a `GH-<n>` ticket record exists,
+/// or the inbox history (pending or processed) holds an event that names
+/// it. Unreadable state counts as not taken.
+fn backlog_issue_taken(cfg: &Config, inbox: &Inbox, n: u64) -> bool {
+    if cfg
+        .factory
+        .state_root
+        .join("issues")
+        .join(format!("{n}.md"))
+        .exists()
+    {
+        return true;
+    }
+    let ticket = format!("GH-{n}");
+    if TicketReader::new(&cfg.factory.state_root)
+        .get(&ticket)
+        .is_ok_and(|rec| rec.is_some())
+    {
+        return true;
+    }
+    let Ok(history) = inbox.history() else {
+        return false;
+    };
+    history.iter().any(|e| {
+        (e.kind == "issue.fetched" && e.payload.get("issue") == Some(&json!(n)))
+            || (e.kind == "ticket.opened" && e.payload.get("ticket") == Some(&json!(ticket)))
+            || (e.kind == "pr.opened" && e.payload.get("ticket") == Some(&json!(ticket)))
+            || (e.kind == "forge.issue.opened" && e.payload.get("number") == Some(&json!(n)))
+            || (e.kind == "backlog.picked" && e.payload.get("number") == Some(&json!(n)))
+    })
+}
+
 /// One approved pull request in the merge train's queue
 /// (`state/merge-train/queue.json`), in queue order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,6 +900,14 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// directly and unrouted. A failed sync leaves the checkout exactly as it
 /// was, never undoes the merge, never stops the queue and never changes the
 /// announced result, and a dropped head never syncs the checkout.
+///
+/// After the checkout sync the stage wakes the backlog feeder: when
+/// `[backlog] enabled` and a `backlog.check` route is configured, it emits
+/// `backlog.check` to the inbox directly (an empty payload, unrouted in
+/// this slice: the operator's route sends it to the `backlog` lane).
+/// Otherwise it emits nothing. A dropped head never wakes the feeder, and
+/// the announced result (`pr.merged` or the next head's `ci.requested`) is
+/// unchanged. No timers, no polling (RULES.md §1, §5).
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     let ticket = job
         .payload
@@ -876,6 +1012,13 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                         // merge, never stops the train and never changes the
                         // announced result.
                         sync_checkout(cfg, &head)?;
+                        // The head is merged and out of the queue: wake the
+                        // backlog feeder, when it is on and a
+                        // `backlog.check` route is configured, so the feed
+                        // moves without another approval. A dropped head
+                        // never reaches here, and the announced result is
+                        // unchanged.
+                        wake_backlog_feeder(cfg)?;
                         advance(
                             cfg,
                             HeadOutcome::Merged {
@@ -1408,6 +1551,25 @@ fn sync_checkout(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
     };
     let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
     let ev = Event::new(kind, "worker", payload).map_err(|e| e.to_string())?;
+    inbox.emit(&ev).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// After a head is merged, wake the backlog feeder: when `[backlog]
+/// enabled` and a `backlog.check` route is configured, emit `backlog.check`
+/// to the inbox directly (an empty payload, unrouted in this slice: the
+/// operator's route sends it to the `backlog` lane). Otherwise emit
+/// nothing. A dropped head never calls this, and the train's announced
+/// result is unchanged. No timers, no polling (RULES.md §1, §5).
+fn wake_backlog_feeder(cfg: &Config) -> Result<(), String> {
+    if !cfg.backlog.enabled() {
+        return Ok(());
+    }
+    if Router::new(&cfg.routes).lane_for("backlog.check").is_none() {
+        return Ok(());
+    }
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    let ev = Event::new("backlog.check", "worker", json!({})).map_err(|e| e.to_string())?;
     inbox.emit(&ev).map_err(|e| e.to_string())?;
     Ok(())
 }
