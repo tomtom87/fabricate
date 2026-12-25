@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::probe::BackendPreference;
+use crate::qa::QaConfig;
 use crate::secrets::SecretRef;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +29,8 @@ pub enum ConfigError {
     UnknownSecret { field: String, name: String },
     #[error("`[deploy] timeout_secs` must be at least 1")]
     ZeroDeployTimeout,
+    #[error("{0}")]
+    Qa(String),
     #[error("{0}")]
     Plugin(String),
 }
@@ -72,6 +75,8 @@ pub struct Config {
     pub ci: CiConfig,
     #[serde(default)]
     pub deploy: DeployConfig,
+    #[serde(default)]
+    pub qa: QaConfig,
     #[serde(default)]
     pub readiness: ReadinessConfig,
     #[serde(default)]
@@ -516,6 +521,7 @@ impl Config {
             return Err(ConfigError::ZeroDeployTimeout);
         }
         crate::plugins::validate_plugins(&self.plugins).map_err(ConfigError::Plugin)?;
+        crate::qa::validate_config(self).map_err(ConfigError::Qa)?;
         Ok(())
     }
 }
@@ -756,6 +762,10 @@ pub struct DeployConfig {
     /// refused.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The named deploy destinations the hook targets, each with the
+    /// adapter that deploys to it.
+    #[serde(default)]
+    pub targets: Vec<DeployTarget>,
 }
 
 impl DeployConfig {
@@ -763,6 +773,16 @@ impl DeployConfig {
     pub fn timeout_secs(&self) -> u64 {
         self.timeout_secs.unwrap_or(600)
     }
+}
+
+/// One `[[deploy.targets]]` entry: a named deploy destination and the
+/// adapter that deploys to it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployTarget {
+    pub name: String,
+    /// One of [`crate::qa::KNOWN_TARGET_ADAPTERS`].
+    pub adapter: String,
 }
 
 /// The repo readiness gate (docs/readiness.md). Every command is a program

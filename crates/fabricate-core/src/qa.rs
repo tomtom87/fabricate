@@ -267,3 +267,261 @@ fn emit_wake(state_root: &Path, record: &QaRecord) -> Result<(), QaError> {
         .map(|_| ())
         .map_err(|e| QaError::Inbox(e.to_string()))
 }
+
+// ----------------------------------------------------------------------
+// The `[qa]`, `[[qa.*]]` and `[[deploy.targets]]` config schema
+// (specs/qa-deploy-config-schema.md). Parsed by `Config`; validated by
+// `validate_config`, which `Config::validate` runs, so every loader
+// (daemon startup, the `config.changed` reload, the MCP server at
+// startup, the config-edit re-validation) checks it.
+
+/// The known `[[deploy.targets]]` adapters.
+pub const KNOWN_TARGET_ADAPTERS: &[&str] = &["local", "docker", "ssh"];
+
+/// What the QA stage runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QaConfigMode {
+    /// The full QA suite. The default.
+    #[default]
+    Full,
+    /// Checks only: the QA run does not gate a land.
+    Check,
+}
+
+/// How many QA slots the factory runs: `"auto"` (the default) or a fixed
+/// number.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum QaSlots {
+    /// Size the slots automatically. The default.
+    #[default]
+    Auto,
+    /// A fixed number of QA slots.
+    Fixed(u32),
+}
+
+impl<'de> Deserialize<'de> for QaSlots {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Untagged on the wire: the string `"auto"` or an integer. (An
+        // untagged unit variant would only match `null`, so the visitor
+        // is written by hand.)
+        struct QaSlotsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for QaSlotsVisitor {
+            type Value = QaSlots;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r#""auto" or a non-negative integer"#)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<QaSlots, E>
+            where
+                E: serde::de::Error,
+            {
+                if v == "auto" {
+                    Ok(QaSlots::Auto)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Str(v), &self))
+                }
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<QaSlots, E>
+            where
+                E: serde::de::Error,
+            {
+                match u32::try_from(v) {
+                    Ok(n) => Ok(QaSlots::Fixed(n)),
+                    Err(_) => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
+                }
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<QaSlots, E>
+            where
+                E: serde::de::Error,
+            {
+                match u32::try_from(v) {
+                    Ok(n) => Ok(QaSlots::Fixed(n)),
+                    Err(_) => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(QaSlotsVisitor)
+    }
+}
+
+/// The `[qa]` section: the factory's QA stage. Off by default: a legacy
+/// config without it loads unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaConfig {
+    /// The QA stage is off unless turned on. Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// What the QA stage runs. Default `full`.
+    #[serde(default)]
+    pub mode: QaConfigMode,
+    /// How many QA slots: `"auto"` (the default) or a fixed number.
+    #[serde(default)]
+    pub slots: QaSlots,
+    /// Jobs that run in the background, each within [`KNOWN_JOBS`].
+    #[serde(default)]
+    pub background: Vec<String>,
+    /// QA slots reserved for land-gated runs. Default 1.
+    #[serde(default)]
+    pub reserve_land_slots: Option<u32>,
+    /// Fuzz runs per QA run. Default 2000.
+    #[serde(default)]
+    pub fuzz_runs: Option<u32>,
+    /// The build targets a QA run covers.
+    #[serde(default)]
+    pub targets: Vec<QaTarget>,
+    /// Extra checks a QA run must pass.
+    #[serde(default)]
+    pub checks: Vec<QaCheck>,
+    /// Browser suites a QA run must pass.
+    #[serde(default)]
+    pub browser: Vec<QaBrowser>,
+    /// Where QA results are reported.
+    #[serde(default)]
+    pub reporters: Vec<QaReporter>,
+}
+
+impl QaConfig {
+    /// `[qa] reserve_land_slots`: default 1.
+    pub fn reserve_land_slots(&self) -> u32 {
+        self.reserve_land_slots.unwrap_or(1)
+    }
+    /// `[qa] fuzz_runs`: default 2000.
+    pub fn fuzz_runs(&self) -> u32 {
+        self.fuzz_runs.unwrap_or(2000)
+    }
+}
+
+/// One `[[qa.targets]]` entry: a build target a QA run covers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaTarget {
+    /// Non-empty; unique within `[[qa.targets]]`.
+    pub name: String,
+}
+
+/// One `[[qa.checks]]` entry: an extra check a QA run must pass.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaCheck {
+    /// Non-empty; unique within `[[qa.checks]]`.
+    pub name: String,
+    /// The check command and its arguments. Must not be empty.
+    pub command: Vec<String>,
+}
+
+/// One `[[qa.browser]]` entry: a browser suite a QA run must pass.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaBrowser {
+    /// Non-empty; unique within `[[qa.browser]]`.
+    pub name: String,
+    /// The suite command and its arguments. Must not be empty.
+    pub command: Vec<String>,
+}
+
+/// One `[[qa.reporters]]` entry: where QA results are reported.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaReporter {
+    /// The reporter kind; `webhook` needs a non-blank `url_env`.
+    pub kind: String,
+    /// `webhook`: name of the env var holding the webhook URL.
+    #[serde(default)]
+    pub url_env: Option<String>,
+}
+
+/// Validate the `[qa]` and `[[deploy.targets]]` sections of `cfg`. The
+/// error names the offending field and value.
+pub fn validate_config(cfg: &crate::config::Config) -> Result<(), String> {
+    let qa = &cfg.qa;
+    if let QaSlots::Fixed(0) = qa.slots {
+        return Err("`[qa] slots` must be at least 1 (got 0)".to_owned());
+    }
+    for job in &qa.background {
+        if !KNOWN_JOBS.contains(&job.as_str()) {
+            return Err(format!(
+                "`[qa] background` contains unknown job `{job}`; known jobs: {}",
+                KNOWN_JOBS.join(", ")
+            ));
+        }
+    }
+    check_names(
+        "targets",
+        &qa.targets.iter().map(|t| &t.name).collect::<Vec<_>>(),
+    )?;
+    check_names(
+        "checks",
+        &qa.checks.iter().map(|c| &c.name).collect::<Vec<_>>(),
+    )?;
+    check_names(
+        "browser",
+        &qa.browser.iter().map(|b| &b.name).collect::<Vec<_>>(),
+    )?;
+    for (i, check) in qa.checks.iter().enumerate() {
+        if check.command.is_empty() {
+            return Err(format!(
+                "`[[qa.checks]]` entry {i} (`{}`) has an empty `command`",
+                check.name
+            ));
+        }
+    }
+    for (i, suite) in qa.browser.iter().enumerate() {
+        if suite.command.is_empty() {
+            return Err(format!(
+                "`[[qa.browser]]` entry {i} (`{}`) has an empty `command`",
+                suite.name
+            ));
+        }
+    }
+    for (i, reporter) in qa.reporters.iter().enumerate() {
+        if reporter.kind == "webhook"
+            && reporter
+                .url_env
+                .as_deref()
+                .is_none_or(|env| env.trim().is_empty())
+        {
+            return Err(format!(
+                "`[[qa.reporters]]` entry {i} (`{}`) needs a non-blank `url_env`",
+                reporter.kind
+            ));
+        }
+    }
+    for (i, target) in cfg.deploy.targets.iter().enumerate() {
+        if !KNOWN_TARGET_ADAPTERS.contains(&target.adapter.as_str()) {
+            return Err(format!(
+                "`[[deploy.targets]]` entry {i} (`{}`) has unknown adapter `{}`; known adapters: {}",
+                target.name,
+                target.adapter,
+                KNOWN_TARGET_ADAPTERS.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `[[qa.*]]` name rules: every name non-empty, and unique within
+/// its section.
+fn check_names(section: &str, names: &[&String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (i, name) in names.iter().enumerate() {
+        if name.trim().is_empty() {
+            return Err(format!("`[[qa.{section}]]` entry {i} has an empty `name`"));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(format!(
+                "`[[qa.{section}]]` name `{name}` is declared more than once"
+            ));
+        }
+    }
+    Ok(())
+}
