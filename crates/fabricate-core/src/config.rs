@@ -775,14 +775,44 @@ impl DeployConfig {
     }
 }
 
+/// The adapter that deploys to a `[[deploy.targets]]` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeployTargetAdapter {
+    /// A command run on the factory host. The default.
+    #[default]
+    Local,
+    /// An EAS build.
+    EasBuild,
+    /// An EAS update.
+    EasUpdate,
+}
+
 /// One `[[deploy.targets]]` entry: a named deploy destination and the
 /// adapter that deploys to it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeployTarget {
+    /// Non-empty; unique within `[[deploy.targets]]`.
     pub name: String,
-    /// One of [`crate::qa::KNOWN_TARGET_ADAPTERS`].
-    pub adapter: String,
+    /// The adapter that deploys to it. Default `local`.
+    #[serde(default)]
+    pub adapter: DeployTargetAdapter,
+    /// `local`: the deploy command and its arguments.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// `eas-build` / `eas-update`: the destination URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Commands that must exit 0 after the deploy.
+    #[serde(default)]
+    pub verify: Vec<String>,
+    /// Promote the deploy automatically. Default false.
+    #[serde(default)]
+    pub auto_promote: bool,
+    /// Commands run when the deploy must be rolled back.
+    #[serde(default)]
+    pub rollback: Vec<String>,
 }
 
 /// The repo readiness gate (docs/readiness.md). Every command is a program
