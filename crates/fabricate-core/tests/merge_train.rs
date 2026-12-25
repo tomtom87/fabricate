@@ -55,7 +55,7 @@ fn rig_with(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let gh = script(dir.path(), "gh", gh_body);
     let (tok_toml, token) = token_section(dir.path(), token);
-    finish_rig(dir, gh, extra_toml, &tok_toml, token, "", None)
+    finish_rig(dir, gh, extra_toml, &tok_toml, token, None, false)
 }
 
 /// The rig, with a `[deploy]` section and a custom fake `gh` body:
@@ -96,9 +96,23 @@ fn rig_deploy_gh(
         merge_toml,
         &tok_toml,
         token,
-        &deploy_toml,
-        Some(hook),
+        Some(Deploy {
+            toml: deploy_toml,
+            hook,
+        }),
+        false,
     )
+}
+
+/// The rig, with a `backlog` lane (`stage = "backlog"`) with a
+/// `backlog.check` route to it (the `[backlog]` section, when the feeder
+/// is on, comes in `extra_toml`), used by the tests of the
+/// `backlog.check` the train emits after a merge.
+fn rig_backlog(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = script(dir.path(), "gh", gh_body);
+    let (tok_toml, token) = token_section(dir.path(), token);
+    finish_rig(dir, gh, extra_toml, &tok_toml, token, None, true)
 }
 
 /// The rig, with a `[deploy]` section: `command = [script, args...]` (the
@@ -140,18 +154,26 @@ fn toml_basic_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The optional `[deploy]` section of the rig: the `deploy_toml` to insert
+/// and the deploy hook script it names.
+struct Deploy {
+    toml: String,
+    hook: PathBuf,
+}
+
 /// The shared rig body: a real checkout with a bare `origin` remote, a
-/// worktrees root, and a config with the `merge-train` lane and its routes,
-/// the given `extra_toml`, `tok_toml` and `deploy_toml` sections, and the
-/// deploy hook (when named).
+/// worktrees root, and a config with the `merge-train` lane and its routes
+/// (and, when `backlog_lane` is set, a `backlog` lane with a
+/// `backlog.check` route to it), the given `extra_toml`, `tok_toml` and
+/// `deploy` sections, and the deploy hook (when named).
 fn finish_rig(
     dir: tempfile::TempDir,
     gh: PathBuf,
     extra_toml: &str,
     tok_toml: &str,
     token: Option<String>,
-    deploy_toml: &str,
-    hook: Option<PathBuf>,
+    deploy: Option<Deploy>,
+    backlog_lane: bool,
 ) -> Rig {
     let dir_path = dir.path();
     // A real checkout with a bare `origin` remote and a worktrees root, so
@@ -181,6 +203,24 @@ fn finish_rig(
     git(&checkout, &["push", "-q", "origin", "main"]);
     let worktrees = dir_path.join("worktrees");
     std::fs::create_dir_all(&worktrees).unwrap();
+    let (deploy_toml, hook) = match deploy {
+        Some(d) => (d.toml, Some(d.hook)),
+        None => (String::new(), None),
+    };
+    let backlog = if backlog_lane {
+        r#"
+[[lanes]]
+name = "backlog"
+slots = 1
+stage = "backlog"
+
+[[routes]]
+kind = "backlog.check"
+lane = "backlog"
+"#
+    } else {
+        ""
+    };
     let toml = format!(
         r#"
 [factory]
@@ -220,6 +260,7 @@ lane = "merge-train"
 [[routes]]
 kind = "ci.timed_out"
 lane = "merge-train"
+{backlog}
 "#,
         root = dir_path.display(),
         co = checkout.display(),
@@ -228,6 +269,7 @@ lane = "merge-train"
         extra = extra_toml,
         tok = tok_toml,
         deploy = deploy_toml,
+        backlog = backlog,
     );
     Rig {
         cfg: Config::from_toml_str(&toml).unwrap(),
@@ -317,6 +359,18 @@ impl Rig {
     /// The fake `gh`'s argument log.
     fn gh_log(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("gh.log")).unwrap_or_default()
+    }
+
+    /// The `backlog.check` events in the inbox (events/ and processed/),
+    /// in emit order.
+    fn backlog_check_events(&self) -> Vec<Event> {
+        let inbox = Inbox::attach(self.dir.path().join("state").as_path());
+        inbox
+            .history()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "backlog.check")
+            .collect()
     }
 
     /// The merge-train queue parsed from `state/merge-train/queue.json`
@@ -1768,4 +1822,119 @@ fn a_dropped_head_announces_no_checkout_sync_event() {
     // No checkout sync event, and the checkout is untouched.
     assert!(r.checkout_events().is_empty());
     assert_eq!(git(&r.checkout, &["rev-parse", "HEAD"]), base_head);
+}
+
+/// A merged head wakes the backlog feeder: with `[backlog] enabled` and a
+/// route matching `backlog.check`, the train emits `backlog.check` to the
+/// inbox directly (an empty payload) after the checkout sync, and the
+/// announced result is unchanged (`pr.merged` with `ticket`, `number` and
+/// `commit`).
+#[test]
+fn a_merged_head_wakes_the_backlog_feeder_with_a_backlog_check() {
+    let r = rig_backlog(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+"#,
+        "[backlog]\nenabled = true\n",
+        None,
+    );
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is unchanged: `pr.merged` with ticket, number
+    // and commit.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The merge woke the feeder: one `backlog.check` with an empty payload.
+    let evs = r.backlog_check_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].payload, json!({}));
+}
+
+/// Without `[backlog] enabled` (the default), a merged head wakes nothing:
+/// no `backlog.check` in the inbox, and the announced result is unchanged.
+#[test]
+fn a_merged_head_with_a_disabled_backlog_wakes_nothing() {
+    let r = rig();
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    // No `backlog.check` in the inbox.
+    assert!(r.backlog_check_events().is_empty());
+}
+
+/// A dropped head never wakes the backlog feeder: even with `[backlog]
+/// enabled` and a route matching `backlog.check`, a `ci.failed` for the
+/// head's recorded SHA drops it (`merge.train.failed`) and emits no
+/// `backlog.check`.
+#[test]
+fn a_dropped_head_wakes_no_backlog_feeder() {
+    let r = rig_backlog(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+"#,
+        "[backlog]\nenabled = true\n",
+        None,
+    );
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.failed` for the head's recorded SHA drops it.
+    let reports = r.ci_failed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    // No `backlog.check` in the inbox.
+    assert!(r.backlog_check_events().is_empty());
+}
+
+/// With `[backlog] enabled` but no route matching `backlog.check`, a
+/// merged head emits nothing: no `backlog.check` in the inbox, and the
+/// announced result is unchanged.
+#[test]
+fn a_merged_head_without_a_backlog_check_route_emits_nothing() {
+    let r = rig_with(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+"#,
+        "[backlog]\nenabled = true\n",
+        None,
+    );
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    // No `backlog.check` in the inbox.
+    assert!(r.backlog_check_events().is_empty());
 }
