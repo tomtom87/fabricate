@@ -6,6 +6,7 @@
 //! left exactly as it was: Fabricate never scaffolds into a real repo.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -208,6 +209,21 @@ pub fn scaffold(cfg: &Config, job: &Event) -> Result<(&'static str, Value), Stri
     ))
 }
 
+/// Give `p` the executable bit. On Unix this sets the mode bits; on
+/// non-Unix targets there are no mode bits, so this is a no-op (git tracks
+/// the executable bit itself only on Unix).
+fn make_executable(p: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        Ok(())
+    }
+}
+
 fn lay_out(
     cfg: &Config,
     dir: &Path,
@@ -220,8 +236,7 @@ fn lay_out(
         fs::create_dir_all(p.parent().expect("file has a parent")).map_err(|e| e.to_string())?;
         fs::write(&p, &file.text).map_err(|e| e.to_string())?;
         if file.exec {
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
+            make_executable(&p)?;
         }
     }
     git(cfg, dir, &["init", "-q", "-b", "main"])?;
@@ -243,4 +258,26 @@ fn lay_out(
     let mut listed: Vec<String> = all.into_iter().map(|f| f.path).collect();
     listed.sort();
     Ok((listed, commit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_executable;
+
+    #[test]
+    fn executable_step_works_cross_platform() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("check.sh");
+        std::fs::write(&p, "#!/bin/sh\n").expect("write the temp file");
+        make_executable(&p).expect("make_executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "the file must have executable bits");
+        }
+    }
 }

@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%20or%20newer-orange.svg)](https://www.rust-lang.org)
-[![Status](https://img.shields.io/badge/release-v0.1.1-green.svg)](https://github.com/tomtom87/fabricate/releases/tag/v0.1.1)
+[![Status](https://img.shields.io/badge/release-v0.1.3-green.svg)](https://github.com/tomtom87/fabricate/releases/tag/v0.1.3)
 [![Docs](https://img.shields.io/badge/docs-read%20the%20docs-blue.svg)](https://fabricate.readthedocs.io/en/latest/)
 
 [Quickstart](#quickstart) · [Features](#features) · [Architecture](#architecture) · [Desktop](#desktop) · [Docs](#docs) · [Roadmap](#roadmap)
@@ -141,17 +141,24 @@ Linux the build needs the WebKit/GTK development packages — see
 
 ### Install
 
-v0.1.1 is published for Linux x86_64 at the
-[release page](https://github.com/tomtom87/fabricate/releases/tag/v0.1.1).
+v0.1.3 is published for Linux (x86_64 and ARM64) and Windows (x86_64 and
+ARM64) at the [release page](https://github.com/tomtom87/fabricate/releases/tag/v0.1.3).
 
 - **Linux x86_64 release tarball** —
-  [fabricate-0.1.1-x86_64-unknown-linux-gnu.tar.gz](https://github.com/tomtom87/fabricate/releases/download/v0.1.1/fabricate-0.1.1-x86_64-unknown-linux-gnu.tar.gz)
+  [fabricate-0.1.3-x86_64-unknown-linux-gnu.tar.gz](https://github.com/tomtom87/fabricate/releases/download/v0.1.3/fabricate-0.1.3-x86_64-unknown-linux-gnu.tar.gz)
   (contains `fabricated`, `fabricate-watchdog`, `LICENSE`, `README.md`);
-  verify it with `sha256sum -c fabricate-0.1.1-x86_64-unknown-linux-gnu.tar.gz.sha256`.
+  verify it with `sha256sum -c fabricate-0.1.3-x86_64-unknown-linux-gnu.tar.gz.sha256`.
+  A Linux ARM64 tarball (`fabricate-0.1.3-aarch64-unknown-linux-gnu.tar.gz`)
+  is on the release page too.
+- **Windows release archives** —
+  `fabricate-0.1.3-x86_64-pc-windows-gnu.zip` and
+  `fabricate-0.1.3-aarch64-pc-windows-gnullvm.zip` (each contains
+  `fabricated.exe`, `fabricate-watchdog.exe`, `LICENSE`, `README.md`),
+  each with a `.sha256` sidecar file to verify against.
 - **Linux install script** (checksum-verified) — from a clone:
 
   ```sh
-  sh packaging/install.sh --version 0.1.1
+  sh packaging/install.sh --version 0.1.3
   ```
 
   installs `fabricated` and `fabricate-watchdog` into `~/.local/bin`. See
