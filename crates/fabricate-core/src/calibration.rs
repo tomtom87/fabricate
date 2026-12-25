@@ -3,7 +3,7 @@
 //! A calibration set (`recipes/sbak-assurance/calibration.json`) is a list of
 //! fixtures (a name and a content) and a list of labels (a fixture and a
 //! class, a defect class or `clean`), sealed with a SHA-256 over its contents
-//! so an edited set is refused. Two things work on one:
+//! so an edited set is refused. Three things work on one:
 //!
 //! - [`check_set`] loads a set file, verifies its seal, and checks the
 //!   bindings: every label resolves to a fixture, every fixture is claimed by
@@ -18,10 +18,19 @@
 //!   class the set labels is an error that names the class. It is
 //!   deterministic: it walks the fixtures in set order, with no clock, no
 //!   timers, no polling.
+//! - [`calibrate`] runs the configured `[grill]` reviewer once, blind, over
+//!   the set: [`blind_prompt`] lists every fixture by name and content in set
+//!   order plus the allowed answers (`clean` and each labelled class, each
+//!   once, sorted) and never the labels, the seal or any fixture's class;
+//!   [`run_reviewer`] feeds the prompt on stdin to the reviewer argv and
+//!   returns its stdout; [`verdict_lines`] keeps only the
+//!   `<name>: <answer>` lines; and [`score`] scores them.
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +212,65 @@ fn check_bindings(file: &SetFile, errs: &mut Vec<String>) {
     }
 }
 
+/// The blind prompt for a set: every fixture by name and content in set
+/// order, plus the allowed answers — `clean` and each labelled class, each
+/// once, sorted. It never carries the labels, the seal or any fixture's
+/// class: the reviewer sees the fixtures and the answer vocabulary, and
+/// nothing that says which fixture is which class.
+pub fn blind_prompt(set: &Set) -> String {
+    let mut answers: BTreeSet<&str> = set.fixtures.iter().map(|f| f.class.as_str()).collect();
+    answers.insert(CLEAN);
+    let mut prompt = String::from(
+        "Review each fixture below. For each, reply with exactly one line of the form\n\
+         <name>: <answer>\n\
+         where <answer> is one of the allowed answers:\n",
+    );
+    for a in &answers {
+        prompt.push_str(&format!("- {a}\n"));
+    }
+    prompt.push('\n');
+    for f in &set.fixtures {
+        prompt.push_str(&format!("Fixture {}:\n{}\n\n", f.name, f.content));
+    }
+    prompt
+}
+
+/// Run the reviewer once: the prompt on its stdin, its stdout back. The
+/// reviewer is the command and its arguments (the `[grill] reviewer`); it
+/// runs in the current working directory. A missing or failing reviewer is
+/// an error that names the command.
+pub fn run_reviewer(reviewer: &[String], prompt: &str) -> Result<String, String> {
+    let (cmd, args) = reviewer
+        .split_first()
+        .ok_or("no `[grill] reviewer` is configured")?;
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run reviewer `{cmd}`: {e}"))?;
+    // Feed stdin from a thread, so a reviewer that writes before it has
+    // read everything cannot deadlock us.
+    let mut stdin = child.stdin.take().expect("piped");
+    let body = prompt.to_owned();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(body.as_bytes());
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("reviewer `{cmd}` failed: {e}"))?;
+    let _ = writer.join();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "reviewer `{cmd}` exited with {}: {err}",
+            out.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// The result of scoring verdicts against a sealed set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Score {
@@ -229,6 +297,17 @@ fn parse_line(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((name, verdict))
+}
+
+/// Keep only the verdict lines of a reviewer reply: the lines of the form
+/// `<name>: <answer>`, normalized to exactly that form, in the order they
+/// appear. Everything else — commentary, blank lines, malformed lines — is
+/// dropped.
+pub fn verdict_lines(reply: &str) -> Vec<String> {
+    reply
+        .lines()
+        .filter_map(|line| parse_line(line).map(|(name, answer)| format!("{name}: {answer}")))
+        .collect()
 }
 
 /// Compare one verdict line per fixture (`<fixture>: <class or clean>`)
@@ -318,4 +397,21 @@ pub fn score(set: &Set, lines: &[String]) -> Result<Score, Vec<String>> {
         false_alarms,
         fnr,
     })
+}
+
+/// Run the `[grill]` reviewer once, blind, over the sealed calibration set
+/// and score its reply: chains [`check_set`], [`blind_prompt`],
+/// [`run_reviewer`], [`verdict_lines`] and [`score`]. Returns the verdict
+/// lines kept from the reply and their [`Score`]. Deterministic: no clock,
+/// no timers, no polling.
+pub fn calibrate(
+    set_path: &Path,
+    reviewer: &[String],
+) -> Result<(Vec<String>, Score), Vec<String>> {
+    let set = check_set(set_path)?;
+    let prompt = blind_prompt(&set);
+    let reply = run_reviewer(reviewer, &prompt).map_err(|e| vec![e])?;
+    let lines = verdict_lines(&reply);
+    let score = score(&set, &lines)?;
+    Ok((lines, score))
 }

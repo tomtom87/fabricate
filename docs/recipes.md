@@ -157,8 +157,8 @@ and a content) and a list of labels (a fixture and a class, a defect class or
 `assert-a-constant`, `non-covering-test`, `stub-passes-assembled` and
 `false-na` — plus a clean fixture. It is checked by
 `calibration::check_set` and scored by `calibration::score` in
-`fabricate-core`. There is no command around it yet; it is a library-checked
-artifact.
+`fabricate-core`, and `fabricated calibrate` runs the configured `[grill]`
+reviewer over it, blind.
 
 **The format.** `calibration.json`, schema 1. Unknown fields are errors.
 
@@ -201,9 +201,19 @@ that is malformed, names an unknown fixture, names a class the set does not
 label (an error that names the class), or is duplicated is an error, as is a
 wrong number of lines.
 
-**The reviewer.** Running the configured `[grill]` reviewer over the set — one
-verdict line per fixture — comes in the next slice of #21. Until then the set
-is checked and scored by the library only.
+**The reviewer.** `fabricated calibrate [--set <file>]` runs the configured
+`[grill]` reviewer once, blind, over the set (the default
+`recipes/sbak-assurance/calibration.json`, relative to the working directory,
+which is the checkout). The prompt lists every fixture by name and content in
+set order plus the allowed answers — `clean` and each labelled class, each
+once, sorted — and never the labels, the seal or any fixture's class. The
+reviewer's reply is kept to its `<fixture>: <class or clean>` lines and
+scored against the sealed labels; the command prints one JSON object with the
+verdict lines and the score. It exits non-zero, with the error on stderr,
+when no `[grill] reviewer` is configured, the set fails `check_set`, the
+reviewer is missing or fails (the error names the command), or the verdicts
+are not scoreable. It is deterministic — no clock, no timers, no polling —
+emits no event and changes no ticket, plan or gate.
 
 ## Not yet
 
