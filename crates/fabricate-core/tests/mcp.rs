@@ -170,7 +170,7 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     .expect("answered");
     let tools = r["result"]["tools"].as_array().expect("a tools array");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), 25);
     assert_eq!(
         names,
         [
@@ -196,7 +196,9 @@ fn tools_list_names_exact_and_schemas_are_objects() {
             "list_projects",
             "add_project",
             "remove_project",
-            "use_project"
+            "use_project",
+            "land_submit",
+            "land_status"
         ]
     );
     for t in tools {
@@ -228,12 +230,14 @@ fn tools_list_names_exact_and_schemas_are_objects() {
         by_name("list_projects")["inputSchema"]["properties"],
         json!({ "include_status": { "type": "boolean" } })
     );
-    // The project argument exists on exactly the three project-aware tools.
+    // The project argument exists on exactly the four tools that take
+    // it: the three project-aware tools and land_submit (whose project
+    // names the request's project, not a config to load).
     for t in tools {
         let has_project = t["inputSchema"]["properties"].get("project").is_some();
         let expected = matches!(
             t["name"].as_str(),
-            Some("get_config" | "project_status" | "code_graph")
+            Some("get_config" | "project_status" | "code_graph" | "land_submit")
         );
         assert_eq!(has_project, expected, "{}", t["name"]);
     }
@@ -354,6 +358,29 @@ fn tools_list_names_exact_and_schemas_are_objects() {
     assert_eq!(
         by_name("use_project")["inputSchema"]["properties"]["dry_run"]["type"],
         "boolean"
+    );
+    // land_submit: every argument is optional; jobs and targets are
+    // string arrays; mode is the land|check enum.
+    assert!(
+        by_name("land_submit")["inputSchema"]
+            .get("required")
+            .is_none(),
+        "land_submit"
+    );
+    for n in ["jobs", "targets"] {
+        assert_eq!(
+            by_name("land_submit")["inputSchema"]["properties"][n],
+            json!({ "type": "array", "items": { "type": "string" } }),
+            "{n}"
+        );
+    }
+    assert_eq!(
+        by_name("land_submit")["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["land", "check"])
+    );
+    assert_eq!(
+        by_name("land_status")["inputSchema"]["required"],
+        json!(["request_id"])
     );
 }
 

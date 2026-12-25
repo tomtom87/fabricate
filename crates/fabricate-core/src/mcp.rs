@@ -6,8 +6,12 @@
 //! Reads reuse the existing helpers (the status closure, `metrics`);
 //! changes to the factory go over the existing control socket, so the
 //! control channel's invariants (dispatcher-owned kinds refused, ticket
-//! name checks) stay the single source of truth. No timers, no threads,
-//! no network sockets: stdio only (docs/RULES.md §1).
+//! name checks) stay the single source of truth. The intake tools
+//! (`land_submit`, `land_status`) work directly on the state root —
+//! `land_submit` calls `qa::submit` and `land_status` reads the record
+//! file — so they never touch the control socket and work with no
+//! running daemon. No timers, no threads, no network sockets: stdio
+//! only (docs/RULES.md §1).
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
@@ -96,8 +100,9 @@ struct Tool {
 /// rules both come from it.
 struct Arg {
     name: &'static str,
-    /// The JSON type: "string", "integer", "boolean", "object" or "any"
-    /// (no type in the schema; any JSON value).
+    /// The JSON type: "string", "integer", "boolean", "object",
+    /// "string_array" (an array of strings) or "any" (no type in the
+    /// schema; any JSON value).
     ty: &'static str,
     /// "minimum" for integers.
     min: Option<u64>,
@@ -158,6 +163,34 @@ impl Arg {
             required: true,
             default: None,
             choices: Some(choices),
+        }
+    }
+    /// An optional string argument that must be one of `choices`,
+    /// defaulting to `default` when absent.
+    const fn str_enum_default(
+        name: &'static str,
+        choices: &'static [&'static str],
+        default: &'static str,
+    ) -> Arg {
+        Arg {
+            name,
+            ty: "string",
+            min: None,
+            required: false,
+            default: Some(ArgDefault::Str(default)),
+            choices: Some(choices),
+        }
+    }
+    /// An optional string-array argument: an array of strings, rendered
+    /// as `{"type": "array", "items": {"type": "string"}}`.
+    const fn string_array(name: &'static str) -> Arg {
+        Arg {
+            name,
+            ty: "string_array",
+            min: None,
+            required: false,
+            default: None,
+            choices: None,
         }
     }
     /// An optional non-negative integer argument.
@@ -354,6 +387,23 @@ static TOOLS: &[Tool] = &[
         description: "Select a project in the user-level project registry, re-validating the registry, writing atomically and auditing a projects.changed event in the project's own inbox. dry_run validates without writing.",
         args: &[Arg::str("name", true), Arg::bool_default("dry_run", false)],
     },
+    Tool {
+        name: "land_submit",
+        description: "Submit a land or check request: validate it, persist the queued QA record at <state_root>/state/qa/<request_id>.json, and wake the factory with one land.requested (mode land) or qa.requested (mode check) inbox event. It calls qa::submit directly, never through the control socket, so it works with no running daemon. project names the request's project (the factory name when absent). Returns {\"request_id\": \"<id>\"}.",
+        args: &[
+            Arg::str("ref", false),
+            Arg::str("patch", false),
+            Arg::str_enum_default("mode", &["land", "check"], "land"),
+            Arg::string_array("jobs"),
+            Arg::string_array("targets"),
+            Arg::str("project", false),
+        ],
+    },
+    Tool {
+        name: "land_status",
+        description: "The stored QA record for a request id, read as JSON from <state_root>/state/qa/<request_id>.json. The id must be non-empty and contain no /, \\ or ..; a missing or unreadable record is a tool error.",
+        args: &[Arg::str("request_id", true)],
+    },
 ];
 
 /// One MCP resource: a fixed read of one tool. The one table drives both
@@ -431,14 +481,15 @@ static RESOURCES: &[Resource] = &[
 
 impl Tool {
     /// The JSON Schema for the arguments. An "any" argument has no type:
-    /// any JSON value is accepted.
+    /// any JSON value is accepted. A "string_array" argument renders as
+    /// `{"type": "array", "items": {"type": "string"}}`.
     fn schema(&self) -> Value {
         let mut props = Map::new();
         for a in self.args {
-            let mut p = if a.ty == "any" {
-                json!({})
-            } else {
-                json!({ "type": a.ty })
+            let mut p = match a.ty {
+                "any" => json!({}),
+                "string_array" => json!({ "type": "array", "items": { "type": "string" } }),
+                other => json!({ "type": other }),
             };
             if let Some(min) = a.min {
                 p["minimum"] = json!(min);
@@ -475,7 +526,11 @@ impl Tool {
             match obj.get(a.name) {
                 Some(v) => {
                     if !valid_value(v, a.ty, a.min) {
-                        return Err(format!("`{}` must be a {}", a.name, a.ty));
+                        return Err(if a.ty == "string_array" {
+                            format!("`{}` must be an array of strings", a.name)
+                        } else {
+                            format!("`{}` must be a {}", a.name, a.ty)
+                        });
                     }
                     if let Some(choices) = a.choices {
                         if !v.as_str().is_some_and(|s| choices.contains(&s)) {
@@ -513,6 +568,7 @@ fn valid_value(v: &Value, ty: &str, min: Option<u64>) -> bool {
         "string" => v.is_string(),
         "boolean" => v.is_boolean(),
         "object" => v.is_object(),
+        "string_array" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
         "integer" => v.as_u64().is_some_and(|n| min.is_none_or(|m| n >= m)),
         _ => false,
     }
@@ -926,7 +982,9 @@ fn registry_and_dry_run(args: &Value) -> Result<(PathBuf, bool), String> {
 /// true), not a JSON-RPC error.
 fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, ToolError> {
     // The project-aware tools run against the named project's config
-    // instead of the server's own; the other tools never take `project`.
+    // instead of the server's own. `land_submit` takes a `project`
+    // argument too, but it names the request's project, not a config to
+    // load: it always runs on the server's own config.
     let cfg: Cow<'_, Config> = match tool.name {
         "get_config" | "project_status" | "code_graph" => {
             project_config(cfg, args.get("project").and_then(Value::as_str))
@@ -1020,6 +1078,47 @@ fn run_tool_inner(
             let (path, dry_run) = registry_and_dry_run(args)?;
             projects::use_project(&path, args["name"].as_str().unwrap(), dry_run)
         }
+        "land_submit" => {
+            let mode = match args["mode"].as_str().unwrap() {
+                "check" => crate::qa::QaMode::Check,
+                _ => crate::qa::QaMode::Land,
+            };
+            let list = |key: &str| -> Vec<String> {
+                args.get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let request = crate::qa::QaRequest {
+                mode,
+                r#ref: args.get("ref").and_then(Value::as_str).map(str::to_owned),
+                patch: args.get("patch").and_then(Value::as_str).map(str::to_owned),
+                jobs: list("jobs"),
+                targets: list("targets"),
+                project: args
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| cfg.factory.name.clone()),
+            };
+            // Directly on the state root, never through the control
+            // socket: it works with no running daemon.
+            let request_id =
+                crate::qa::submit(&cfg.factory.state_root, &request).map_err(|e| e.to_string())?;
+            Ok(json!({ "request_id": request_id }))
+        }
+        "land_status" => {
+            let record = read_qa_record(
+                &cfg.factory.state_root,
+                args["request_id"].as_str().unwrap(),
+            )?;
+            serde_json::to_value(record).map_err(|e| e.to_string())
+        }
         "set_config" => {
             let path = cfg.source_file()?;
             crate::config_edit::set_config(
@@ -1062,6 +1161,35 @@ fn run_tool_inner(
         "disable_plugin" => toggle_plugin(cfg, args, false),
         _ => unreachable!("the tool table is the only definition"),
     }
+}
+
+/// The stored QA record for `request_id`, read from
+/// `<state_root>/state/qa/<request_id>.json`. The id must be non-empty
+/// and contain no `/`, `\` or `..`: it names a file, so a traversal
+/// would read outside the qa directory. Shared by the `land_status`
+/// tool and the CLI `qa status`.
+pub fn read_qa_record(state_root: &Path, request_id: &str) -> Result<crate::qa::QaRecord, String> {
+    if request_id.is_empty()
+        || request_id.contains('/')
+        || request_id.contains('\\')
+        || request_id.contains("..")
+    {
+        return Err(format!(
+            "`request_id` `{request_id}` is invalid: it must be non-empty and contain no `/`, `\\` or `..`"
+        ));
+    }
+    let path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("no QA record `{request_id}` at {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "the QA record at {} is not a QA record: {e}",
+            path.display()
+        )
+    })
 }
 
 /// The enable/disable tools share one path: the config file path check of

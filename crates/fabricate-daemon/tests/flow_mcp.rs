@@ -68,7 +68,9 @@ fn f_mcp_initialize_list_and_status() {
             "list_projects",
             "add_project",
             "remove_project",
-            "use_project"
+            "use_project",
+            "land_submit",
+            "land_status"
         ]
     );
 
