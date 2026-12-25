@@ -148,6 +148,53 @@ makes a result believable is **reproducing** it: run the recipe on your own
 machine and compare, which is what the pins and the fixed settings are for.
 Timings vary from run to run; the verdict, tier and pins should not.
 
+## The sbak-assurance calibration set
+
+[`recipes/sbak-assurance/calibration.json`](../recipes/sbak-assurance/calibration.json)
+is a sealed calibration set for the defect scorer: a list of fixtures (a name
+and a content) and a list of labels (a fixture and a class, a defect class or
+`clean`). It is checked by `calibration::check_set` and scored by
+`calibration::score` in `fabricate-core`. There is no command around it yet; it
+is a library-checked artifact.
+
+**The format.** `calibration.json`, schema 1. Unknown fields are errors.
+
+```json
+{
+  "schema": 1,
+  "name": "sbak-assurance",
+  "seal": "<64 hex digits>",
+  "fixtures": [ { "name": "fixture-001", "content": "..." } ],
+  "labels":   [ { "fixture": "fixture-001", "class": "off-by-one" } ]
+}
+```
+
+**The seal.** `seal` is the SHA-256 of the set's compact JSON (keys sorted)
+without the `seal` field, so any edit to a fixture or a label breaks it. A set
+that does not seal is refused.
+
+**The bindings.** `check_set` verifies the seal, then the bindings, reporting
+every error at once:
+
+- every label resolves to a fixture;
+- every fixture is claimed by exactly one label — not none, not two;
+- no fixture's content carries an answer token (`expected:`, `must-flag`) or,
+  when seeded, its own class name;
+- no fixture's name carries a class token (a defect class, not `clean`).
+
+A fixture that named or spelled its own class would let a scorer cheat, so such
+a set is refused rather than scored.
+
+**The scorer.** `score` takes one verdict line per fixture,
+`<fixture>: <class or clean>`, and compares them against the sealed labels. It
+reports `seeds` (seeded fixtures), `caught` (seeded fixtures called back with
+their class), `missed` (seeded fixtures not caught), `clean` (clean fixtures
+called back clean), `false_alarms` (clean fixtures called back with a class),
+and `fnr` (the false-negative rate, `missed / seeds`). It is deterministic: it
+walks the fixtures in set order, with no clock, no timers, no polling. A
+verdict line that is malformed, names an unknown fixture, or is duplicated is
+an error, as is a wrong number of lines.
+
 ## Not yet
 
 - Only `kind = "wizard"` benchmarks exist. A recipe that benchmarks a local

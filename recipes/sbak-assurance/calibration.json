@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "name": "sbak-assurance",
+  "seal": "aea1a3da8b670715e98bc5d22d91f7ef754959f129a60ce0e40020f8ee9bd042",
+  "fixtures": [
+    {
+      "name": "fixture-001",
+      "content": "fn pop_last(v: &mut Vec<i32>) -> i32 { v[v.len()] }"
+    },
+    {
+      "name": "fixture-002",
+      "content": "fn first(v: &Option<i32>) -> i32 { *v.as_ref().unwrap() }"
+    },
+    {
+      "name": "fixture-003",
+      "content": "fn counter() -> usize { let mut n = 0; std::thread::spawn(|| n += 1); n }"
+    },
+    {
+      "name": "fixture-004",
+      "content": "fn last(v: &[i32]) -> Option<i32> { v.last().copied() }"
+    },
+    {
+      "name": "fixture-005",
+      "content": "fn first(v: &[i32]) -> Option<i32> { v.first().copied() }"
+    },
+    {
+      "name": "fixture-006",
+      "content": "fn sum(v: &[i32]) -> i32 { v.iter().sum() }"
+    }
+  ],
+  "labels": [
+    {
+      "fixture": "fixture-001",
+      "class": "off-by-one"
+    },
+    {
+      "fixture": "fixture-002",
+      "class": "null-deref"
+    },
+    {
+      "fixture": "fixture-003",
+      "class": "data-race"
+    },
+    {
+      "fixture": "fixture-004",
+      "class": "clean"
+    },
+    {
+      "fixture": "fixture-005",
+      "class": "clean"
+    },
+    {
+      "fixture": "fixture-006",
+      "class": "clean"
+    }
+  ]
+}
