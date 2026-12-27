@@ -764,7 +764,7 @@ fn run_backlog(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::V
 /// The qa lane's slots: from `<state_root>/state/lanes/<lane>.json` when
 /// the lane file is recorded (read-only, no lock), else the configured
 /// lane's slots, else 1.
-fn qa_lane_slots(cfg: &Config, state_root: &Path) -> u32 {
+pub(crate) fn qa_lane_slots(cfg: &Config, state_root: &Path) -> u32 {
     let Some(lane) = cfg.lanes.iter().find(|l| l.stage == Some(Stage::Qa)) else {
         return 1;
     };
@@ -785,7 +785,9 @@ fn qa_run_slot(state_root: &Path, record: &crate::qa::QaRecord) -> Option<u32> {
     let run = crate::qa::read_record(state_root, shared).ok()?;
     match run.state {
         crate::qa::QaState::Running => run.slot,
-        crate::qa::QaState::Queued => None,
+        crate::qa::QaState::Queued | crate::qa::QaState::Passed | crate::qa::QaState::Failed => {
+            None
+        }
     }
 }
 
@@ -794,19 +796,21 @@ fn qa_run_slot(state_root: &Path, record: &crate::qa::QaRecord) -> Option<u32> {
 /// from `<state_root>/state/qa/<request_id>.json`, re-runs the scheduler
 /// over every record on disk (deduplicating identical runs and starting
 /// any queued record — including a held background record — whose slot is
-/// free), then announces from the record's current state: for
-/// `land.requested`, `land.queued` with at least `request_id`, plus
-/// `slot` when that record is running and `shared_with` when it was
+/// free), runs the local CI runner over every started `ci` run
+/// (`crate::qa::run_started`; a no-op when the `[repo] checkout` is not a
+/// git repository), and announces from the record and slot captured
+/// before the runner ran, so the announcements keep today's payload
+/// rules: for `land.requested`, `land.queued` with at least `request_id`,
+/// plus `slot` when that record is running and `shared_with` when it was
 /// deduplicated; for `qa.requested`, `qa.started` with `request_id` and
 /// `slot` when that record (or the run it shares) is running, otherwise
 /// `qa.deferred` with `request_id`, so the job succeeds and the record
 /// stays queued. A record that is already running (a re-claim) announces
 /// as running. `job.finished` is a scheduler kind that is never routed to
-/// a lane, so a freed QA slot is picked up on the next qa-stage claim. It
-/// reads the state root, not the repo checkout. Any other kind fails the
-/// job, and a missing or non-string `request_id`, or a missing, invalid or
-/// path-traversal record, fails the job with that error. No timers, no
-/// polling (RULES.md §1, §5).
+/// a lane, so a freed QA slot is picked up on the next qa-stage claim.
+/// Any other kind fails the job, and a missing or non-string
+/// `request_id`, or a missing, invalid or path-traversal record, fails
+/// the job with that error. No timers, no polling (RULES.md §1, §5).
 fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     if job.kind != crate::qa::LAND_REQUESTED && job.kind != crate::qa::QA_REQUESTED {
         return Err(format!(
@@ -828,9 +832,14 @@ fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
     // timers, no polling (RULES.md §1, §5).
     crate::qa::schedule_qa(state_root, &cfg.qa, qa_lane_slots(cfg, state_root))
         .map_err(|e| e.to_string())?;
-    // Announce from the record's current state: a re-claimed record that
-    // is already running announces as running.
+    // Capture the claimed record and its slot before the runner runs: the
+    // announcement is chosen from the state the record was in when it was
+    // claimed, not from what the runner leaves behind.
     let record = crate::qa::read_record(state_root, &request_id)?;
+    let slot = qa_run_slot(state_root, &record);
+    // Run every started `ci` run to completion (a no-op when the `[repo]
+    // checkout` is not a git repository).
+    crate::qa::run_started(cfg).map_err(|e| e.to_string())?;
     if job.kind == crate::qa::LAND_REQUESTED {
         let mut payload = json!({ "request_id": record.request_id });
         if record.state == crate::qa::QaState::Running {
@@ -843,7 +852,7 @@ fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
         }
         Ok(("land.queued", payload))
     } else {
-        match qa_run_slot(state_root, &record) {
+        match slot {
             Some(slot) => Ok((
                 "qa.started",
                 json!({ "request_id": record.request_id, "slot": slot }),
@@ -1324,7 +1333,7 @@ fn prepare_head(cfg: &Config, head: &QueueEntry) -> Result<String, (String, bool
 }
 
 /// Run git in `dir` with the configured git; returns (ok, combined output).
-fn git_in(cfg: &Config, dir: &Path, args: &[&str]) -> (bool, String) {
+pub(crate) fn git_in(cfg: &Config, dir: &Path, args: &[&str]) -> (bool, String) {
     let mut c = Command::new(cfg.tools.git());
     c.arg("-C").arg(dir);
     if let Some(n) = &cfg.merge.author_name {
@@ -1726,33 +1735,47 @@ fn sync_checkout_git(
     Ok((new_head, updated))
 }
 
-/// Spawn the hook in the checkout with its watchdog, wait for it, and
-/// classify its outcome.
-fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
-    let command = &cfg.deploy.command;
+/// The outcome of a command run under the watchdog process.
+pub(crate) enum WatchedOutcome {
+    /// The command ran and exited 0.
+    Done { exit_code: u32, output: String },
+    /// The command ran and exited non-zero.
+    Failed { exit_code: u32, output: String },
+    /// The command was killed for running past `timeout_secs`.
+    TimedOut { output: String },
+    /// The command could not start.
+    CannotStart { reason: String },
+}
+
+/// Spawn `command` (argv, never through a shell) in `dir` with stdin
+/// closed and stdout+stderr captured, under a watchdog process that kills
+/// it after `timeout_secs`, wait for it, and classify its outcome. The
+/// timeout lives in the watchdog process, so the factory keeps no timer
+/// (RULES.md §1). The deploy hook and the local CI runner share this.
+pub(crate) fn run_watched(command: &[String], dir: &Path, timeout_secs: u64) -> WatchedOutcome {
     let mut spawn = Command::new(&command[0]);
     spawn
         .args(&command[1..])
-        .current_dir(checkout)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = match spawn.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return DeployOutcome::CannotStart {
+            return WatchedOutcome::CannotStart {
                 reason: e.to_string(),
             }
         }
     };
-    // The watchdog: a separate process that kills the hook after `[deploy]
-    // timeout_secs`. The timeout lives in that process, so the factory
+    // The watchdog: a separate process that kills the command after
+    // `timeout_secs`. The timeout lives in that process, so the factory
     // keeps no timer (RULES.md §1).
     let watchdog = Command::new("sh")
         .arg("-c")
         .arg(format!(
             "sleep {}; kill -s KILL {} 2>/dev/null",
-            cfg.deploy.timeout_secs(),
+            timeout_secs,
             child.id()
         ))
         .stdin(Stdio::null())
@@ -1761,7 +1784,7 @@ fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
         .spawn()
         .ok();
     let waited = child.wait_with_output();
-    // The hook is done; stop the watchdog so it leaves no sleep behind.
+    // The command is done; stop the watchdog so it leaves no sleep behind.
     if let Some(w) = &watchdog {
         let _ = Command::new("kill")
             .args(["-s", "KILL", &w.id().to_string()])
@@ -1773,7 +1796,7 @@ fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
     let out = match waited {
         Ok(out) => out,
         Err(e) => {
-            return DeployOutcome::CannotStart {
+            return WatchedOutcome::CannotStart {
                 reason: e.to_string(),
             }
         }
@@ -1784,16 +1807,27 @@ fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
         String::from_utf8_lossy(&out.stderr)
     );
     match out.status.code() {
-        Some(code) if code == 0 => DeployOutcome::Done {
+        Some(code) if code == 0 => WatchedOutcome::Done {
             exit_code: code as u32,
             output,
         },
-        Some(code) => DeployOutcome::Failed {
+        Some(code) => WatchedOutcome::Failed {
             exit_code: code as u32,
             output,
         },
         // Killed by a signal: the watchdog's kill.
-        None => DeployOutcome::TimedOut { output },
+        None => WatchedOutcome::TimedOut { output },
+    }
+}
+
+/// Spawn the hook in the checkout with its watchdog, wait for it, and
+/// classify its outcome.
+fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
+    match run_watched(&cfg.deploy.command, checkout, cfg.deploy.timeout_secs()) {
+        WatchedOutcome::Done { exit_code, output } => DeployOutcome::Done { exit_code, output },
+        WatchedOutcome::Failed { exit_code, output } => DeployOutcome::Failed { exit_code, output },
+        WatchedOutcome::TimedOut { output } => DeployOutcome::TimedOut { output },
+        WatchedOutcome::CannotStart { reason } => DeployOutcome::CannotStart { reason },
     }
 }
 
@@ -1801,7 +1835,7 @@ fn run_deploy_process(cfg: &Config, checkout: &Path) -> DeployOutcome {
 /// of them, so it is included) replaced by `[redacted]`, longest value
 /// first. A secret that cannot be resolved is left alone: its value is not
 /// known, so it cannot be scrubbed.
-fn scrub_secrets(cfg: &Config, output: &str) -> String {
+pub(crate) fn scrub_secrets(cfg: &Config, output: &str) -> String {
     let mut values: Vec<String> = cfg
         .secrets
         .values()
@@ -1819,7 +1853,7 @@ fn scrub_secrets(cfg: &Config, output: &str) -> String {
 }
 
 /// At most the last 3 KB of `s` (3000 bytes, backing to a char boundary).
-fn tail_3kb(s: &str) -> &str {
+pub(crate) fn tail_3kb(s: &str) -> &str {
     const LIMIT: usize = 3000;
     if s.len() <= LIMIT {
         return s;
