@@ -254,6 +254,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         fuzz: None,
         repro_tests: None,
         testgen: None,
+        eval: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -2899,6 +2900,565 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
     );
 }
 
+/// L12b eval job (specs/qa-eval-job.md, GH-115): a started QA record whose
+/// `jobs` include `eval` loads the sealed calibration set at `[qa]
+/// eval_set` (a string, relative to the scratch worktree; default
+/// `recipes/sbak-assurance/calibration.json`, the same default as
+/// `fabricated calibrate`) with `calibration::check_set`, runs the
+/// configured `[grill] reviewer` once, blind, in the scratch worktree with
+/// `calibration::blind_prompt` on its stdin, keeps the verdict lines with
+/// `calibration::verdict_lines`, scores them with `calibration::score`, and
+/// records the calibration score. A set file that does not exist, an empty
+/// `[grill] reviewer`, a set that fails `check_set`, a reviewer that cannot
+/// start or exits non-zero, or verdicts `score` rejects record `skipped`
+/// with the error text as the reason; every skip does not fail the run, and
+/// eval never changes the verdict. A record whose jobs do not include
+/// `eval` carries no `eval` field.
+#[test]
+fn eval_job_records_the_calibration_score_and_skips_missing_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The shipped sealed calibration set, read from the repo root (this
+    // crate lives in `crates/fabricate-core`).
+    let set_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("recipes/sbak-assurance/calibration.json");
+    let set: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&set_file).unwrap()).unwrap();
+    let seal = set["seal"].as_str().unwrap().to_owned();
+
+    // A git checkout committing the shipped sealed set at
+    // `recipes/sbak-assurance/calibration.json` and the passing check
+    // script the config's check runs.
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(checkout.join("recipes/sbak-assurance")).unwrap();
+    std::fs::copy(
+        &set_file,
+        checkout.join("recipes/sbak-assurance/calibration.json"),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+
+    // A checkout without the set file, and a checkout whose check fails.
+    let checkout_noset = root.join("checkout-noset");
+    std::fs::create_dir(&checkout_noset).unwrap();
+    std::fs::write(
+        checkout_noset.join("run_test.sh"),
+        "#!/bin/sh\necho ok\nexit 0\n",
+    )
+    .unwrap();
+    git_run(&checkout_noset, &["init", "-q", "-b", "main"]);
+    git_run(&checkout_noset, &["add", "."]);
+    git_run(&checkout_noset, &["commit", "-q", "-m", "no set"]);
+
+    let checkout_fail = root.join("checkout-fail");
+    std::fs::create_dir(&checkout_fail).unwrap();
+    std::fs::write(
+        checkout_fail.join("run_test.sh"),
+        "#!/bin/sh\necho 'check failed'\nexit 1\n",
+    )
+    .unwrap();
+    git_run(&checkout_fail, &["init", "-q", "-b", "main"]);
+    git_run(&checkout_fail, &["add", "."]);
+    git_run(&checkout_fail, &["commit", "-q", "-m", "failing check"]);
+
+    // The fake blind reviewers, beside the checkout: each records its
+    // stdin and its working directory and prints one `<fixture>: <class>`
+    // line per fixture of the shipped set, in set order — the sealed class
+    // for every fixture, or `clean` for the named seed.
+    let reviewer_ok = write_reviewer(
+        root,
+        "reviewer.sh",
+        &root.join("eval-stdin-a.txt"),
+        &root.join("eval-cwd-a.txt"),
+        &set,
+        None,
+    );
+    let reviewer_miss = write_reviewer(
+        root,
+        "reviewer_miss.sh",
+        &root.join("eval-stdin-b.txt"),
+        &root.join("eval-cwd-b.txt"),
+        &set,
+        Some("fixture-004"),
+    );
+
+    // Submit a request with the given jobs against `main` on `state_root`
+    // and return its request id. An eval-only request is a
+    // background-class request under `submit`'s default background list
+    // (the config has no `background` key), so it emits no wake event and
+    // must be started by the scheduler; a `ci`-only or `ci`+`eval` request
+    // is an agent check.
+    let submit_jobs = |state_root: &std::path::Path, jobs: Vec<String>| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Check,
+                r#ref: Some("main".to_owned()),
+                patch: None,
+                jobs,
+                targets: vec![],
+                project: "qa-eval".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Scenario A: an eval-only record whose reviewer answers every fixture
+    // with its sealed class ends `passed` with verdict `pass` and the full
+    // calibration score, with the blind prompt fed on the reviewer's stdin
+    // in the scratch worktree.
+    let state_root = root.join("state");
+    let cfg = eval_job_config(
+        &checkout,
+        &state_root,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        None,
+    );
+    let eval_id = submit_jobs(&state_root, vec!["eval".to_owned()]);
+
+    // Start the queued record and run every started run to completion.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The eval record ends passed with the stored score. Read it as raw
+    // JSON: the runner's result fields are asserted against the on-disk
+    // contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the eval record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+    assert_eq!(
+        record["eval"],
+        json!({
+            "status": "scored",
+            "set": "recipes/sbak-assurance/calibration.json",
+            "seeds": 4,
+            "caught": 4,
+            "missed": [],
+            "clean": 1,
+            "false_alarms": [],
+            "fnr": 0.0
+        }),
+        "the `eval` result differs: {record:?}"
+    );
+
+    // The blind prompt was fed on the reviewer's stdin: every fixture by
+    // name and content, the allowed answers (`clean` and each labelled
+    // class), and no label, seal or fixture class.
+    let prompt = std::fs::read_to_string(root.join("eval-stdin-a.txt"))
+        .unwrap_or_else(|e| panic!("cannot read the reviewer's stdin: {e}"));
+    for f in set["fixtures"].as_array().unwrap() {
+        let fixture = f["name"].as_str().unwrap();
+        let content = f["content"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!("Fixture {fixture}:")),
+            "the prompt names the fixture `{fixture}`:\n{prompt}"
+        );
+        assert!(
+            prompt.contains(content),
+            "the prompt carries the content of `{fixture}`:\n{prompt}"
+        );
+    }
+    assert!(
+        prompt.contains("clean"),
+        "the prompt lists the allowed answer `clean`:\n{prompt}"
+    );
+    for l in set["labels"].as_array().unwrap() {
+        let fixture = l["fixture"].as_str().unwrap();
+        let class = l["class"].as_str().unwrap();
+        assert!(
+            prompt.contains(class),
+            "the prompt lists the allowed answer `{class}`:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("{fixture}: {class}")),
+            "the prompt carries the label of `{fixture}`:\n{prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains(&seal),
+        "the prompt carries the seal:\n{prompt}"
+    );
+
+    // The reviewer ran in the scratch worktree.
+    let cwd = std::fs::read_to_string(root.join("eval-cwd-a.txt"))
+        .unwrap_or_else(|e| panic!("cannot read the reviewer's working directory: {e}"))
+        .trim()
+        .to_owned();
+    let scratch = cfg.worktrees_root().join(format!("qa-{eval_id}"));
+    assert_eq!(
+        cwd,
+        scratch.display().to_string(),
+        "the reviewer did not run in the scratch worktree: {cwd}"
+    );
+
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    assert!(
+        !scratch.exists(),
+        "the scratch worktree was not removed: {}",
+        scratch.display()
+    );
+
+    // Scenario B: a reviewer that answers one seed (fixture-004) `clean`
+    // records the missed seed and the false-negative rate.
+    let state_root_b = root.join("state-b");
+    let cfg_b = eval_job_config(
+        &checkout,
+        &state_root_b,
+        &format!(r#"["sh", "{}"]"#, reviewer_miss.display()),
+        None,
+    );
+    let eval_b_id = submit_jobs(&state_root_b, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
+    run_started(&cfg_b).unwrap();
+
+    let record_b_path = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_b_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_b_path).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("passed"),
+        "the eval record is not `passed`: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("pass"));
+    assert_eq!(
+        record_b["eval"],
+        json!({
+            "status": "scored",
+            "set": "recipes/sbak-assurance/calibration.json",
+            "seeds": 4,
+            "caught": 3,
+            "missed": ["fixture-004"],
+            "clean": 1,
+            "false_alarms": [],
+            "fnr": 0.25
+        }),
+        "the `eval` result differs: {record_b:?}"
+    );
+
+    // Scenario C: a `[qa] eval_set` that does not exist records `skipped`
+    // with reason `no eval set: <eval_set path>`, and the run is not
+    // failed.
+    let state_root_c = root.join("state-c");
+    let cfg_c = eval_job_config(
+        &checkout,
+        &state_root_c,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        Some("evals/missing.json"),
+    );
+    let eval_c_id = submit_jobs(&state_root_c, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_c, &cfg_c.qa, 2).unwrap();
+    run_started(&cfg_c).unwrap();
+
+    let record_c_path = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_c_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_c_path).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("passed"),
+        "a missing eval set must not fail the run: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("pass"));
+    assert_eq!(
+        record_c["eval"],
+        json!({
+            "status": "skipped",
+            "reason": "no eval set: evals/missing.json"
+        }),
+        "the `eval` result differs: {record_c:?}"
+    );
+
+    // Scenario D: a checkout without the default set file records
+    // `skipped` with reason `no eval set:
+    // recipes/sbak-assurance/calibration.json`, and the run is not failed.
+    let state_root_d = root.join("state-d");
+    let cfg_d = eval_job_config(
+        &checkout_noset,
+        &state_root_d,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        None,
+    );
+    let eval_d_id = submit_jobs(&state_root_d, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_d, &cfg_d.qa, 2).unwrap();
+    run_started(&cfg_d).unwrap();
+
+    let record_d_path = state_root_d
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_d_id}.json"));
+    let record_d: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_d_path).unwrap()).unwrap();
+    assert_eq!(
+        record_d["state"],
+        json!("passed"),
+        "a missing default set must not fail the run: {record_d:?}"
+    );
+    assert_eq!(record_d["verdict"], json!("pass"));
+    assert_eq!(
+        record_d["eval"],
+        json!({
+            "status": "skipped",
+            "reason": "no eval set: recipes/sbak-assurance/calibration.json"
+        }),
+        "the `eval` result differs: {record_d:?}"
+    );
+
+    // Scenario E: an empty `[grill] reviewer` records `skipped` with
+    // reason `no [grill] reviewer configured`, and the run is not failed.
+    let state_root_e = root.join("state-e");
+    let cfg_e = eval_job_config(&checkout, &state_root_e, "[]", None);
+    let eval_e_id = submit_jobs(&state_root_e, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_e, &cfg_e.qa, 2).unwrap();
+    run_started(&cfg_e).unwrap();
+
+    let record_e_path = state_root_e
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_e_id}.json"));
+    let record_e: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_e_path).unwrap()).unwrap();
+    assert_eq!(
+        record_e["state"],
+        json!("passed"),
+        "an empty reviewer must not fail the run: {record_e:?}"
+    );
+    assert_eq!(record_e["verdict"], json!("pass"));
+    assert_eq!(
+        record_e["eval"],
+        json!({
+            "status": "skipped",
+            "reason": "no [grill] reviewer configured"
+        }),
+        "the `eval` result differs: {record_e:?}"
+    );
+
+    // Scenario F: a reviewer that cannot start, or that exits non-zero,
+    // records `skipped` with the error text as the reason, and the run is
+    // not failed.
+    let state_root_f = root.join("state-f");
+    let cfg_f = eval_job_config(
+        &checkout,
+        &state_root_f,
+        r#"["fabricate-no-such-reviewer-tool"]"#,
+        None,
+    );
+    let eval_f_id = submit_jobs(&state_root_f, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_f, &cfg_f.qa, 2).unwrap();
+    run_started(&cfg_f).unwrap();
+
+    let record_f_path = state_root_f
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_f_id}.json"));
+    let record_f: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_f_path).unwrap()).unwrap();
+    assert_eq!(
+        record_f["state"],
+        json!("passed"),
+        "a reviewer that cannot start must not fail the run: {record_f:?}"
+    );
+    assert_eq!(record_f["verdict"], json!("pass"));
+    assert_eq!(
+        record_f["eval"]["status"],
+        json!("skipped"),
+        "the `eval` result differs: {record_f:?}"
+    );
+    let reason_f = record_f["eval"]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no `eval` skip reason: {record_f:?}"));
+    assert!(
+        reason_f.contains("fabricate-no-such-reviewer-tool"),
+        "the reason should name the reviewer that cannot start: {reason_f}"
+    );
+
+    // A reviewer that exits non-zero: the error text carries its stderr.
+    let reviewer_fail = root.join("reviewer_fail.sh");
+    std::fs::write(
+        &reviewer_fail,
+        "#!/bin/sh\ncat > /dev/null\necho 'reviewer exploded' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let state_root_f2 = root.join("state-f2");
+    let cfg_f2 = eval_job_config(
+        &checkout,
+        &state_root_f2,
+        &format!(r#"["sh", "{}"]"#, reviewer_fail.display()),
+        None,
+    );
+    let eval_f2_id = submit_jobs(&state_root_f2, vec!["eval".to_owned()]);
+
+    schedule_qa(&state_root_f2, &cfg_f2.qa, 2).unwrap();
+    run_started(&cfg_f2).unwrap();
+
+    let record_f2_path = state_root_f2
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_f2_id}.json"));
+    let record_f2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_f2_path).unwrap()).unwrap();
+    assert_eq!(
+        record_f2["state"],
+        json!("passed"),
+        "a non-zero reviewer exit must not fail the run: {record_f2:?}"
+    );
+    assert_eq!(record_f2["verdict"], json!("pass"));
+    assert_eq!(
+        record_f2["eval"]["status"],
+        json!("skipped"),
+        "the `eval` result differs: {record_f2:?}"
+    );
+    let reason_f2 = record_f2["eval"]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no `eval` skip reason: {record_f2:?}"));
+    assert!(
+        reason_f2.contains("reviewer exploded"),
+        "the reason should carry the reviewer's error: {reason_f2}"
+    );
+
+    // Scenario G: a `ci` + `eval` record whose check passes but whose eval
+    // is skipped (no set in this checkout) still ends `passed` with verdict
+    // `pass`, and a failing check still fails the run — eval never changes
+    // the verdict.
+    let state_root_g = root.join("state-g");
+    let cfg_g = eval_job_config(
+        &checkout_noset,
+        &state_root_g,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        None,
+    );
+    let eval_g_id = submit_jobs(&state_root_g, vec!["ci".to_owned(), "eval".to_owned()]);
+
+    schedule_qa(&state_root_g, &cfg_g.qa, 2).unwrap();
+    run_started(&cfg_g).unwrap();
+
+    let record_g_path = state_root_g
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_g_id}.json"));
+    let record_g: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_g_path).unwrap()).unwrap();
+    assert_eq!(
+        record_g["state"],
+        json!("passed"),
+        "a skipped eval must not fail a passing `ci` run: {record_g:?}"
+    );
+    assert_eq!(record_g["verdict"], json!("pass"));
+    // The `ci` check ran and passed.
+    let checks_g = record_g["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_g:?}"));
+    assert_eq!(checks_g.len(), 1, "expected one check, got {checks_g:?}");
+    assert_eq!(checks_g[0]["name"], json!("test"));
+    assert_eq!(checks_g[0]["status"], json!("pass"));
+    // The eval is stored as skipped.
+    assert_eq!(
+        record_g["eval"],
+        json!({
+            "status": "skipped",
+            "reason": "no eval set: recipes/sbak-assurance/calibration.json"
+        }),
+        "the `eval` result differs: {record_g:?}"
+    );
+
+    // The failing check still fails the run.
+    let state_root_g2 = root.join("state-g2");
+    let cfg_g2 = eval_job_config(
+        &checkout_fail,
+        &state_root_g2,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        None,
+    );
+    let eval_g2_id = submit_jobs(&state_root_g2, vec!["ci".to_owned(), "eval".to_owned()]);
+
+    schedule_qa(&state_root_g2, &cfg_g2.qa, 2).unwrap();
+    run_started(&cfg_g2).unwrap();
+
+    let record_g2_path = state_root_g2
+        .join("state")
+        .join("qa")
+        .join(format!("{eval_g2_id}.json"));
+    let record_g2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_g2_path).unwrap()).unwrap();
+    assert_eq!(
+        record_g2["state"],
+        json!("failed"),
+        "a failing check must fail the run: {record_g2:?}"
+    );
+    assert_eq!(record_g2["verdict"], json!("fail"));
+    // The failing check is stored.
+    let checks_g2 = record_g2["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_g2:?}"));
+    assert_eq!(checks_g2.len(), 1, "expected one check, got {checks_g2:?}");
+    assert_eq!(checks_g2[0]["status"], json!("fail"));
+    // The eval is stored as skipped.
+    assert_eq!(
+        record_g2["eval"],
+        json!({
+            "status": "skipped",
+            "reason": "no eval set: recipes/sbak-assurance/calibration.json"
+        }),
+        "the `eval` result differs: {record_g2:?}"
+    );
+
+    // Scenario H: a `ci`-only record carries no `eval` field.
+    let state_root_h = root.join("state-h");
+    let cfg_h = eval_job_config(
+        &checkout,
+        &state_root_h,
+        &format!(r#"["sh", "{}"]"#, reviewer_ok.display()),
+        None,
+    );
+    let ci_h_id = submit_jobs(&state_root_h, vec!["ci".to_owned()]);
+
+    schedule_qa(&state_root_h, &cfg_h.qa, 2).unwrap();
+    run_started(&cfg_h).unwrap();
+
+    let record_h_path = state_root_h
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_h_id}.json"));
+    let record_h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_h_path).unwrap()).unwrap();
+    assert_eq!(
+        record_h["state"],
+        json!("passed"),
+        "the `ci`-only record is not `passed`: {record_h:?}"
+    );
+    assert!(
+        record_h.get("eval").is_none(),
+        "the `ci`-only record carries an `eval` field: {record_h:?}"
+    );
+}
+
 /// A factory config for the deps job test: the same shape as
 /// `runner_config` — the git `checkout`, `fuzz` as the only background
 /// job, one reserved land slot, `slots = 2`, and one `[[qa.checks]]`
@@ -3060,6 +3620,105 @@ command = ["sh", "run_test.sh"]
         cmd = testgen,
     ))
     .unwrap()
+}
+
+/// A factory config for the eval job test: the same shape as
+/// `testgen_job_config` — the git `checkout`, `slots = 2`, one reserved
+/// land slot, one `[[qa.checks]]` entry running `sh run_test.sh` in the
+/// worktree, and the given `[grill] reviewer` (a TOML array literal) and
+/// state root — with no `background` key, so `eval` keeps its default
+/// background class, and the given `[qa] eval_set` (a path string, relative
+/// to the scratch worktree) when `Some`. The scenarios keep separate state
+/// roots beside one checkout.
+fn eval_job_config(
+    checkout: &std::path::Path,
+    state_root: &std::path::Path,
+    reviewer: &str,
+    eval_set: Option<&str>,
+) -> Config {
+    let eval_set_line = eval_set
+        .map(|p| format!("eval_set = \"{p}\"\n"))
+        .unwrap_or_default();
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+reserve_land_slots = 1
+{eval_set_line}
+[grill]
+reviewer = {reviewer}
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap()
+}
+
+/// A fake blind reviewer script in `root` (beside the checkout): it
+/// records its stdin to `stdin_file` and its working directory to
+/// `cwd_file`, then prints one `<fixture>: <class>` line per fixture of
+/// the sealed set `set`, in set order — the sealed class for every
+/// fixture, or `clean` for the fixture named by `missed`, when `Some`.
+/// Invoked as `["sh", <path>]`, so it needs no execute bit.
+fn write_reviewer(
+    root: &std::path::Path,
+    script_name: &str,
+    stdin_file: &std::path::Path,
+    cwd_file: &std::path::Path,
+    set: &serde_json::Value,
+    missed: Option<&str>,
+) -> std::path::PathBuf {
+    let mut body = format!(
+        "cat > '{}'\npwd > '{}'\n",
+        stdin_file.display(),
+        cwd_file.display()
+    );
+    let labels = set["labels"].as_array().unwrap();
+    for f in set["fixtures"].as_array().unwrap() {
+        let fixture = f["name"].as_str().unwrap();
+        let label = labels
+            .iter()
+            .find(|l| l["fixture"] == json!(fixture))
+            .expect("the shipped set labels every fixture");
+        let class = label["class"].as_str().unwrap();
+        let answer = if missed == Some(fixture) {
+            "clean"
+        } else {
+            class
+        };
+        body.push_str(&format!("echo '{fixture}: {answer}'\n"));
+    }
+    let p = root.join(script_name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+    p
 }
 
 /// Run git in `dir` with a throwaway identity; return trimmed stdout.

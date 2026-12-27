@@ -256,6 +256,32 @@ run that also runs `ci`, where the checks decide and the testgen
 result is only stored; records whose jobs do not include `testgen`
 are unchanged.
 
+**Eval job (L12b).** When a started record's `jobs` include `eval`,
+the runner loads the sealed calibration set at `[qa] eval_set` (a
+string, relative to the scratch worktree; default
+`recipes/sbak-assurance/calibration.json`, the same default as
+`fabricated calibrate`) with `calibration::check_set`, runs the
+configured `[grill] reviewer` once, blind, in the scratch worktree
+with `calibration::blind_prompt` on its stdin via
+`calibration::run_reviewer` (which feeds stdin, unlike the check
+runner), keeps the verdict lines with
+`calibration::verdict_lines`, and scores them with
+`calibration::score`. On success the record carries
+`eval: {"status": "scored", "set": <eval_set path>, "seeds": N,
+"caught": N, "missed": [...], "clean": N, "false_alarms": [...],
+"fnr": F}`; a set file that does not exist stores
+`eval: {"status": "skipped", "reason": "no eval set: <eval_set
+path>"}`, an empty `[grill] reviewer` stores `skipped` with reason
+`no [grill] reviewer configured`, and a set that fails
+`calibration::check_set`, a reviewer that cannot start or exits
+non-zero, or verdicts `calibration::score` rejects store `skipped`
+with the error text as the reason; every skip does not fail the
+run. An eval-only record (no `ci` job) runs no checks and ends
+`passed` with verdict `pass`; eval never changes the verdict of a
+run that also runs `ci`, where the checks decide and the eval
+result is only stored; records whose jobs do not include `eval`
+carry no `eval` field.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,
