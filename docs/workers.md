@@ -108,6 +108,20 @@ is picked up on the next qa-stage claim: every `land.requested` /
 which starts any queued record (including a held background record) whose
 slot is now free. No timers, no polling (docs/RULES.md §1, §5).
 
+**CI auto-detect.** `qa::propose_checks(root, cfg)` proposes
+`[[qa.checks]]` from readiness detection and never overwrites the
+operator's config: when `cfg.qa.checks` is non-empty it returns those
+checks unchanged (same names, commands, order); otherwise, per detected
+language, Rust gets `fmt` (`cargo fmt --all --check`, only with a
+`rustfmt.toml` or `.rustfmt.toml`) and `clippy` (the clippy argv
+`readiness::defaults` uses, only with a `clippy.toml`, `.clippy.toml` or
+`[lints` in `Cargo.toml`), then `test` with the detected test command;
+Go, Node and Python get `test` with the detected test command, plus
+`lint` when a lint command was detected; anything else (including a
+Makefile-only repo) gets none. Each proposed check carries only `name`
+and `command` (`results` and `format` unset), and the function is pure:
+it reads the repo and writes nothing.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,
@@ -138,7 +152,8 @@ lane = "qa"
 ```
 
 Tests: `crates/fabricate-core/tests/qa.rs` (the qa-stage scheduler: the
-reserved land slot, and the request path),
+reserved land slot, the request path, and CI auto-detect of
+`[[qa.checks]]`),
 `crates/fabricate-core/tests/worker.rs` (handoff, exclusive claims,
 replays, a slow reviewer does not block routing), the flow scenarios
 [F6](flow/F6-spec-plan-grill.md) and [F7](flow/F7-coder-hooks.md).

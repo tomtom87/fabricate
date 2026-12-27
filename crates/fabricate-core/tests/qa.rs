@@ -5,7 +5,7 @@
 use fabricate_core::config::Config;
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
-use fabricate_core::qa::{submit, QaMode, QaRecord, QaRequest, QaState};
+use fabricate_core::qa::{propose_checks, submit, QaMode, QaRecord, QaRequest, QaState};
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
 
@@ -361,6 +361,139 @@ fn agent_check_never_takes_the_reserved_slot() {
     let record = read_record(&state_root, &request_id);
     assert_eq!(record.state, QaState::Queued);
     assert_eq!(record.slot, None);
+}
+
+/// CI auto-detect (specs/qa-ci-auto-detect.md, GH-93): a Rust repo that
+/// carries the `rustfmt.toml` and `clippy.toml` markers, with a config
+/// that has no `[[qa.checks]]`, gets `fmt`, `clippy` and `test` proposed
+/// in that order — `cargo fmt --all --check`, the exact clippy argv
+/// `readiness::defaults` uses, and the detected test command — each with
+/// `results` and `format` unset.
+#[test]
+fn rust_fixture_without_checks_proposes_fmt_clippy_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A minimal Rust repo: the `Cargo.toml` language marker, a
+    // `rustfmt.toml` (the fmt marker) and a `clippy.toml` (the clippy
+    // marker).
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rustfmt.toml"), "hard_max_width = 100\n").unwrap();
+    std::fs::write(root.join("clippy.toml"), "msrv = \"1.75\"\n").unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-auto-detect"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+
+    let proposed = propose_checks(root, &cfg);
+
+    let names: Vec<&str> = proposed.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["fmt", "clippy", "test"]);
+    assert_eq!(
+        proposed[0].command,
+        vec!["cargo", "fmt", "--all", "--check"]
+    );
+    assert_eq!(
+        proposed[1].command,
+        vec![
+            "cargo",
+            "clippy",
+            "-q",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings"
+        ]
+    );
+    assert_eq!(proposed[2].command, vec!["cargo", "test", "-q"]);
+    for check in &proposed {
+        assert!(
+            check.results.is_none(),
+            "`{}` carries a result file",
+            check.name
+        );
+        assert!(
+            check.format.is_none(),
+            "`{}` carries a result format",
+            check.name
+        );
+    }
+}
+
+/// CI auto-detect (specs/qa-ci-auto-detect.md, GH-93): a config whose
+/// `[[qa.checks]]` is non-empty is returned by `propose_checks`
+/// unchanged — same names, commands, order — even though the fixture
+/// repo carries the Rust markers that would otherwise propose `fmt`,
+/// `clippy` and `test`.
+#[test]
+fn configured_checks_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The same Rust fixture as above: with no `[[qa.checks]]` it would
+    // propose `fmt`, `clippy` and `test`.
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rustfmt.toml"), "hard_max_width = 100\n").unwrap();
+    std::fs::write(root.join("clippy.toml"), "msrv = \"1.75\"\n").unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-auto-detect"
+state_root = "{root}/state"
+
+[[qa.checks]]
+name = "custom-a"
+command = ["make", "check-a"]
+
+[[qa.checks]]
+name = "custom-b"
+command = ["make", "check-b"]
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        !cfg.qa.checks.is_empty(),
+        "the fixture config has [[qa.checks]]"
+    );
+
+    let proposed = propose_checks(root, &cfg);
+
+    let names: Vec<&str> = proposed.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["custom-a", "custom-b"]);
+    assert_eq!(proposed[0].command, vec!["make", "check-a"]);
+    assert_eq!(proposed[1].command, vec!["make", "check-b"]);
+    for check in &proposed {
+        assert!(
+            check.results.is_none(),
+            "`{}` carries a result file",
+            check.name
+        );
+        assert!(
+            check.format.is_none(),
+            "`{}` carries a result format",
+            check.name
+        );
+    }
 }
 
 /// A factory config with a `qa` lane and a `[qa]` section with the given

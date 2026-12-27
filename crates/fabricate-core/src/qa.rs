@@ -1030,3 +1030,75 @@ fn check_names(section: &str, names: &[&String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ----------------------------------------------------------------------
+// CI auto-detect (specs/qa-ci-auto-detect.md, GH-93): propose
+// `[[qa.checks]]` from readiness detection, never overwriting the
+// operator's config.
+
+/// A proposed check: only `name` and `command`; `results` and `format`
+/// are unset.
+fn proposed(name: &str, command: Vec<String>) -> QaCheck {
+    QaCheck {
+        name: name.to_owned(),
+        command,
+        results: None,
+        format: None,
+    }
+}
+
+/// `cmd` as owned strings.
+fn argv(cmd: &[&str]) -> Vec<String> {
+    cmd.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Propose `[[qa.checks]]` for the repo at `root` from readiness
+/// detection. The operator's config is never overwritten: when
+/// `cfg.qa.checks` is non-empty, those checks are returned unchanged
+/// (same names, commands, order). Otherwise, per detected language:
+/// Rust — `fmt` (`cargo fmt --all --check`, only with the rustfmt
+/// marker), `clippy` (the clippy argv `readiness::defaults` uses, only
+/// with the clippy marker), then `test` with the detected test command;
+/// Go, Node and Python — `test` with the detected test command, plus
+/// `lint` when a lint command was detected; anything else (including a
+/// Makefile-only repo) — none. Each proposed check carries only `name`
+/// and `command` (`results` and `format` are `None`), the names are
+/// unique, and the function is pure: it reads the repo and writes
+/// nothing.
+pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> {
+    if !cfg.qa.checks.is_empty() {
+        return cfg.qa.checks.clone();
+    }
+    let det = crate::readiness::detect(root, &cfg.readiness);
+    let language = det.language.clone();
+    let test = det.commands.test;
+    let lint = det.commands.lint;
+    let mut out = Vec::new();
+    match language.as_deref() {
+        Some("rust") => {
+            let (rustfmt, clippy) = crate::readiness::rust_markers(root);
+            if rustfmt {
+                out.push(proposed("fmt", argv(&["cargo", "fmt", "--all", "--check"])));
+            }
+            if clippy {
+                out.push(proposed("clippy", argv(crate::readiness::CLIPPY_CMD)));
+            }
+            if let Some(test) = test {
+                out.push(proposed("test", test));
+            }
+        }
+        // Go, Node and Python: `test` when a test command was detected,
+        // plus `lint` when a lint command was detected.
+        Some("go") | Some("node") | Some("python") => {
+            if let Some(test) = test {
+                out.push(proposed("test", test));
+            }
+            if let Some(lint) = lint {
+                out.push(proposed("lint", lint));
+            }
+        }
+        // Anything else (including a Makefile-only repo): none.
+        _ => {}
+    }
+    out
+}

@@ -99,6 +99,29 @@ fn has(root: &Path, rel: &str) -> bool {
     root.join(rel).exists()
 }
 
+/// The clippy argv: the Rust `lint` default and the CI auto-detect
+/// `clippy` check (specs/qa-ci-auto-detect.md) share it.
+pub const CLIPPY_CMD: &[&str] = &[
+    "cargo",
+    "clippy",
+    "-q",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings",
+];
+
+/// The Rust lint markers: `(rustfmt, clippy)`. `rustfmt` is a
+/// `rustfmt.toml` or `.rustfmt.toml`; `clippy` is a `clippy.toml`,
+/// `.clippy.toml`, or `[lints` in `Cargo.toml`.
+pub fn rust_markers(root: &Path) -> (bool, bool) {
+    let rustfmt = has(root, "rustfmt.toml") || has(root, ".rustfmt.toml");
+    let clippy = has(root, "clippy.toml")
+        || has(root, ".clippy.toml")
+        || read(root, "Cargo.toml").contains("[lints");
+    (rustfmt, clippy)
+}
+
 const ORDER: [&str; 5] = ["rust", "go", "node", "python", "make"];
 
 fn markers(root: &Path) -> Vec<&'static str> {
@@ -145,18 +168,10 @@ fn defaults(lang: &str, root: &Path) -> (String, Commands) {
         "rust" => {
             cmds.build = c(&["cargo", "build", "--all-targets", "-q"]);
             cmds.test = c(&["cargo", "test", "-q"]);
-            let cargo = read(root, "Cargo.toml");
-            if has(root, "clippy.toml") || has(root, ".clippy.toml") || cargo.contains("[lints") {
-                cmds.lint = c(&[
-                    "cargo",
-                    "clippy",
-                    "-q",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ]);
-            } else if has(root, "rustfmt.toml") || has(root, ".rustfmt.toml") {
+            let (rustfmt, clippy) = rust_markers(root);
+            if clippy {
+                cmds.lint = c(CLIPPY_CMD);
+            } else if rustfmt {
                 cmds.lint = c(&["cargo", "fmt", "--check"]);
             }
             "cargo"
