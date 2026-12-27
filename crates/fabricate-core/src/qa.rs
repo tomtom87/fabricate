@@ -942,6 +942,12 @@ pub struct QaCheck {
     pub name: String,
     /// The check command and its arguments. Must not be empty.
     pub command: Vec<String>,
+    /// The directory the check runs in, relative to the repo root
+    /// (specs/repo-onboarding-scan.md, GH-100). Must be relative,
+    /// non-empty, and must not contain `..`. `None` or `"."` is the repo
+    /// root.
+    #[serde(default)]
+    pub path: Option<String>,
     /// The result file the check writes.
     #[serde(default)]
     pub results: Option<String>,
@@ -1035,6 +1041,18 @@ pub fn validate_config(cfg: &crate::config::Config) -> Result<(), String> {
                 check.name
             ));
         }
+        if let Some(path) = &check.path {
+            let p = Path::new(path);
+            if path.trim().is_empty()
+                || p.is_absolute()
+                || p.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err(format!(
+                    "`[[qa.checks]]` entry {i} (`{}`) has an invalid `path` `{path}`: it must be relative, non-empty and must not contain `..`",
+                    check.name
+                ));
+            }
+        }
     }
     for (i, suite) in qa.browser.iter().enumerate() {
         if suite.command.is_empty() {
@@ -1081,12 +1099,19 @@ fn check_names(section: &str, names: &[&String]) -> Result<(), String> {
 // `[[qa.checks]]` from readiness detection, never overwriting the
 // operator's config.
 
-/// A proposed check: only `name` and `command`; `results` and `format`
-/// are unset.
+/// A proposed check at the repo root: only `name` and `command`; `path`,
+/// `results` and `format` are unset.
 fn proposed(name: &str, command: Vec<String>) -> QaCheck {
+    proposed_at(name, command, None)
+}
+
+/// A proposed check scoped to `path` (`None` for the repo root): only
+/// `name`, `path` and `command`; `results` and `format` are unset.
+fn proposed_at(name: &str, command: Vec<String>, path: Option<String>) -> QaCheck {
     QaCheck {
         name: name.to_owned(),
         command,
+        path,
         results: None,
         format: None,
     }
@@ -1095,6 +1120,48 @@ fn proposed(name: &str, command: Vec<String>) -> QaCheck {
 /// `cmd` as owned strings.
 fn argv(cmd: &[&str]) -> Vec<String> {
     cmd.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The checks [`propose_checks`] proposes for one detected language at
+/// `root`: Rust — `fmt` (only with the rustfmt marker), `clippy` (only
+/// with the clippy marker), then `test` with the detected test command;
+/// Go, Node and Python — `test` with the detected test command, plus
+/// `lint` when a lint command was detected; anything else (including a
+/// Makefile-only repo) — none.
+fn checks_for_language(
+    language: &str,
+    root: &Path,
+    test: Option<&Vec<String>>,
+    lint: Option<&Vec<String>>,
+) -> Vec<QaCheck> {
+    let mut out = Vec::new();
+    match language {
+        "rust" => {
+            let (rustfmt, clippy) = crate::readiness::rust_markers(root);
+            if rustfmt {
+                out.push(proposed("fmt", argv(&["cargo", "fmt", "--all", "--check"])));
+            }
+            if clippy {
+                out.push(proposed("clippy", argv(crate::readiness::CLIPPY_CMD)));
+            }
+            if let Some(test) = test {
+                out.push(proposed("test", test.clone()));
+            }
+        }
+        // Go, Node and Python: `test` when a test command was detected,
+        // plus `lint` when a lint command was detected.
+        "go" | "node" | "python" => {
+            if let Some(test) = test {
+                out.push(proposed("test", test.clone()));
+            }
+            if let Some(lint) = lint {
+                out.push(proposed("lint", lint.clone()));
+            }
+        }
+        // Anything else (including a Makefile-only repo): none.
+        _ => {}
+    }
+    out
 }
 
 /// Propose `[[qa.checks]]` for the repo at `root` from readiness
@@ -1115,37 +1182,389 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
         return cfg.qa.checks.clone();
     }
     let det = crate::readiness::detect(root, &cfg.readiness);
-    let language = det.language.clone();
-    let test = det.commands.test;
-    let lint = det.commands.lint;
+    match det.language.as_deref() {
+        Some(language) => checks_for_language(
+            language,
+            root,
+            det.commands.test.as_ref(),
+            det.commands.lint.as_ref(),
+        ),
+        None => Vec::new(),
+    }
+}
+
+// ----------------------------------------------------------------------
+// The repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): turn
+// the deterministic scan into path-scoped proposed `[[qa.checks]]`, a
+// recommended profile, the proposed `fabricate.toml` text and the
+// Onboarding Report markdown. Pure: it reads the repo and writes
+// nothing; the dry-run probe and the Day-0 baseline are L18b, and the
+// `fabricated onboard` CLI and the Onboarding PR are L18c.
+
+/// The onboarding proposal: the scan, the proposed checks, the
+/// recommended profile, the proposed `fabricate.toml` text and the
+/// Onboarding Report markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingProposal {
+    /// The scan of the repo.
+    pub scan: crate::readiness::OnboardingScan,
+    /// The proposed `[[qa.checks]]`, path-scoped. When
+    /// `cfg.qa.checks` was non-empty, exactly those checks (same names,
+    /// commands, paths, order).
+    pub checks: Vec<QaCheck>,
+    /// The recommended profile: `qa-only`, `gradual` or `full-factory`.
+    pub profile: String,
+    /// The proposed `fabricate.toml` text; it parses with the config
+    /// loader.
+    pub toml_text: String,
+    /// The Onboarding Report markdown.
+    pub report: String,
+}
+
+/// The proposed-check order within a project directory: the spec's stack
+/// order, with `make` only when no earlier stack proposed a test check.
+const CHECK_STACK_ORDER: &[&str] = &["cargo", "go", "node", "python", "php", "make", "expo"];
+
+/// Turn the scan into the proposed `[[qa.checks]]`: per project
+/// directory, in path order, the checks of each stack in
+/// [`CHECK_STACK_ORDER`], each scoped to the project directory, with the
+/// names prefixed by the project path when it is not the root, so the
+/// names stay unique. A Cargo workspace root's `cargo test` covers its
+/// member directories, so a member's cargo checks are not proposed (its
+/// other stacks are). `make` proposes `make-test` and `make-lint` only
+/// when no other stack in the directory proposed a test check.
+fn propose_onboarding_checks(
+    scan: &crate::readiness::OnboardingScan,
+    root: &Path,
+    cfg: &crate::config::Config,
+) -> Vec<QaCheck> {
+    // The project directories that are Cargo workspace roots: their
+    // `cargo test` covers the member directories below them.
+    let workspace_roots: Vec<&str> = scan
+        .projects
+        .iter()
+        .filter(|p| p.stacks.iter().any(|s| s == "cargo"))
+        .filter(|p| {
+            let dir = if p.path == "." {
+                root.to_path_buf()
+            } else {
+                root.join(&p.path)
+            };
+            crate::readiness::is_cargo_workspace(&dir)
+        })
+        .map(|p| p.path.as_str())
+        .collect();
     let mut out = Vec::new();
-    match language.as_deref() {
-        Some("rust") => {
-            let (rustfmt, clippy) = crate::readiness::rust_markers(root);
-            if rustfmt {
-                out.push(proposed("fmt", argv(&["cargo", "fmt", "--all", "--check"])));
+    for project in &scan.projects {
+        let dir = if project.path == "." {
+            root.to_path_buf()
+        } else {
+            root.join(&project.path)
+        };
+        let path = (project.path != ".").then(|| project.path.clone());
+        let name = |n: &str| {
+            if project.path == "." {
+                n.to_owned()
+            } else {
+                format!("{}:{n}", project.path)
             }
-            if clippy {
-                out.push(proposed("clippy", argv(crate::readiness::CLIPPY_CMD)));
+        };
+        let mut test_check_proposed = false;
+        for stack in CHECK_STACK_ORDER {
+            if !project.stacks.iter().any(|s| s == *stack) {
+                continue;
             }
-            if let Some(test) = test {
-                out.push(proposed("test", test));
+            match *stack {
+                "cargo" => {
+                    // The workspace root's `cargo test` covers the member
+                    // directories below it: no cargo checks for them.
+                    let covered = workspace_roots.iter().any(|w| {
+                        // A workspace root at `.` covers every other
+                        // project directory; a sub-path root covers only
+                        // the directories under it (directory boundary).
+                        *w != project.path
+                            && (*w == "." || project.path.starts_with(&format!("{w}/")))
+                    });
+                    if covered {
+                        continue;
+                    }
+                    let (rustfmt, clippy) = crate::readiness::rust_markers(&dir);
+                    if rustfmt {
+                        out.push(proposed_at(
+                            &name("fmt"),
+                            argv(&["cargo", "fmt", "--all", "--check"]),
+                            path.clone(),
+                        ));
+                    }
+                    if clippy {
+                        out.push(proposed_at(
+                            &name("clippy"),
+                            argv(crate::readiness::CLIPPY_CMD),
+                            path.clone(),
+                        ));
+                    }
+                    let cmds = crate::readiness::commands_for("rust", &dir, &cfg.readiness);
+                    if let Some(test) = cmds.test {
+                        out.push(proposed_at(&name("test"), test, path.clone()));
+                        test_check_proposed = true;
+                    }
+                }
+                "go" | "node" | "python" => {
+                    let cmds = crate::readiness::commands_for(stack, &dir, &cfg.readiness);
+                    if let Some(test) = cmds.test {
+                        out.push(proposed_at(&name("test"), test, path.clone()));
+                        test_check_proposed = true;
+                    }
+                    if let Some(lint) = cmds.lint {
+                        out.push(proposed_at(&name("lint"), lint, path.clone()));
+                    }
+                }
+                "php" => {
+                    out.push(QaCheck {
+                        name: name("phpunit"),
+                        command: argv(&["vendor/bin/phpunit", "--log-junit", "phpunit-junit.xml"]),
+                        path: path.clone(),
+                        results: Some("phpunit-junit.xml".to_owned()),
+                        format: Some(QaResultFormat::Junit),
+                    });
+                    test_check_proposed = true;
+                }
+                "make" => {
+                    // Only when no other stack in the directory proposed
+                    // a test check.
+                    if !test_check_proposed {
+                        if crate::readiness::make_target(&dir, "test") {
+                            out.push(proposed_at(
+                                &name("make-test"),
+                                argv(&["make", "test"]),
+                                path.clone(),
+                            ));
+                            test_check_proposed = true;
+                        }
+                        if crate::readiness::make_target(&dir, "lint") {
+                            out.push(proposed_at(
+                                &name("make-lint"),
+                                argv(&["make", "lint"]),
+                                path.clone(),
+                            ));
+                        }
+                    }
+                }
+                "expo" => {
+                    out.push(proposed_at(
+                        &name("expo-doctor"),
+                        argv(&["npx", "expo-doctor"]),
+                        path.clone(),
+                    ));
+                }
+                _ => {}
             }
         }
-        // Go, Node and Python: `test` when a test command was detected,
-        // plus `lint` when a lint command was detected.
-        Some("go") | Some("node") | Some("python") => {
-            if let Some(test) = test {
-                out.push(proposed("test", test));
-            }
-            if let Some(lint) = lint {
-                out.push(proposed("lint", lint));
-            }
-        }
-        // Anything else (including a Makefile-only repo): none.
-        _ => {}
     }
     out
+}
+
+/// Whether `name` names a test check: `test`, `phpunit` or `make-test`,
+/// with or without a `<path>:` prefix.
+fn is_test_check(name: &str) -> bool {
+    matches!(
+        name.rsplit(':').next(),
+        Some("test" | "phpunit" | "make-test")
+    )
+}
+
+/// The recommended profile (deterministic): `qa-only` when no test check
+/// is proposed, or when existing CI was found (keep their CI and drop in
+/// QA beside it); `gradual` when there is more than one project
+/// directory, or a `php` or `make` stack; `full-factory` otherwise (one
+/// project directory, a test check, no existing CI, no legacy stack).
+fn recommend_profile(scan: &crate::readiness::OnboardingScan, checks: &[QaCheck]) -> &'static str {
+    let has_ci = !scan.ci_files.is_empty();
+    let has_test = checks.iter().any(|c| is_test_check(&c.name));
+    if has_ci || !has_test {
+        return "qa-only";
+    }
+    let many_projects = scan.projects.len() > 1;
+    let legacy_stack = scan
+        .projects
+        .iter()
+        .any(|p| p.stacks.iter().any(|s| s == "php" || s == "make"));
+    if many_projects || legacy_stack {
+        return "gradual";
+    }
+    "full-factory"
+}
+
+/// The one-line reason for the recommended profile.
+fn profile_reason(scan: &crate::readiness::OnboardingScan, checks: &[QaCheck]) -> String {
+    if !scan.ci_files.is_empty() {
+        return format!(
+            "existing CI was found ({}); keep it and drop QA in beside it",
+            scan.ci_files.join(", ")
+        );
+    }
+    if !checks.iter().any(|c| is_test_check(&c.name)) {
+        return "no test check was proposed".to_owned();
+    }
+    let mut reasons = Vec::new();
+    if scan.projects.len() > 1 {
+        reasons.push(format!("{} project directories", scan.projects.len()));
+    }
+    if scan
+        .projects
+        .iter()
+        .any(|p| p.stacks.iter().any(|s| s == "php" || s == "make"))
+    {
+        reasons.push("a php or make stack".to_owned());
+    }
+    if !reasons.is_empty() {
+        return format!("{}; onboard gradually", reasons.join(" and "));
+    }
+    "one project directory with a test check, no existing CI and no legacy stack".to_owned()
+}
+
+/// `s` as a TOML basic string.
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The proposed `fabricate.toml` text: a `[factory]` with placeholder
+/// values (so it parses with the config loader), `[qa]` with
+/// `enabled = true` and `mode = "qa-only"` for the `qa-only` profile,
+/// `mode = "full"` otherwise, and one `[[qa.checks]]` per check with
+/// `name`, `command`, `path` (only when not the root) and `results` /
+/// `format` when set.
+fn propose_onboarding_toml(profile: &str, checks: &[QaCheck]) -> String {
+    let mode = if profile == "qa-only" {
+        "qa-only"
+    } else {
+        "full"
+    };
+    let mut out = String::new();
+    out.push_str("[factory]\nname = \"onboarding\"\nstate_root = \"state\"\n\n");
+    out.push_str("[qa]\nenabled = true\n");
+    out.push_str(&format!("mode = \"{mode}\"\n"));
+    for check in checks {
+        out.push_str("\n[[qa.checks]]\n");
+        out.push_str(&format!("name = {}\n", toml_string(&check.name)));
+        out.push_str(&format!(
+            "command = [{}]\n",
+            check
+                .command
+                .iter()
+                .map(|c| toml_string(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        if let Some(p) = check.path.as_deref().filter(|p| *p != ".") {
+            out.push_str(&format!("path = {}\n", toml_string(p)));
+        }
+        if let Some(r) = &check.results {
+            out.push_str(&format!("results = {}\n", toml_string(r)));
+        }
+        if let Some(f) = check.format {
+            let fmt = match f {
+                QaResultFormat::Junit => "junit",
+                QaResultFormat::Tap => "tap",
+            };
+            out.push_str(&format!("format = \"{fmt}\"\n"));
+        }
+    }
+    out
+}
+
+/// The Onboarding Report markdown: the title, the detected stacks by
+/// project directory, the existing CI and compose files, the proposed
+/// checks (name, path, command — every one `not probed` in L18a; the
+/// dry-run probe is L18b), and the recommended profile with its
+/// one-line reason. Stable output.
+fn onboarding_report(
+    scan: &crate::readiness::OnboardingScan,
+    checks: &[QaCheck],
+    profile: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Onboarding Report\n\n");
+    out.push_str("## Projects\n\n");
+    if scan.projects.is_empty() {
+        out.push_str("No project directories were detected.\n");
+    } else {
+        for p in &scan.projects {
+            out.push_str(&format!("- `{}`: {}\n", p.path, p.stacks.join(", ")));
+        }
+    }
+    out.push_str("\n## Existing CI\n\n");
+    if scan.ci_files.is_empty() {
+        out.push_str("None found.\n");
+    } else {
+        for f in &scan.ci_files {
+            out.push_str(&format!("- `{f}`\n"));
+        }
+    }
+    out.push_str("\n## Compose files\n\n");
+    if scan.compose_files.is_empty() {
+        out.push_str("None found.\n");
+    } else {
+        for f in &scan.compose_files {
+            out.push_str(&format!("- `{f}`\n"));
+        }
+    }
+    out.push_str("\n## Proposed checks\n\n");
+    if checks.is_empty() {
+        out.push_str("No checks were proposed.\n");
+    } else {
+        out.push_str("| name | path | command | status |\n");
+        out.push_str("|---|---|---|---|\n");
+        for c in checks {
+            out.push_str(&format!(
+                "| {} | {} | {} | not probed |\n",
+                c.name,
+                c.path.as_deref().unwrap_or("."),
+                c.command.join(" ")
+            ));
+        }
+    }
+    out.push_str("\n## Recommended profile\n\n");
+    out.push_str(&format!("`{profile}`: {}\n", profile_reason(scan, checks)));
+    out
+}
+
+/// Propose the onboarding for the repo at `root`: the scan, the
+/// proposed path-scoped `[[qa.checks]]` (the operator's checks,
+/// unchanged, when `cfg.qa.checks` is non-empty), the recommended
+/// profile, the proposed `fabricate.toml` text and the Onboarding Report
+/// markdown. Pure: it reads the repo and writes nothing.
+pub fn propose_onboarding(root: &Path, cfg: &crate::config::Config) -> OnboardingProposal {
+    let scan = crate::readiness::scan_onboarding(root);
+    let checks = if cfg.qa.checks.is_empty() {
+        propose_onboarding_checks(&scan, root, cfg)
+    } else {
+        cfg.qa.checks.clone()
+    };
+    let profile = recommend_profile(&scan, &checks);
+    let toml_text = propose_onboarding_toml(profile, &checks);
+    let report = onboarding_report(&scan, &checks, profile);
+    OnboardingProposal {
+        scan,
+        checks,
+        profile: profile.to_owned(),
+        toml_text,
+        report,
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -1176,13 +1595,15 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
 /// worktree), then the `command`-kind checks from `[[gates.checks]]`
 /// when that section is configured (the built-in default gate checks
 /// need a ticket spec and are not run; other gate kinds are skipped) —
-/// each as argv in the scratch worktree with stdin closed and
-/// stdout+stderr captured, under the deploy hook's watchdog process,
-/// stopping at the first failing check (a non-zero exit or a command
-/// that cannot start fails; exit 0 passes; a check killed by a signal
-/// fails with an excerpt saying it was killed after the timeout). With
-/// no checks at all the run fails with an excerpt saying no checks are
-/// configured or detected. The result is stored atomically on the record
+/// each as argv with stdin closed and stdout+stderr captured, under the
+/// deploy hook's watchdog process, stopping at the first failing check
+/// (a non-zero exit or a command that cannot start fails; exit 0
+/// passes; a check killed by a signal fails with an excerpt saying it
+/// was killed after the timeout). A check with a `path` runs with its
+/// working directory at `<scratch worktree>/<path>`; a path missing
+/// from the worktree fails the check with an excerpt naming the missing
+/// path. With no checks at all the run fails with an excerpt saying no
+/// checks are configured or detected. The result is stored atomically on the record
 /// — `state` `passed`/`failed`, `verdict`, `commit`, `checks`,
 /// `excerpt` (absent on pass), `slot` cleared — and on every record
 /// whose `shared_with` is the run's `request_id`, so duplicates share one
@@ -1319,38 +1740,60 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // checks for the scratch worktree), then the `command`-kind gate
     // checks when `[[gates.checks]]` is configured (the built-in default
     // gate checks need a ticket spec and are not run; other gate kinds
-    // are skipped).
-    let mut checks: Vec<(String, Vec<String>)> = if cfg.qa.checks.is_empty() {
+    // are skipped). Each check carries its `path`, when configured.
+    let mut checks: Vec<(String, Option<String>, Vec<String>)> = if cfg.qa.checks.is_empty() {
         propose_checks(&scratch, cfg)
             .into_iter()
-            .map(|c| (c.name, c.command))
+            .map(|c| (c.name, c.path, c.command))
             .collect()
     } else {
         cfg.qa
             .checks
             .iter()
-            .map(|c| (c.name.clone(), c.command.clone()))
+            .map(|c| (c.name.clone(), c.path.clone(), c.command.clone()))
             .collect()
     };
     if !cfg.gates.checks.is_empty() {
         for g in &cfg.gates.checks {
             if g.kind == crate::config::GateKind::Command {
-                checks.push((g.name(), g.command.clone()));
+                checks.push((g.name(), None, g.command.clone()));
             }
         }
     }
 
-    // Each check as argv in the scratch worktree, stopping at the first
-    // failing check; with no checks at all the run fails with an excerpt
-    // saying no checks are configured or detected.
+    // Each check as argv in the scratch worktree — a check with a `path`
+    // runs with its working directory at `<scratch worktree>/<path>` —
+    // stopping at the first failing check; with no checks at all the run
+    // fails with an excerpt saying no checks are configured or detected.
     let mut results: Vec<QaCheckResult> = Vec::new();
     let mut failing: Option<String> = None;
     if checks.is_empty() {
         failing = Some("no checks are configured or detected".to_owned());
     }
-    for (name, command) in checks {
+    for (name, path, command) in checks {
+        // The check's working directory: its `path` under the scratch
+        // worktree, or the worktree itself. A path missing from the
+        // worktree fails the check, naming the missing path.
+        let check_dir = match path.as_deref() {
+            Some(p) if !p.is_empty() && p != "." => scratch.join(p),
+            _ => scratch.clone(),
+        };
+        if !check_dir.is_dir() {
+            let excerpt = format!(
+                "check `{name}`: path `{}` does not exist in the worktree",
+                path.as_deref().unwrap_or(".")
+            );
+            results.push(QaCheckResult {
+                name,
+                status: "fail".to_owned(),
+                exit_code: None,
+                excerpt: excerpt.clone(),
+            });
+            failing = Some(excerpt);
+            break;
+        }
         let (passed, exit_code, text) =
-            match crate::worker::run_watched(&command, &scratch, cfg.deploy.timeout_secs()) {
+            match crate::worker::run_watched(&command, &check_dir, cfg.deploy.timeout_secs()) {
                 crate::worker::WatchedOutcome::Done { exit_code, output } => (
                     true,
                     Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),

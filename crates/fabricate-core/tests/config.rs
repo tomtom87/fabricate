@@ -475,6 +475,7 @@ fn parses_full_additive_qa_deploy_and_reporters_schema() {
             QaCheck {
                 name: "unit".to_owned(),
                 command: vec!["cargo".to_owned(), "test".to_owned()],
+                path: None,
                 results: None,
                 format: None,
             },
@@ -486,12 +487,14 @@ fn parses_full_additive_qa_deploy_and_reporters_schema() {
                     "--test".to_owned(),
                     "all".to_owned(),
                 ],
+                path: None,
                 results: Some("qa-junit.xml".to_owned()),
                 format: Some(QaResultFormat::Junit),
             },
             QaCheck {
                 name: "tap".to_owned(),
                 command: vec!["make".to_owned(), "tap".to_owned()],
+                path: None,
                 results: None,
                 format: Some(QaResultFormat::Tap),
             },
@@ -666,4 +669,28 @@ fn rejects_unknown_qa_background_job_and_unknown_target_adapter() {
             Err(ConfigError::Qa(_))
         ));
     }
+}
+
+/// A `[[qa.checks]]` entry with a `path` loads with that path, and one
+/// without a `path` loads with `None` (specs/repo-onboarding-scan.md,
+/// GH-100).
+#[test]
+fn qa_check_path_loads() {
+    let s = format!(
+        "{SAMPLE}\n\
+         [[qa.checks]]\n\
+         name = \"svc\"\n\
+         command = [\"cargo\", \"test\"]\n\
+         path = \"services/api\"\n\
+         \n\
+         [[qa.checks]]\n\
+         name = \"root\"\n\
+         command = [\"cargo\", \"test\"]\n"
+    );
+    let cfg = Config::from_toml_str(&s).expect("parse");
+    assert_eq!(cfg.qa.checks.len(), 2);
+    assert_eq!(cfg.qa.checks[0].name, "svc");
+    assert_eq!(cfg.qa.checks[0].path.as_deref(), Some("services/api"));
+    assert_eq!(cfg.qa.checks[1].name, "root");
+    assert_eq!(cfg.qa.checks[1].path.as_deref(), None);
 }

@@ -129,6 +129,58 @@ because of it. `crates/fabricate-core/src/bench.rs` is the one place that
 reads one, and `tests/no_timers.rs` allows `Instant::now` in that file only
 (every other timer pattern stays banned there too).
 
+## Repo onboarding scan (L18a)
+
+`readiness::scan_onboarding` scans a repo deterministically and
+`qa::propose_onboarding` turns the scan into the onboarding proposal.
+Both read the repo and write nothing; the live dry-run probe and the
+Day-0 baseline are L18b, and the `fabricated onboard` CLI and the
+Onboarding PR (never mutating main) are L18c.
+
+- **Project directories and stacks.** The scan walks the repo with the
+  same ignored-directory rules as the audit (`.git`, `target`,
+  `node_modules`, `vendor`, ...) and records every directory that
+  directly holds a stack marker, the root included (`.`), sorted by
+  path: `cargo` (`Cargo.toml`), `node` (`package.json`), `php`
+  (`composer.json`, `phpunit.xml`, `phpunit.xml.dist`, `symfony.lock`),
+  `python` (`pyproject.toml`, `setup.py`, `setup.cfg`,
+  `requirements.txt`, `Pipfile`), `go` (`go.mod`), `expo` (`eas.json`,
+  recorded in addition to `node`) and `make` (`Makefile`, `makefile`,
+  `GNUmakefile`).
+- **Existing CI and compose files.** `Jenkinsfile`, `.gitlab-ci.yml`,
+  `.circleci/config.yml`, `azure-pipelines.yml`, `bitbucket-pipelines.yml`,
+  `.travis.yml` and the files directly under `.github/workflows/` are
+  recorded as existing CI; `docker-compose.{yml,yaml}` and
+  `compose.{yml,yaml}` as compose files. They are only recorded: nothing
+  is created, and no hosted CI workflow is ever written.
+- **Path-scoped proposed checks.** Each project directory's checks
+  carry a new optional `path` on `[[qa.checks]]` (relative to the repo
+  root, validated relative and without `..`, naming the check on
+  failure), and the names are prefixed by the path when it is not the
+  root (`services/api:test`), so they stay unique. The qa runner honours
+  it: a pathed check runs with its working directory at
+  `<scratch worktree>/<path>`, and a path missing from the worktree
+  fails the check with an excerpt naming the missing path. The checks
+  per stack are the ones CI auto-detect proposes (`fmt`/`clippy`/`test`
+  for cargo, `test`/`lint` for go, node and python), `phpunit` with a
+  junit result file for php, `make-test`/`make-lint` for make (only when
+  no other stack in the directory proposed a test check) and
+  `expo-doctor` for expo. A Cargo workspace root's `cargo test` covers
+  its member directories, so their cargo checks are not proposed.
+  Existing `[[qa.checks]]` are never overwritten.
+- **Profile recommendation.** `qa-only` when no test check is proposed
+  or existing CI was found (keep their CI and drop in QA beside it);
+  `gradual` when there is more than one project directory, or a `php`
+  or `make` stack; `full-factory` otherwise.
+- **The proposal.** `qa::propose_onboarding` returns the scan, the
+  proposed checks, the recommended profile, the proposed
+  `fabricate.toml` text (`[qa]` with `enabled = true` and the profile's
+  mode, one `[[qa.checks]]` per check — it parses with the config
+  loader) and the Onboarding Report markdown (the stacks by project
+  directory, the existing CI and compose files, the proposed checks —
+  every one `not probed` until the L18b dry-run probe — and the
+  recommended profile with its one-line reason).
+
 ## Not built yet
 
 - Languages beyond python and rust for scaffolding; a Node or Go scaffold.
