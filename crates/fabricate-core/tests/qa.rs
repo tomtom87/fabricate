@@ -253,6 +253,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         deps: None,
         fuzz: None,
         repro_tests: None,
+        testgen: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -2533,6 +2534,359 @@ fn fuzz_job_saves_crash_input_and_repro_test_and_skips_missing_tool() {
     );
 }
 
+/// Testgen job (specs/qa-testgen-job.md, GH-113, L12a): a started QA
+/// record whose `jobs` include `testgen` is run by the qa runner:
+/// `[qa] testgen_cmd` runs in the scratch worktree with the record's
+/// changed files (the impact job's changed-file rule) appended as extra
+/// arguments. On exit 0 the command's scrubbed stdout is saved as the
+/// proposed tests at `<state_root>/state/qa/<request_id>/proposed-tests.md`
+/// and the record stores `testgen == {"status": "proposed", "artifact":
+/// <that path>, "changed_files": [...]}`; the proposals are artifacts
+/// only — never written into the checkout or committed — and the record
+/// ends `passed` with verdict `pass`, its slot cleared and the scratch
+/// worktree removed. A tool that cannot start stores `{"status":
+/// "skipped", "reason": "missing tool: <program>"}`, an empty
+/// `testgen_cmd` stores `{"status": "skipped", "reason": "no testgen_cmd
+/// configured"}`, and a non-zero exit stores `skipped` with the scrubbed
+/// output as the reason — none of them fails the run, and testgen never
+/// changes the verdict of a record with a `ci` job. A `ci`-only record
+/// carries no `testgen` field.
+#[test]
+fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding a tiny Rust crate (the `main` commit with a
+    // source file), the fake testgen tool (records the changed files it
+    // receives as arguments to a file outside the checkout, prints the
+    // proposed tests, and exits 0), the failing variant (prints a line and
+    // exits 1), and the passing check script the config's check runs.
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(checkout.join("src")).unwrap();
+    std::fs::write(
+        checkout.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(checkout.join("src/lib.rs"), "pub mod x;\n").unwrap();
+    std::fs::write(checkout.join("src/x.rs"), "pub fn f() {}\n").unwrap();
+    let argv_file = root.join("testgen-argv.txt");
+    let proposed = "proposed tests for src/x.rs: add a unit test for fn g";
+    std::fs::write(
+        checkout.join("testgen.sh"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\necho '{proposed}'\nexit 0\n",
+            argv = argv_file.display(),
+            proposed = proposed,
+        ),
+    )
+    .unwrap();
+    let fail_line = "testgen: no testable code found";
+    std::fs::write(
+        checkout.join("testgen_fail.sh"),
+        format!("#!/bin/sh\necho '{fail_line}'\nexit 1\n"),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+
+    // The branch changes one source file.
+    git_run(&checkout, &["checkout", "-q", "-b", "testgen-branch"]);
+    std::fs::write(checkout.join("src/x.rs"), "pub fn f() {}\npub fn g() {}\n").unwrap();
+    git_run(&checkout, &["add", "src/x.rs"]);
+    git_run(&checkout, &["commit", "-q", "-m", "change x"]);
+    git_run(&checkout, &["checkout", "-q", "main"]);
+
+    // The checkout's HEAD and working tree before the run: the proposals
+    // are artifacts only, so neither may change.
+    let head_before = git_run(&checkout, &["rev-parse", "HEAD"]);
+    let status_before = git_run(&checkout, &["status", "--porcelain"]);
+
+    // Submit a request with the given jobs against `testgen-branch` on
+    // `state_root` and return its request id. A testgen-only request is a
+    // background-class request under `submit`'s default background list
+    // (the config has no `background` key), so it emits no wake event and
+    // must be started by the scheduler; a `ci`-only or `ci`+`testgen`
+    // request is an agent check.
+    let submit_jobs = |state_root: &std::path::Path, jobs: Vec<String>| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Check,
+                r#ref: Some("testgen-branch".to_owned()),
+                patch: None,
+                jobs,
+                targets: vec![],
+                project: "qa-testgen".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Scenario A: `[qa] testgen_cmd` runs in the scratch worktree with the
+    // record's changed file appended as an extra argument, and exits 0.
+    // The testgen-only record ends `passed` with verdict `pass` and
+    // `testgen == {"status": "proposed", "artifact": <path>,
+    // "changed_files": ["src/x.rs"]}`, the scrubbed stdout saved at the
+    // artifact path, the checkout untouched, its slot cleared and the
+    // scratch worktree removed. A `ci`-only record in the same state root
+    // ends `passed` and carries no `testgen` field.
+    let state_root = root.join("state");
+    let cfg = testgen_job_config(&checkout, &state_root, r#"["sh", "testgen.sh"]"#);
+    let testgen_id = submit_jobs(&state_root, vec!["testgen".to_owned()]);
+    let ci_id = submit_jobs(&state_root, vec!["ci".to_owned()]);
+
+    // Start the queued records and run every started run to completion.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The testgen record ends passed with the stored proposed result.
+    // Read it as raw JSON: the runner's result fields are asserted against
+    // the on-disk contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{testgen_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the testgen record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+
+    let artifact_path = state_root
+        .join("state")
+        .join("qa")
+        .join(&testgen_id)
+        .join("proposed-tests.md");
+    assert_eq!(
+        record["testgen"],
+        json!({
+            "status": "proposed",
+            "artifact": artifact_path.display().to_string(),
+            "changed_files": ["src/x.rs"]
+        }),
+        "the `testgen` result differs: {record:?}"
+    );
+
+    // The scrubbed stdout is saved as the proposed tests at the artifact
+    // path.
+    assert!(
+        artifact_path.is_file(),
+        "the proposed tests artifact is missing: {}",
+        artifact_path.display()
+    );
+    let artifact = std::fs::read_to_string(&artifact_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", artifact_path.display()));
+    assert!(
+        artifact.contains(proposed),
+        "the artifact does not carry the proposed tests: {artifact:?}"
+    );
+
+    // The record's changed file was appended to the command as an extra
+    // argument.
+    let argv = std::fs::read_to_string(&argv_file)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", argv_file.display()));
+    assert_eq!(
+        argv.trim(),
+        "src/x.rs",
+        "the changed file was not appended as an extra argument: {argv:?}"
+    );
+
+    // The checkout is untouched: the proposals are artifacts only, never
+    // written into the checkout or committed.
+    assert_eq!(
+        git_run(&checkout, &["rev-parse", "HEAD"]),
+        head_before,
+        "the checkout's HEAD changed"
+    );
+    assert_eq!(
+        git_run(&checkout, &["status", "--porcelain"]),
+        status_before,
+        "the checkout's working tree changed"
+    );
+
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    let wt = cfg.worktrees_root().join(format!("qa-{testgen_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+
+    // The `ci`-only run's record carries no `testgen` field.
+    let ci_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_id}.json"));
+    let ci_record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ci_path).unwrap()).unwrap();
+    assert_eq!(
+        ci_record["state"],
+        json!("passed"),
+        "the `ci`-only record is not `passed`: {ci_record:?}"
+    );
+    assert!(
+        ci_record.get("testgen").is_none(),
+        "the `ci`-only record carries a `testgen` field: {ci_record:?}"
+    );
+
+    // Scenario B: a tool that cannot start stores `testgen ==
+    // {"status": "skipped", "reason": "missing tool: <program>"}`, and the
+    // run is not failed. A fresh state root, the same checkout, the same
+    // config shape.
+    let state_root_b = root.join("state-b");
+    let cfg_b = testgen_job_config(
+        &checkout,
+        &state_root_b,
+        r#"["fabricate-no-such-testgen-tool"]"#,
+    );
+    let testgen_b_id = submit_jobs(&state_root_b, vec!["testgen".to_owned()]);
+
+    schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
+    run_started(&cfg_b).unwrap();
+
+    let record_b_path = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{testgen_b_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_b_path).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("passed"),
+        "a tool that cannot start must not fail the run: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("pass"));
+    assert_eq!(
+        record_b["testgen"],
+        json!({
+            "status": "skipped",
+            "reason": "missing tool: fabricate-no-such-testgen-tool"
+        }),
+        "the `testgen` result differs: {record_b:?}"
+    );
+    // No artifacts directory.
+    let artifacts_b = state_root_b.join("state").join("qa").join(&testgen_b_id);
+    assert!(
+        !artifacts_b.exists(),
+        "a skipped testgen must not create an artifacts directory: {}",
+        artifacts_b.display()
+    );
+
+    // Scenario C: an empty `testgen_cmd` stores `testgen ==
+    // {"status": "skipped", "reason": "no testgen_cmd configured"}`, and
+    // the run is not failed. A fresh state root, the same checkout, the
+    // same config shape.
+    let state_root_c = root.join("state-c");
+    let cfg_c = testgen_job_config(&checkout, &state_root_c, "[]");
+    let testgen_c_id = submit_jobs(&state_root_c, vec!["testgen".to_owned()]);
+
+    schedule_qa(&state_root_c, &cfg_c.qa, 2).unwrap();
+    run_started(&cfg_c).unwrap();
+
+    let record_c_path = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{testgen_c_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_c_path).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("passed"),
+        "an empty testgen_cmd must not fail the run: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("pass"));
+    assert_eq!(
+        record_c["testgen"],
+        json!({
+            "status": "skipped",
+            "reason": "no testgen_cmd configured"
+        }),
+        "the `testgen` result differs: {record_c:?}"
+    );
+
+    // Scenario D: a non-zero exit stores `testgen == {"status": "skipped",
+    // "reason": <the scrubbed output>}`, and the run is not failed. A fresh
+    // state root, the same checkout, the same config shape.
+    let state_root_d = root.join("state-d");
+    let cfg_d = testgen_job_config(&checkout, &state_root_d, r#"["sh", "testgen_fail.sh"]"#);
+    let testgen_d_id = submit_jobs(&state_root_d, vec!["testgen".to_owned()]);
+
+    schedule_qa(&state_root_d, &cfg_d.qa, 2).unwrap();
+    run_started(&cfg_d).unwrap();
+
+    let record_d_path = state_root_d
+        .join("state")
+        .join("qa")
+        .join(format!("{testgen_d_id}.json"));
+    let record_d: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_d_path).unwrap()).unwrap();
+    assert_eq!(
+        record_d["state"],
+        json!("passed"),
+        "a non-zero testgen exit must not fail the run: {record_d:?}"
+    );
+    assert_eq!(record_d["verdict"], json!("pass"));
+    assert_eq!(
+        record_d["testgen"],
+        json!({
+            "status": "skipped",
+            "reason": format!("{fail_line}\n")
+        }),
+        "the `testgen` result differs: {record_d:?}"
+    );
+
+    // Scenario E: a `ci` + `testgen` record whose `ci` check passes ends
+    // `passed` with verdict `pass` (testgen never changes the verdict of a
+    // record with `ci`), yet still carries the `skipped` `testgen` result
+    // for the failing testgen command. A fresh state root, the same
+    // checkout, the same config shape.
+    let state_root_e = root.join("state-e");
+    let cfg_e = testgen_job_config(&checkout, &state_root_e, r#"["sh", "testgen_fail.sh"]"#);
+    let testgen_e_id = submit_jobs(&state_root_e, vec!["ci".to_owned(), "testgen".to_owned()]);
+
+    schedule_qa(&state_root_e, &cfg_e.qa, 2).unwrap();
+    run_started(&cfg_e).unwrap();
+
+    let record_e_path = state_root_e
+        .join("state")
+        .join("qa")
+        .join(format!("{testgen_e_id}.json"));
+    let record_e: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_e_path).unwrap()).unwrap();
+    assert_eq!(
+        record_e["state"],
+        json!("passed"),
+        "testgen must not change the verdict of a record with `ci`: {record_e:?}"
+    );
+    assert_eq!(record_e["verdict"], json!("pass"));
+    // The `ci` check ran and passed.
+    let checks_e = record_e["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_e:?}"));
+    assert_eq!(checks_e.len(), 1, "expected one check, got {checks_e:?}");
+    assert_eq!(checks_e[0]["name"], json!("test"));
+    assert_eq!(checks_e[0]["status"], json!("pass"));
+    // The failing testgen is stored as skipped.
+    assert_eq!(
+        record_e["testgen"],
+        json!({
+            "status": "skipped",
+            "reason": format!("{fail_line}\n")
+        }),
+        "the `testgen` result differs: {record_e:?}"
+    );
+}
+
 /// A factory config for the deps job test: the same shape as
 /// `runner_config` — the git `checkout`, `fuzz` as the only background
 /// job, one reserved land slot, `slots = 2`, and one `[[qa.checks]]`
@@ -2638,6 +2992,60 @@ command = ["sh", "run_test.sh"]
         state = state_root.display(),
         co = checkout.display(),
         cmd = fuzz_cmd,
+    ))
+    .unwrap()
+}
+
+/// A factory config for the testgen job test: the same shape as
+/// `fuzz_job_config` — the git `checkout`, `slots = 2`, one reserved land
+/// slot, one `[[qa.checks]]` entry running `sh run_test.sh` in the
+/// worktree, and the given `[qa] testgen_cmd` (a TOML array literal) and
+/// state root — but with no `background` key, so `testgen` keeps its
+/// default background class. The scenarios keep separate state roots
+/// beside one checkout.
+fn testgen_job_config(
+    checkout: &std::path::Path,
+    state_root: &std::path::Path,
+    testgen_cmd: &str,
+) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+reserve_land_slots = 1
+testgen_cmd = {cmd}
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+        cmd = testgen_cmd,
     ))
     .unwrap()
 }
