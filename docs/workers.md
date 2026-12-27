@@ -183,6 +183,18 @@ checks and ends `passed` with verdict `pass`; impact never changes the
 verdict of a run that also runs `ci`, and records whose jobs include
 neither job are unchanged.
 
+**Deps job (L10).** When a started record's `jobs` include `deps`,
+the runner runs `[qa] deps_cmd` in the scratch worktree under the
+deploy hook's watchdog process (stdin closed), and stores each
+non-empty line of its scrubbed output on the record as a `deps`
+finding with `status` `advisory` and the line as `reason`, in output
+order (an empty output stores an empty list). An empty `deps_cmd`, or
+a tool that cannot start, stores `deps: [{"status": "skipped",
+"reason": ...}]` and does not fail the run. A deps-only record (no
+`ci` job) runs no checks and ends `passed` with verdict `pass`; deps
+never changes the verdict of a run that also runs `ci`, and records
+whose jobs do not include `deps` are unchanged.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,

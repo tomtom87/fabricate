@@ -135,6 +135,23 @@ pub struct QaRecord {
     /// direct dependants; absent when the `impact` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<crate::code_graph::Impact>,
+    /// The deps job's findings (specs/qa-deps-job.md, GH-108): one
+    /// `advisory` finding per non-empty line of `[qa] deps_cmd`'s
+    /// scrubbed output, in output order, or one `skipped` finding when
+    /// the job did not run; absent when the `deps` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<Vec<QaDepsFinding>>,
+}
+
+/// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
+/// line of `[qa] deps_cmd`'s output, or the reason the job was skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaDepsFinding {
+    /// `"advisory"` or `"skipped"`.
+    pub status: String,
+    /// The advisory line, or the skip reason.
+    pub reason: String,
 }
 
 /// The result of one check that ran in a local CI run.
@@ -215,6 +232,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         checks: None,
         excerpt: None,
         impact: None,
+        deps: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -2173,15 +2191,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci` or `impact` run to completion. No-op when
-/// `cfg.repo` has no `checkout` or `<checkout>/.git` is missing
-/// (today's behaviour); otherwise a progress-bounded loop (no timers)
-/// that finds every record with `state = running`, no `shared_with`,
-/// and `"ci"` or `"impact"` in `jobs` (background jobs such as `fuzz`
-/// are later slices and are left running), runs each, then re-runs
-/// [`schedule_qa`] with the same lane-slot budget the qa stage uses so
-/// freed slots start waiting records, repeating until no runnable
-/// record is left.
+/// Run every started `ci`, `impact` or `deps` run to completion.
+/// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
+/// missing (today's behaviour); otherwise a progress-bounded loop (no
+/// timers) that finds every record with `state = running`, no
+/// `shared_with`, and `"ci"`, `"impact"` or `"deps"` in `jobs`
+/// (background jobs such as `fuzz` are later slices and are left
+/// running), runs each, then re-runs [`schedule_qa`] with the same
+/// lane-slot budget the qa stage uses so freed slots start waiting
+/// records, repeating until no runnable record is left.
 ///
 /// Per run: the record's `ref` is resolved in the checkout
 /// (`git rev-parse --verify "<ref>^{commit}"`; a record with no `ref`,
@@ -2232,7 +2250,10 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
             .filter(|r| {
                 r.state == QaState::Running
                     && r.shared_with.is_none()
-                    && r.request.jobs.iter().any(|j| j == "ci" || j == "impact")
+                    && r.request
+                        .jobs
+                        .iter()
+                        .any(|j| j == "ci" || j == "impact" || j == "deps")
             })
             .cloned()
             .collect();
@@ -2248,11 +2269,11 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
     }
 }
 
-/// Run one started `ci` or `impact` record to completion and store the
-/// result. The record always ends `passed` or `failed` with its `slot`
-/// cleared and one `qa.finished` emitted, so [`run_started`] always
-/// makes progress; only an unexpected I/O error writing a record
-/// returns `Err`.
+/// Run one started `ci`, `impact` or `deps` record to completion and
+/// store the result. The record always ends `passed` or `failed` with
+/// its `slot` cleared and one `qa.finished` emitted, so
+/// [`run_started`] always makes progress; only an unexpected I/O error
+/// writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -2343,6 +2364,45 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         crate::code_graph::impact(&scratch, &changed)
     });
 
+    // The deps job (specs/qa-deps-job.md, GH-108): `[qa] deps_cmd` in
+    // the scratch worktree, under the deploy hook's watchdog process.
+    // Each non-empty line of the scrubbed output is one `advisory`
+    // finding, in output order; an empty `deps_cmd` or a tool that
+    // cannot start stores one `skipped` finding. Deps never fails a
+    // run.
+    let deps = rec.request.jobs.iter().any(|j| j == "deps").then(|| {
+        if cfg.qa.deps_cmd.is_empty() {
+            return vec![QaDepsFinding {
+                status: "skipped".to_owned(),
+                reason: "`[qa] deps_cmd` is not configured".to_owned(),
+            }];
+        }
+        let output =
+            match crate::worker::run_watched(&cfg.qa.deps_cmd, &scratch, cfg.deploy.timeout_secs())
+            {
+                crate::worker::WatchedOutcome::CannotStart { reason } => {
+                    return vec![QaDepsFinding {
+                        status: "skipped".to_owned(),
+                        reason: format!("cannot start: {reason}"),
+                    }];
+                }
+                crate::worker::WatchedOutcome::Done { output, .. }
+                | crate::worker::WatchedOutcome::Failed { output, .. } => output,
+                crate::worker::WatchedOutcome::TimedOut { output } => {
+                    format!("{output}killed after the timeout")
+                }
+            };
+        crate::worker::scrub_secrets(cfg, &output)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|line| QaDepsFinding {
+                status: "advisory".to_owned(),
+                reason: line.to_owned(),
+            })
+            .collect()
+    });
+
     // Without a `ci` job the run stores no checks: it ends `passed`
     // with verdict `pass` and the impact, when computed.
     if !has_ci {
@@ -2357,6 +2417,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 checks: None,
                 excerpt: None,
                 impact,
+                deps,
             },
         );
     }
@@ -2429,6 +2490,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             checks: Some(results),
             excerpt: failing,
             impact,
+            deps,
         },
     )
 }
@@ -2544,6 +2606,7 @@ fn fail_run(
             checks: Some(Vec::new()),
             excerpt: Some(reason),
             impact: None,
+            deps: None,
         },
     )
 }
@@ -2564,6 +2627,8 @@ struct RunOutcome {
     /// The impact job's result; absent when the `impact` job did not
     /// run.
     impact: Option<crate::code_graph::Impact>,
+    /// The deps job's findings; absent when the `deps` job did not run.
+    deps: Option<Vec<QaDepsFinding>>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -2592,8 +2657,9 @@ fn finish_run(
     .to_owned();
     // The result, stored atomically: `state`, `verdict`, `commit`,
     // `checks` (absent without a `ci` job), `impact` (absent without the
-    // `impact` job), `excerpt` (absent on pass), and the slot cleared,
-    // so a finished record no longer occupies its slot.
+    // `impact` job), `deps` (absent without the `deps` job), `excerpt`
+    // (absent on pass), and the slot cleared, so a finished record no
+    // longer occupies its slot.
     let store = |record: &QaRecord| -> Result<(), String> {
         let mut done = record.clone();
         done.state = outcome.state;
@@ -2601,6 +2667,7 @@ fn finish_run(
         done.commit = outcome.commit.clone();
         done.checks = outcome.checks.clone();
         done.impact = outcome.impact.clone();
+        done.deps = outcome.deps.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
