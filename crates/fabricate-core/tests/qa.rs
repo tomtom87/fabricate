@@ -6,8 +6,8 @@ use fabricate_core::config::{Config, ConfigError};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{
-    propose_checks, propose_onboarding, submit, QaConfigMode, QaMode, QaRecord, QaRequest,
-    QaResultFormat, QaState,
+    probe_onboarding, propose_checks, propose_onboarding, submit, QaConfigMode, QaMode, QaRecord,
+    QaRequest, QaResultFormat, QaState,
 };
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
@@ -1765,4 +1765,361 @@ fn find_inbox_events(state_root: &std::path::Path, kind: &str) -> Vec<serde_json
         }
     }
     out
+}
+
+/// Repo onboarding probe (specs/repo-onboarding-probe.md, GH-102, L18b):
+/// a committed git fixture whose `[[qa.checks]]` carry a passing `sh`
+/// check, a failing check that prints an env/secret-bound line, a failing
+/// check with an ordinary error line, a check scoped to `path = "sub"`,
+/// and a check whose program does not exist. `probe_onboarding` checks
+/// the fixture's HEAD out into a detached scratch worktree, runs every
+/// check there (honouring each check's `path`, never stopping at the
+/// first failure), marks them `verified`, `unverified`, `failed`,
+/// `verified`, `unverified` in order, writes the Day-0 baseline
+/// atomically to `<state_root>/onboarding/baseline.json`, renders the
+/// Onboarding Report with each check's probe status and the Day-0
+/// baseline line, removes the scratch worktree, and leaves the fixture's
+/// HEAD, branch and working tree unchanged.
+#[test]
+fn onboarding_probe_marks_verified_and_unverified_and_writes_day0_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    // The git fixture lives in `repo/`; the state root lives beside it, so
+    // the probe's baseline and scratch worktree never land inside the
+    // fixture and the working-tree assertion stays clean.
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Five checks: one passes, one fails env/secret-bound, one fails with
+    // an ordinary error line, one is scoped to `sub/`, and one names a
+    // program that does not exist.
+    std::fs::write(root.join("ok.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    let env_line = "environment variable DEPLOY_TOKEN is not set";
+    std::fs::write(
+        root.join("needs_env.sh"),
+        format!("#!/bin/sh\necho '{env_line}'\nexit 1\n"),
+    )
+    .unwrap();
+    let error_line = "boom: the widget exploded";
+    std::fs::write(
+        root.join("broken.sh"),
+        format!("#!/bin/sh\necho '{error_line}'\nexit 1\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/sub_marker.txt"), "marker\n").unwrap();
+    std::fs::write(
+        root.join("sub/sub_ok.sh"),
+        "#!/bin/sh\ntest -f sub_marker.txt || exit 1\nexit 0\n",
+    )
+    .unwrap();
+
+    git_run(&root, &["init", "-q", "-b", "main"]);
+    git_run(&root, &["add", "."]);
+    git_run(&root, &["commit", "-q", "-m", "fixture"]);
+    let sha = git_run(&root, &["rev-parse", "HEAD"]);
+    let branch = git_run(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let status_before = git_run(&root, &["status", "--porcelain"]);
+
+    let state_root = dir.path().join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "onboarding-probe"
+state_root = "{state}"
+
+[[qa.checks]]
+name = "ok"
+command = ["sh", "ok.sh"]
+
+[[qa.checks]]
+name = "needs-env"
+command = ["sh", "needs_env.sh"]
+
+[[qa.checks]]
+name = "broken"
+command = ["sh", "broken.sh"]
+
+[[qa.checks]]
+name = "sub"
+command = ["sh", "sub_ok.sh"]
+path = "sub"
+
+[[qa.checks]]
+name = "missing-tool"
+command = ["fabricate-no-such-tool-xyz"]
+"#,
+        state = state_root.display(),
+    ))
+    .unwrap();
+    assert_eq!(
+        cfg.qa.checks.len(),
+        5,
+        "the fixture config carries five [[qa.checks]]"
+    );
+
+    let probe =
+        probe_onboarding(&cfg, &root).unwrap_or_else(|e| panic!("probe_onboarding failed: {e}"));
+
+    // The probed commit is the fixture's HEAD.
+    assert_eq!(
+        probe.commit, sha,
+        "the probe did not probe the fixture's HEAD"
+    );
+
+    // The checks, in proposal order, carry verified, unverified, failed,
+    // verified, unverified — the env/secret-bound failure is
+    // `unverified`, the ordinary failure is `failed`, the `sub`-scoped
+    // check passes, and the missing program is `unverified` (the
+    // environment lacks it), with no exit code.
+    assert_eq!(probe.checks.len(), 5, "one probe entry per check");
+    let names: Vec<&str> = probe.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["ok", "needs-env", "broken", "sub", "missing-tool"]
+    );
+    let statuses: Vec<&str> = probe.checks.iter().map(|c| c.status.as_str()).collect();
+    assert_eq!(
+        statuses,
+        vec!["verified", "unverified", "failed", "verified", "unverified"],
+        "the probe statuses are not in proposal order: {statuses:?}"
+    );
+
+    // Exit codes: the passing checks exited 0, the failing ones exited 1,
+    // and the missing program never started.
+    assert_eq!(probe.checks[0].exit_code, Some(0));
+    assert_eq!(probe.checks[1].exit_code, Some(1));
+    assert_eq!(probe.checks[2].exit_code, Some(1));
+    assert_eq!(probe.checks[3].exit_code, Some(0));
+    assert_eq!(
+        probe.checks[4].exit_code, None,
+        "the missing program has no exit code"
+    );
+
+    // The `unverified` checks carry the matched env/secret reason; the
+    // others carry none.
+    let unverified = &probe.checks[1];
+    let reason = unverified
+        .reason
+        .as_deref()
+        .unwrap_or_else(|| panic!("the unverified check carries no reason: {unverified:?}"));
+    assert!(!reason.is_empty(), "the unverified reason is blank");
+    let missing = &probe.checks[4];
+    let missing_reason = missing
+        .reason
+        .as_deref()
+        .unwrap_or_else(|| panic!("the missing-program check carries no reason: {missing:?}"));
+    assert!(
+        !missing_reason.is_empty(),
+        "the missing-program reason is blank"
+    );
+    for (i, c) in probe.checks.iter().enumerate() {
+        if i == 1 || i == 4 {
+            continue;
+        }
+        assert!(
+            c.reason.is_none(),
+            "check `{}` (status `{}`) carries a reason: {:?}",
+            c.name,
+            c.status,
+            c.reason
+        );
+    }
+
+    // The excerpts carry the checks' own output lines.
+    assert!(
+        probe.checks[1].excerpt.contains(env_line),
+        "the unverified check's excerpt does not carry the env line: {:?}",
+        probe.checks[1].excerpt
+    );
+    assert!(
+        probe.checks[2].excerpt.contains(error_line),
+        "the failed check's excerpt does not carry the error line: {:?}",
+        probe.checks[2].excerpt
+    );
+
+    // The `sub` check honoured its `path`.
+    assert_eq!(
+        probe.checks[3].path.as_deref(),
+        Some("sub"),
+        "the `sub` check did not keep its path"
+    );
+
+    // The report carries each check's probe status in place of
+    // `not probed`, and names the Day-0 baseline after the
+    // proposed-checks table.
+    for needle in ["verified", "unverified", "failed"] {
+        assert!(
+            probe.report.contains(needle),
+            "the report does not carry `{needle}`:\n{}",
+            probe.report
+        );
+    }
+    assert!(
+        !probe.report.contains("not probed"),
+        "the report still says `not probed`:\n{}",
+        probe.report
+    );
+    let baseline_path = state_root.join("onboarding").join("baseline.json");
+    assert!(
+        probe
+            .report
+            .contains(&format!("Day-0 baseline: {}", baseline_path.display())),
+        "the report does not name the Day-0 baseline:\n{}",
+        probe.report
+    );
+
+    // The L18a proposal report still says `not probed` and carries no
+    // Day-0 baseline line.
+    let proposal = propose_onboarding(&root, &cfg);
+    assert!(
+        proposal.report.contains("not probed"),
+        "the proposal report lost `not probed`:\n{}",
+        proposal.report
+    );
+    assert!(
+        !proposal.report.contains("Day-0 baseline:"),
+        "the proposal report gained the Day-0 baseline line:\n{}",
+        proposal.report
+    );
+
+    // The Day-0 baseline exists at the contract path.
+    assert!(
+        baseline_path.is_file(),
+        "the Day-0 baseline is missing: {}",
+        baseline_path.display()
+    );
+    let baseline: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_path).unwrap())
+            .unwrap_or_else(|e| panic!("the Day-0 baseline is not JSON: {e}"));
+
+    // The baseline holds the probed commit and the recommended profile.
+    assert_eq!(
+        baseline["commit"],
+        json!(sha),
+        "the baseline commit differs"
+    );
+    assert!(
+        baseline["profile"].is_string(),
+        "the baseline carries no profile: {baseline:?}"
+    );
+    assert_eq!(
+        baseline["profile"],
+        json!(proposal.profile),
+        "the baseline profile differs from the proposal profile"
+    );
+
+    // One entry per check, in order, with name, path, command, status,
+    // exit_code and the scrubbed excerpt.
+    let entries = baseline["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the baseline has no `checks` array: {baseline:?}"));
+    assert_eq!(
+        entries.len(),
+        5,
+        "the baseline has one entry per check: {baseline:?}"
+    );
+    for (i, entry) in entries.iter().enumerate() {
+        let check = &probe.checks[i];
+        assert_eq!(
+            entry["name"],
+            json!(check.name),
+            "baseline entry {i} name differs"
+        );
+        assert_eq!(
+            entry["command"],
+            json!(check.command),
+            "baseline entry {i} command differs"
+        );
+        assert_eq!(
+            entry["status"],
+            json!(check.status),
+            "baseline entry {i} status differs"
+        );
+        assert_eq!(
+            entry["exit_code"],
+            json!(check.exit_code),
+            "baseline entry {i} exit_code differs"
+        );
+        let expected_path: serde_json::Value = match check.path.as_deref() {
+            Some(p) => json!(p),
+            None => json!(null),
+        };
+        assert_eq!(
+            entry["path"], expected_path,
+            "baseline entry {i} path differs"
+        );
+        assert_eq!(
+            entry["excerpt"],
+            json!(check.excerpt),
+            "baseline entry {i} excerpt differs"
+        );
+    }
+    // The failed check's baseline excerpt carries the ordinary error line.
+    assert!(
+        entries[2]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(error_line),
+        "the baseline excerpt for `broken` does not carry the error line: {:?}",
+        entries[2]["excerpt"]
+    );
+
+    // The scratch worktree is gone.
+    let scratch = cfg.worktrees_root().join("onboard-probe");
+    assert!(
+        !scratch.exists(),
+        "the scratch worktree was not removed: {}",
+        scratch.display()
+    );
+
+    // The fixture's HEAD, branch and working tree are unchanged.
+    assert_eq!(
+        git_run(&root, &["rev-parse", "HEAD"]),
+        sha,
+        "the fixture's HEAD changed"
+    );
+    assert_eq!(
+        git_run(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch,
+        "the fixture's branch changed"
+    );
+    assert_eq!(
+        git_run(&root, &["status", "--porcelain"]),
+        status_before,
+        "the fixture's working tree changed"
+    );
+}
+
+/// Repo onboarding probe (specs/repo-onboarding-probe.md, GH-102, L18b):
+/// a directory that is not a git repository — `probe_onboarding` returns
+/// an `Err` naming the reason and writes no Day-0 baseline.
+#[test]
+fn onboarding_probe_non_git_repo_returns_err_and_writes_no_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("README.md"), "# not a git repo\n").unwrap();
+
+    let state_root = dir.path().join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "onboarding-probe"
+state_root = "{state}"
+"#,
+        state = state_root.display(),
+    ))
+    .unwrap();
+
+    let err = probe_onboarding(&cfg, &root)
+        .err()
+        .unwrap_or_else(|| panic!("probe_onboarding succeeded on a non-git repo"));
+    assert!(!err.is_empty(), "the probe error is blank");
+
+    let baseline_path = state_root.join("onboarding").join("baseline.json");
+    assert!(
+        !baseline_path.exists(),
+        "the probe wrote a Day-0 baseline on a non-git repo: {}",
+        baseline_path.display()
+    );
 }
