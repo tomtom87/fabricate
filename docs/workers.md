@@ -202,6 +202,36 @@ run. A deps-only record (no `ci` job) runs no checks and ends
 run that also runs `ci`, and records whose jobs do not include
 `deps` are unchanged.
 
+**Fuzz job (L11).** When a started record's `jobs` include `fuzz`,
+the runner runs `[qa] fuzz_cmd` in the scratch worktree, reusing the
+check runner (the deploy hook's watchdog process, stdin closed,
+output scrubbed of every secret), with every `{fuzz_runs}`
+placeholder replaced by `[qa] fuzz_runs` (default 2000; run-count
+bounded, never a timer; when no argument contains the placeholder,
+the decimal run count is appended as one extra final argument). On a
+crash (a non-zero exit or a kill) the crash input (the contents of
+the file `crash-input` in the scratch worktree root when that file
+exists, otherwise the scrubbed combined stdout+stderr of the
+fuzzer) and a `repro-test.md` repro test (a markdown artifact naming
+the request id, the commit SHA, the argv that ran space-joined, the
+crash input path, and the scrubbed fuzzer output tail) are saved
+under `<state_root>/state/qa/<request_id>/`, and the repro test path
+is recorded in the record's `repro_tests`; the record carries
+`fuzz: {"status": "crash", "runs": <fuzz_runs>, "crash_input":
+<crash input path>}`. A passing fuzzer (exit 0) stores
+`fuzz: {"status": "pass", "runs": <fuzz_runs>}`; an empty
+`fuzz_cmd` stores `fuzz: {"status": "skipped", "reason": "no
+fuzz_cmd configured"}`, a tool that cannot start stores
+`fuzz: {"status": "skipped", "reason": "missing tool:
+<program>"}` (the program is `fuzz_cmd[0]`), and an I/O error
+writing an artifact stores `fuzz: {"status": "skipped", "reason":
+"cannot write artifact: <error>"}` (no `repro_tests`); none of
+these fails the run. A fuzz crash fails a record without a `ci` job
+(an excerpt `fuzz crash: <crash input path>`) and never changes the
+verdict of a record with `ci`, where the checks decide and the fuzz
+result is only stored; records whose jobs do not include `fuzz` are
+unchanged.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,

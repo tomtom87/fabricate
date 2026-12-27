@@ -251,6 +251,8 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         excerpt: None,
         impact: None,
         deps: None,
+        fuzz: None,
+        repro_tests: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -2076,6 +2078,461 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
     );
 }
 
+/// Fuzz job (specs/qa-fuzz-job.md, GH-111): a `mode=check` record whose
+/// jobs include `fuzz` is run by the qa runner: `[qa] fuzz_cmd` runs in
+/// the scratch worktree with every `{fuzz_runs}` placeholder replaced by
+/// `[qa] fuzz_runs` (and, when no argument contains the placeholder, the
+/// decimal run count is appended as one extra final argument). On a
+/// crash (a non-zero exit) the crash input (the contents of the file
+/// `crash-input` the fuzzer wrote into the scratch worktree root) and a
+/// `repro-test.md` repro test are saved under
+/// `<state_root>/state/qa/<request_id>/`, and the repro test path is
+/// recorded in the record's `repro_tests`; a record without a `ci` job
+/// ends `failed` with verdict `fail` and an excerpt
+/// `fuzz crash: <crash input path>`. A passing fuzzer (exit 0) ends the
+/// record `passed` with verdict `pass` and `fuzz == {"status": "pass",
+/// "runs": <fuzz_runs>}`. A fuzz crash never changes the verdict of a
+/// record with a `ci` job: the checks decide, and the crash is only
+/// stored. A tool that cannot start stores `fuzz == {"status":
+/// "skipped", "reason": "missing tool: <program>"}`, and an empty
+/// `fuzz_cmd` stores `{"status": "skipped", "reason": "no fuzz_cmd
+/// configured"}` — neither fails the run nor writes an artifacts
+/// directory. A `ci`-only run's record carries no `fuzz` field and no
+/// `repro_tests` field.
+#[test]
+fn fuzz_job_saves_crash_input_and_repro_test_and_skips_missing_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding the fake fuzzer that crashes (writes the
+    // `crash-input` file into the scratch worktree root, prints one panic
+    // line, records the run-count argument it received at an absolute
+    // path under the temp root outside the checkout, and exits 1), the
+    // fake fuzzer that passes (exits 0), and the passing check script the
+    // config's check runs.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    let panic_line = "fuzz target panicked: crashed on bad input";
+    let runs_file = root.join("fuzz-runs.txt");
+    std::fs::write(
+        checkout.join("fuzz_target.sh"),
+        format!(
+            "#!/bin/sh\nprintf 'bad-input-42' > crash-input\necho '{panic_line}'\necho \"$1\" > '{runs}'\nexit 1\n",
+            runs = runs_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("fuzz_pass.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "fuzz-branch"]);
+
+    // Submit a request with the given jobs against `fuzz-branch` on
+    // `state_root` and return its request id. A fuzz-only request is a
+    // background-class request under `submit`'s default background list
+    // (the config has no `background` key), so it emits no wake event and
+    // must be started by the scheduler; a `ci`-only or `ci`+`fuzz`
+    // request is an agent check.
+    let submit_jobs = |state_root: &std::path::Path, jobs: Vec<String>| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Check,
+                r#ref: Some("fuzz-branch".to_owned()),
+                patch: None,
+                jobs,
+                targets: vec![],
+                project: "qa-fuzz".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Scenario A: `[qa] fuzz_cmd` runs with the `{fuzz_runs}` placeholder
+    // replaced by `[qa] fuzz_runs` (7), and the fuzzer crashes (a
+    // non-zero exit). The fuzz-only record ends `failed` with verdict
+    // `fail`, the crash `fuzz` result, the `repro_tests`, the saved crash
+    // input (the fuzzer's `crash-input` contents) and the `repro-test.md`
+    // repro test, and an excerpt naming the crash input. A `ci`-only
+    // record in the same state root ends `passed` and carries no `fuzz`
+    // field and no `repro_tests` field.
+    let state_root = root.join("state");
+    let cfg = fuzz_job_config(
+        &checkout,
+        &state_root,
+        r#"["sh", "fuzz_target.sh", "{fuzz_runs}"]"#,
+    );
+    let fuzz_id = submit_jobs(&state_root, vec!["fuzz".to_owned()]);
+    let ci_id = submit_jobs(&state_root, vec!["ci".to_owned()]);
+
+    // Start the queued records and run every started run to completion.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The fuzz record ends failed with the stored crash result. Read it
+    // as raw JSON: the runner's result fields are asserted against the
+    // on-disk contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the fuzz record is not `failed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("fail"));
+
+    let artifacts_dir = state_root.join("state").join("qa").join(&fuzz_id);
+    let crash_input_path = artifacts_dir.join("crash-input");
+    let repro_test_path = artifacts_dir.join("repro-test.md");
+
+    assert_eq!(
+        record["fuzz"],
+        json!({
+            "status": "crash",
+            "runs": 7,
+            "crash_input": crash_input_path.display().to_string()
+        }),
+        "the `fuzz` result differs: {record:?}"
+    );
+    assert_eq!(
+        record["repro_tests"],
+        json!([repro_test_path.display().to_string()]),
+        "the `repro_tests` differ: {record:?}"
+    );
+    assert_eq!(
+        record["excerpt"],
+        json!(format!("fuzz crash: {}", crash_input_path.display())),
+        "the excerpt does not name the crash input: {record:?}"
+    );
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    let wt = cfg.worktrees_root().join(format!("qa-{fuzz_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+
+    // The crash input is saved with the fuzzer's `crash-input` contents.
+    let saved = std::fs::read_to_string(&crash_input_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", crash_input_path.display()));
+    assert!(
+        saved.contains("bad-input-42"),
+        "the saved crash input does not carry the fuzzer's contents: {saved:?}"
+    );
+
+    // The fuzzer's recorded run-count argument is `[qa] fuzz_runs`.
+    let runs_arg = std::fs::read_to_string(&runs_file)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", runs_file.display()));
+    assert_eq!(
+        runs_arg.trim(),
+        "7",
+        "the fuzzer's run-count argument is not `[qa] fuzz_runs`: {runs_arg:?}"
+    );
+
+    // The repro test is a markdown artifact naming the request id, the
+    // commit SHA, the argv that ran (space-joined), the crash input path,
+    // and the scrubbed fuzzer output tail.
+    let repro = std::fs::read_to_string(&repro_test_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", repro_test_path.display()));
+    assert!(
+        repro.contains(&fuzz_id),
+        "the repro test does not name the request id: {repro}"
+    );
+    let commit_sha = record["commit"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the record carries no commit: {record:?}"));
+    assert!(
+        repro.contains(commit_sha),
+        "the repro test does not name the commit SHA: {repro}"
+    );
+    assert!(
+        repro.contains("sh fuzz_target.sh 7"),
+        "the repro test does not carry the argv that ran: {repro}"
+    );
+    assert!(
+        repro.contains(&crash_input_path.display().to_string()),
+        "the repro test does not name the crash input path: {repro}"
+    );
+    assert!(
+        repro.contains(panic_line),
+        "the repro test does not carry the scrubbed fuzzer output tail: {repro}"
+    );
+
+    // The `ci`-only run's record carries no `fuzz` field and no
+    // `repro_tests` field.
+    let ci_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_id}.json"));
+    let ci_record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ci_path).unwrap()).unwrap();
+    assert_eq!(ci_record["state"], json!("passed"), "{ci_record:?}");
+    assert!(
+        ci_record.get("fuzz").is_none(),
+        "the `ci`-only record carries a `fuzz` field: {ci_record:?}"
+    );
+    assert!(
+        ci_record.get("repro_tests").is_none(),
+        "the `ci`-only record carries a `repro_tests` field: {ci_record:?}"
+    );
+
+    // Scenario B: a fuzzer that exits 0 ends the record `passed` with
+    // verdict `pass` and `fuzz == {"status": "pass", "runs": 7}`, and no
+    // `repro_tests`. A fresh state root beside the first, the same
+    // checkout, the same config shape.
+    let state_root_b = root.join("state-b");
+    let cfg_b = fuzz_job_config(
+        &checkout,
+        &state_root_b,
+        r#"["sh", "fuzz_pass.sh", "{fuzz_runs}"]"#,
+    );
+    let fuzz_b_id = submit_jobs(&state_root_b, vec!["fuzz".to_owned()]);
+
+    schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
+    run_started(&cfg_b).unwrap();
+
+    let record_b_path = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_b_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_b_path).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("passed"),
+        "a passing fuzzer must end the record `passed`: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("pass"));
+    assert_eq!(
+        record_b["fuzz"],
+        json!({ "status": "pass", "runs": 7 }),
+        "the `fuzz` result differs: {record_b:?}"
+    );
+    assert!(
+        record_b.get("repro_tests").is_none(),
+        "a passing fuzzer carries no `repro_tests`: {record_b:?}"
+    );
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record_b["slot"].is_null(),
+        "the slot is not cleared: {record_b:?}"
+    );
+    let wt_b = cfg_b.worktrees_root().join(format!("qa-{fuzz_b_id}"));
+    assert!(
+        !wt_b.exists(),
+        "the scratch worktree was not removed: {}",
+        wt_b.display()
+    );
+
+    // Scenario C: no argument contains the `{fuzz_runs}` placeholder, so
+    // the decimal run count is appended as one extra final argument. The
+    // fuzzer's recorded run-count argument is still `[qa] fuzz_runs`, and
+    // the crash is recorded as in scenario A. A fresh state root, the same
+    // checkout, the same config shape.
+    let state_root_c = root.join("state-c");
+    let cfg_c = fuzz_job_config(&checkout, &state_root_c, r#"["sh", "fuzz_target.sh"]"#);
+    let fuzz_c_id = submit_jobs(&state_root_c, vec!["fuzz".to_owned()]);
+
+    schedule_qa(&state_root_c, &cfg_c.qa, 2).unwrap();
+    run_started(&cfg_c).unwrap();
+
+    let record_c_path = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_c_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_c_path).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("failed"),
+        "the fuzz record is not `failed`: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("fail"));
+    let crash_input_c = state_root_c
+        .join("state")
+        .join("qa")
+        .join(&fuzz_c_id)
+        .join("crash-input");
+    assert_eq!(
+        record_c["fuzz"],
+        json!({
+            "status": "crash",
+            "runs": 7,
+            "crash_input": crash_input_c.display().to_string()
+        }),
+        "the `fuzz` result differs: {record_c:?}"
+    );
+    // The fuzzer's recorded run-count argument is the appended
+    // `[qa] fuzz_runs`.
+    let runs_arg_c = std::fs::read_to_string(&runs_file)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", runs_file.display()));
+    assert_eq!(
+        runs_arg_c.trim(),
+        "7",
+        "the fuzzer's run-count argument is not the appended `[qa] fuzz_runs`: {runs_arg_c:?}"
+    );
+
+    // Scenario D: a `ci` + `fuzz` record whose `ci` check passes ends
+    // `passed` with verdict `pass` and its `checks` (a fuzz crash never
+    // changes the verdict of a record with `ci`), yet still carries the
+    // crash `fuzz` result, the `repro_tests`, and the saved artifacts. A
+    // fresh state root, the same checkout, the same config shape.
+    let state_root_d = root.join("state-d");
+    let cfg_d = fuzz_job_config(
+        &checkout,
+        &state_root_d,
+        r#"["sh", "fuzz_target.sh", "{fuzz_runs}"]"#,
+    );
+    let fuzz_d_id = submit_jobs(&state_root_d, vec!["ci".to_owned(), "fuzz".to_owned()]);
+
+    schedule_qa(&state_root_d, &cfg_d.qa, 2).unwrap();
+    run_started(&cfg_d).unwrap();
+
+    let record_d_path = state_root_d
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_d_id}.json"));
+    let record_d: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_d_path).unwrap()).unwrap();
+    assert_eq!(
+        record_d["state"],
+        json!("passed"),
+        "a fuzz crash must not change the verdict of a record with `ci`: {record_d:?}"
+    );
+    assert_eq!(record_d["verdict"], json!("pass"));
+    // The `ci` check ran and passed.
+    let checks_d = record_d["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_d:?}"));
+    assert_eq!(checks_d.len(), 1, "expected one check, got {checks_d:?}");
+    assert_eq!(checks_d[0]["name"], json!("test"));
+    assert_eq!(checks_d[0]["status"], json!("pass"));
+    // The crash `fuzz` result, the `repro_tests`, and the saved artifacts.
+    let crash_input_d = state_root_d
+        .join("state")
+        .join("qa")
+        .join(&fuzz_d_id)
+        .join("crash-input");
+    let repro_test_d = state_root_d
+        .join("state")
+        .join("qa")
+        .join(&fuzz_d_id)
+        .join("repro-test.md");
+    assert_eq!(
+        record_d["fuzz"],
+        json!({
+            "status": "crash",
+            "runs": 7,
+            "crash_input": crash_input_d.display().to_string()
+        }),
+        "the `fuzz` result differs: {record_d:?}"
+    );
+    assert_eq!(
+        record_d["repro_tests"],
+        json!([repro_test_d.display().to_string()]),
+        "the `repro_tests` differ: {record_d:?}"
+    );
+    assert!(
+        crash_input_d.is_file(),
+        "the crash input was not saved: {}",
+        crash_input_d.display()
+    );
+    assert!(
+        repro_test_d.is_file(),
+        "the repro test was not saved: {}",
+        repro_test_d.display()
+    );
+
+    // Scenario E: a tool that cannot start stores `fuzz ==
+    // {"status": "skipped", "reason": "missing tool: <program>"}`, and the
+    // run is not failed. A fresh state root, the same checkout, the same
+    // config shape.
+    let state_root_e = root.join("state-e");
+    let cfg_e = fuzz_job_config(
+        &checkout,
+        &state_root_e,
+        r#"["fabricate-no-such-fuzz-tool"]"#,
+    );
+    let fuzz_e_id = submit_jobs(&state_root_e, vec!["fuzz".to_owned()]);
+
+    schedule_qa(&state_root_e, &cfg_e.qa, 2).unwrap();
+    run_started(&cfg_e).unwrap();
+
+    let record_e_path = state_root_e
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_e_id}.json"));
+    let record_e: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_e_path).unwrap()).unwrap();
+    assert_eq!(
+        record_e["state"],
+        json!("passed"),
+        "a tool that cannot start must not fail the run: {record_e:?}"
+    );
+    assert_eq!(record_e["verdict"], json!("pass"));
+    assert_eq!(
+        record_e["fuzz"],
+        json!({
+            "status": "skipped",
+            "reason": "missing tool: fabricate-no-such-fuzz-tool"
+        }),
+        "the `fuzz` result differs: {record_e:?}"
+    );
+    assert!(
+        record_e.get("repro_tests").is_none(),
+        "a skipped fuzz carries no `repro_tests`: {record_e:?}"
+    );
+    // No artifacts directory.
+    let artifacts_e = state_root_e.join("state").join("qa").join(&fuzz_e_id);
+    assert!(
+        !artifacts_e.exists(),
+        "a skipped fuzz must not create an artifacts directory: {}",
+        artifacts_e.display()
+    );
+
+    // Scenario F: an empty `fuzz_cmd` stores `fuzz ==
+    // {"status": "skipped", "reason": "no fuzz_cmd configured"}`, and the
+    // run is not failed. A fresh state root, the same checkout, the same
+    // config shape.
+    let state_root_f = root.join("state-f");
+    let cfg_f = fuzz_job_config(&checkout, &state_root_f, "[]");
+    let fuzz_f_id = submit_jobs(&state_root_f, vec!["fuzz".to_owned()]);
+
+    schedule_qa(&state_root_f, &cfg_f.qa, 2).unwrap();
+    run_started(&cfg_f).unwrap();
+
+    let record_f_path = state_root_f
+        .join("state")
+        .join("qa")
+        .join(format!("{fuzz_f_id}.json"));
+    let record_f: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_f_path).unwrap()).unwrap();
+    assert_eq!(
+        record_f["state"],
+        json!("passed"),
+        "an empty fuzz_cmd must not fail the run: {record_f:?}"
+    );
+    assert_eq!(record_f["verdict"], json!("pass"));
+    assert_eq!(
+        record_f["fuzz"],
+        json!({
+            "status": "skipped",
+            "reason": "no fuzz_cmd configured"
+        }),
+        "the `fuzz` result differs: {record_f:?}"
+    );
+}
+
 /// A factory config for the deps job test: the same shape as
 /// `runner_config` — the git `checkout`, `fuzz` as the only background
 /// job, one reserved land slot, `slots = 2`, and one `[[qa.checks]]`
@@ -2126,6 +2583,61 @@ command = ["sh", "run_test.sh"]
         state = state_root.display(),
         co = checkout.display(),
         cmd = deps_cmd,
+    ))
+    .unwrap()
+}
+
+/// A factory config for the fuzz job test: the same shape as
+/// `deps_job_config` — the git `checkout`, `slots = 2`, one reserved land
+/// slot, `[qa] fuzz_runs = 7`, one `[[qa.checks]]` entry running
+/// `sh run_test.sh` in the worktree, and the given `[qa] fuzz_cmd` (a
+/// TOML array literal) and state root — but with no `background` key, so
+/// `fuzz` keeps its default background class. The scenarios keep separate
+/// state roots beside one checkout.
+fn fuzz_job_config(
+    checkout: &std::path::Path,
+    state_root: &std::path::Path,
+    fuzz_cmd: &str,
+) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+reserve_land_slots = 1
+fuzz_runs = 7
+fuzz_cmd = {cmd}
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+        cmd = fuzz_cmd,
     ))
     .unwrap()
 }

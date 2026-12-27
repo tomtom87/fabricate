@@ -143,6 +143,18 @@ pub struct QaRecord {
     /// the `deps` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<Vec<QaDepsFinding>>,
+    /// The fuzz job's result (specs/qa-fuzz-job.md, GH-111): the
+    /// fuzzer's outcome — `pass` (with the `[qa] fuzz_runs` count),
+    /// `crash` (with the count and the saved crash input path) or
+    /// `skipped` (with the reason); absent when the `fuzz` job did not
+    /// run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzz: Option<QaFuzzResult>,
+    /// The repro test paths saved for a fuzz crash (one
+    /// `repro-test.md` under `<state_root>/state/qa/<request_id>/`);
+    /// absent when the `fuzz` job did not run or did not crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_tests: Option<Vec<String>>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
@@ -163,6 +175,28 @@ pub struct QaDepsFinding {
     /// `finding` findings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// The result of the fuzz job (specs/qa-fuzz-job.md, GH-111): the
+/// fuzzer's outcome, the `[qa] fuzz_runs` count it ran with, the skip
+/// reason, and the saved crash input path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaFuzzResult {
+    /// `"pass"`, `"crash"` or `"skipped"`.
+    pub status: String,
+    /// The `[qa] fuzz_runs` count; present on `pass` and `crash`,
+    /// absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<u32>,
+    /// The skip reason, when `status` is `"skipped"`; absent on `pass`
+    /// and `crash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The saved crash input path, when `status` is `"crash"`; absent
+    /// on `pass` and `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_input: Option<String>,
 }
 
 /// The result of one check that ran in a local CI run.
@@ -244,6 +278,8 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         excerpt: None,
         impact: None,
         deps: None,
+        fuzz: None,
+        repro_tests: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -841,6 +877,13 @@ pub struct QaConfig {
     /// `["cargo", "deny", "check"]`).
     #[serde(default)]
     pub deps_cmd: Vec<String>,
+    /// The fuzz command a QA run runs (for example
+    /// `["cargo", "fuzz", "run"]`); its `{fuzz_runs}` placeholders are
+    /// replaced by `[qa] fuzz_runs` (and, when no argument contains the
+    /// placeholder, the decimal run count is appended as one extra
+    /// final argument).
+    #[serde(default)]
+    pub fuzz_cmd: Vec<String>,
     /// The code grinder (the `grinder` job).
     #[serde(default)]
     pub grinder: QaGrinderConfig,
@@ -2202,15 +2245,16 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci`, `impact` or `deps` run to completion.
+/// Run every started `ci`, `impact`, `deps` or `fuzz` run to
+/// completion.
 /// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
 /// missing (today's behaviour); otherwise a progress-bounded loop (no
 /// timers) that finds every record with `state = running`, no
-/// `shared_with`, and `"ci"`, `"impact"` or `"deps"` in `jobs`
-/// (background jobs such as `fuzz` are later slices and are left
-/// running), runs each, then re-runs [`schedule_qa`] with the same
-/// lane-slot budget the qa stage uses so freed slots start waiting
-/// records, repeating until no runnable record is left.
+/// `shared_with`, and `"ci"`, `"impact"`, `"deps"` or `"fuzz"` in
+/// `jobs` (the remaining background jobs are later slices and are
+/// left running), runs each, then re-runs [`schedule_qa`] with the
+/// same lane-slot budget the qa stage uses so freed slots start
+/// waiting records, repeating until no runnable record is left.
 ///
 /// Per run: the record's `ref` is resolved in the checkout
 /// (`git rev-parse --verify "<ref>^{commit}"`; a record with no `ref`,
@@ -2264,7 +2308,7 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
                     && r.request
                         .jobs
                         .iter()
-                        .any(|j| j == "ci" || j == "impact" || j == "deps")
+                        .any(|j| j == "ci" || j == "impact" || j == "deps" || j == "fuzz")
             })
             .cloned()
             .collect();
@@ -2329,9 +2373,154 @@ fn rustsec_id_in(line: &str) -> bool {
     })
 }
 
-/// Run one started `ci`, `impact` or `deps` record to completion and
-/// store the result. The record always ends `passed` or `failed` with
-/// its `slot` cleared and one `qa.finished` emitted, so
+/// Run the fuzz job (specs/qa-fuzz-job.md, GH-111): `[qa] fuzz_cmd` in
+/// `scratch` with every `{fuzz_runs}` placeholder replaced by the
+/// decimal `[qa] fuzz_runs` (and, when no argument contains the
+/// placeholder, the decimal run count appended as one extra final
+/// argument), through the check runner so the command runs under the
+/// deploy hook's watchdog process and its output is scrubbed of every
+/// secret. An empty `fuzz_cmd` stores a `skipped` result with reason
+/// `no fuzz_cmd configured`; a tool that cannot start stores `skipped`
+/// with reason `missing tool: <fuzz_cmd[0]>`; a command that did not
+/// run for any other reason stores `skipped` with the runner's reason.
+/// Exit 0 stores `{"status": "pass", "runs": <fuzz_runs>}`. Any other
+/// outcome (a non-zero exit or a kill) is a crash: the crash input —
+/// the contents of the file `crash-input` in the scratch worktree root
+/// when that file exists, otherwise the scrubbed combined stdout+stderr
+/// of the fuzzer — is saved to
+/// `<state_root>/state/qa/<request_id>/crash-input`, and the repro test
+/// `repro-test.md` (the request id, the commit SHA, the argv that ran
+/// space-joined, the crash input path, and the scrubbed fuzzer output
+/// tail) is saved beside it, with the repro test path returned for the
+/// record's `repro_tests`. An I/O error writing an artifact stores
+/// `skipped` with reason `cannot write artifact: <error>` instead (no
+/// repro tests), so the run always finishes.
+fn run_fuzz_job(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    rec: &QaRecord,
+    sha: &str,
+) -> (QaFuzzResult, Option<Vec<String>>) {
+    let runs = cfg.qa.fuzz_runs();
+    if cfg.qa.fuzz_cmd.is_empty() {
+        return (
+            QaFuzzResult {
+                status: "skipped".to_owned(),
+                runs: None,
+                reason: Some("no fuzz_cmd configured".to_owned()),
+                crash_input: None,
+            },
+            None,
+        );
+    }
+    // The command: every `{fuzz_runs}` placeholder replaced by the
+    // decimal run count; when no argument carries the placeholder, the
+    // decimal run count is appended as one extra final argument.
+    let runs_arg = runs.to_string();
+    let mut cmd: Vec<String> = cfg
+        .qa
+        .fuzz_cmd
+        .iter()
+        .map(|arg| arg.replace("{fuzz_runs}", &runs_arg))
+        .collect();
+    if !cfg
+        .qa
+        .fuzz_cmd
+        .iter()
+        .any(|arg| arg.contains("{fuzz_runs}"))
+    {
+        cmd.push(runs_arg);
+    }
+    let (ran, exit_code, scrubbed, cannot_start) = run_check(cfg, scratch, "fuzz", &None, &cmd);
+    if cannot_start.is_some() {
+        return (
+            QaFuzzResult {
+                status: "skipped".to_owned(),
+                runs: None,
+                reason: Some(format!("missing tool: {}", cfg.qa.fuzz_cmd[0])),
+                crash_input: None,
+            },
+            None,
+        );
+    }
+    if !ran {
+        // The command did not run for a reason other than cannot-start:
+        // skip with the runner's reason.
+        return (
+            QaFuzzResult {
+                status: "skipped".to_owned(),
+                runs: None,
+                reason: Some(scrubbed),
+                crash_input: None,
+            },
+            None,
+        );
+    }
+    if exit_code == Some(0) {
+        return (
+            QaFuzzResult {
+                status: "pass".to_owned(),
+                runs: Some(runs),
+                reason: None,
+                crash_input: None,
+            },
+            None,
+        );
+    }
+    // A crash: a non-zero exit or a kill.
+    let artifacts_dir = cfg
+        .factory
+        .state_root
+        .join("state")
+        .join("qa")
+        .join(&rec.request_id);
+    let crash_input_path = artifacts_dir.join("crash-input");
+    let repro_test_path = artifacts_dir.join("repro-test.md");
+    // The crash input: the contents of the file `crash-input` in the
+    // scratch worktree root when that file exists, otherwise the
+    // scrubbed combined stdout+stderr of the fuzzer.
+    let crash_input = match std::fs::read(scratch.join("crash-input")) {
+        Ok(bytes) => bytes,
+        Err(_) => scrubbed.as_bytes().to_vec(),
+    };
+    let repro = format!(
+        "# Fuzz repro test\n\n- request: {}\n- commit: {}\n- command: {}\n- crash input: {}\n\n## Fuzzer output\n\n{}\n",
+        rec.request_id,
+        sha,
+        cmd.join(" "),
+        crash_input_path.display(),
+        crate::worker::tail_3kb(&scrubbed),
+    );
+    if let Err(e) = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&artifacts_dir)?;
+        std::fs::write(&crash_input_path, crash_input)?;
+        std::fs::write(&repro_test_path, repro)?;
+        Ok(())
+    })() {
+        return (
+            QaFuzzResult {
+                status: "skipped".to_owned(),
+                runs: None,
+                reason: Some(format!("cannot write artifact: {e}")),
+                crash_input: None,
+            },
+            None,
+        );
+    }
+    (
+        QaFuzzResult {
+            status: "crash".to_owned(),
+            runs: Some(runs),
+            reason: None,
+            crash_input: Some(crash_input_path.display().to_string()),
+        },
+        Some(vec![repro_test_path.display().to_string()]),
+    )
+}
+
+/// Run one started `ci`, `impact`, `deps` or `fuzz` record to
+/// completion and store the result. The record always ends `passed` or
+/// `failed` with its `slot` cleared and one `qa.finished` emitted, so
 /// [`run_started`] always makes progress; only an unexpected I/O error
 /// writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
@@ -2463,21 +2652,49 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         parse_deps_findings(&scrubbed)
     });
 
-    // Without a `ci` job the run stores no checks: it ends `passed`
-    // with verdict `pass` and the impact, when computed.
+    // The fuzz job (specs/qa-fuzz-job.md, GH-111): `[qa] fuzz_cmd` in
+    // the scratch worktree with every `{fuzz_runs}` placeholder replaced
+    // by `[qa] fuzz_runs` (and, when no argument contains the
+    // placeholder, the decimal run count appended as one extra final
+    // argument), reusing the check runner so the command runs under the
+    // deploy hook's watchdog process and its output is scrubbed of
+    // every secret. A crash (a non-zero exit or a kill) saves the
+    // crash input and a repro test under
+    // `<state_root>/state/qa/<request_id>/`; an empty `fuzz_cmd`, a
+    // tool that cannot start, or a command that did not run for any
+    // other reason stores a `skipped` result. A fuzz crash fails a
+    // record without a `ci` job and never changes the verdict of a
+    // record with `ci`.
+    let (fuzz, repro_tests) = if rec.request.jobs.iter().any(|j| j == "fuzz") {
+        let (fuzz, repro_tests) = run_fuzz_job(cfg, &scratch, rec, &sha);
+        (Some(fuzz), repro_tests)
+    } else {
+        (None, None)
+    };
+
+    // Without a `ci` job the run stores no checks: a fuzz crash ends it
+    // `failed` with verdict `fail` and an excerpt naming the crash
+    // input; a fuzz pass or skip keeps it `passed` with verdict `pass`
+    // and the impact, when computed.
     if !has_ci {
+        let (state, excerpt) = match fuzz.as_ref().and_then(|f| f.crash_input.clone()) {
+            Some(path) => (QaState::Failed, Some(format!("fuzz crash: {path}"))),
+            None => (QaState::Passed, None),
+        };
         return finish_run(
             cfg,
             checkout,
             rec,
             &scratch,
             &RunOutcome {
-                state: QaState::Passed,
+                state,
                 commit: Some(sha),
                 checks: None,
-                excerpt: None,
+                excerpt,
                 impact,
                 deps,
+                fuzz,
+                repro_tests,
             },
         );
     }
@@ -2551,6 +2768,8 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             excerpt: failing,
             impact,
             deps,
+            fuzz,
+            repro_tests,
         },
     )
 }
@@ -2667,6 +2886,8 @@ fn fail_run(
             excerpt: Some(reason),
             impact: None,
             deps: None,
+            fuzz: None,
+            repro_tests: None,
         },
     )
 }
@@ -2689,6 +2910,11 @@ struct RunOutcome {
     impact: Option<crate::code_graph::Impact>,
     /// The deps job's findings; absent when the `deps` job did not run.
     deps: Option<Vec<QaDepsFinding>>,
+    /// The fuzz job's result; absent when the `fuzz` job did not run.
+    fuzz: Option<QaFuzzResult>,
+    /// The repro test paths saved for a fuzz crash; absent when the
+    /// `fuzz` job did not run or did not crash.
+    repro_tests: Option<Vec<String>>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -2717,9 +2943,10 @@ fn finish_run(
     .to_owned();
     // The result, stored atomically: `state`, `verdict`, `commit`,
     // `checks` (absent without a `ci` job), `impact` (absent without the
-    // `impact` job), `deps` (absent without the `deps` job), `excerpt`
-    // (absent on pass), and the slot cleared, so a finished record no
-    // longer occupies its slot.
+    // `impact` job), `deps` (absent without the `deps` job), `fuzz`
+    // and `repro_tests` (absent without the `fuzz` job, and `repro_tests`
+    // only on a crash), `excerpt` (absent on pass), and the slot
+    // cleared, so a finished record no longer occupies its slot.
     let store = |record: &QaRecord| -> Result<(), String> {
         let mut done = record.clone();
         done.state = outcome.state;
@@ -2728,6 +2955,8 @@ fn finish_run(
         done.checks = outcome.checks.clone();
         done.impact = outcome.impact.clone();
         done.deps = outcome.deps.clone();
+        done.fuzz = outcome.fuzz.clone();
+        done.repro_tests = outcome.repro_tests.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
