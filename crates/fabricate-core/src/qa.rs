@@ -130,6 +130,11 @@ pub struct QaRecord {
     /// The failing check's scrubbed excerpt; absent on pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    /// The impact job's result (specs/qa-impact-job.md, GH-106): the
+    /// blast radius of the files the run changes and the untested
+    /// direct dependants; absent when the `impact` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<crate::code_graph::Impact>,
 }
 
 /// The result of one check that ran in a local CI run.
@@ -209,6 +214,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         commit: None,
         checks: None,
         excerpt: None,
+        impact: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -2167,14 +2173,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci` run to completion. No-op when `cfg.repo` has no
-/// `checkout` or `<checkout>/.git` is missing (today's behaviour);
-/// otherwise a progress-bounded loop (no timers) that finds every record
-/// with `state = running`, no `shared_with`, and `"ci"` in `jobs`
-/// (background jobs such as `fuzz` are later slices and are left
-/// running), runs each, then re-runs [`schedule_qa`] with the same
-/// lane-slot budget the qa stage uses so freed slots start waiting
-/// records, repeating until no runnable record is left.
+/// Run every started `ci` or `impact` run to completion. No-op when
+/// `cfg.repo` has no `checkout` or `<checkout>/.git` is missing
+/// (today's behaviour); otherwise a progress-bounded loop (no timers)
+/// that finds every record with `state = running`, no `shared_with`,
+/// and `"ci"` or `"impact"` in `jobs` (background jobs such as `fuzz`
+/// are later slices and are left running), runs each, then re-runs
+/// [`schedule_qa`] with the same lane-slot budget the qa stage uses so
+/// freed slots start waiting records, repeating until no runnable
+/// record is left.
 ///
 /// Per run: the record's `ref` is resolved in the checkout
 /// (`git rev-parse --verify "<ref>^{commit}"`; a record with no `ref`,
@@ -2225,7 +2232,7 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
             .filter(|r| {
                 r.state == QaState::Running
                     && r.shared_with.is_none()
-                    && r.request.jobs.iter().any(|j| j == "ci")
+                    && r.request.jobs.iter().any(|j| j == "ci" || j == "impact")
             })
             .cloned()
             .collect();
@@ -2241,10 +2248,11 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
     }
 }
 
-/// Run one started `ci` record to completion and store the result. The
-/// record always ends `passed` or `failed` with its `slot` cleared and
-/// one `qa.finished` emitted, so [`run_started`] always makes progress;
-/// only an unexpected I/O error writing a record returns `Err`.
+/// Run one started `ci` or `impact` record to completion and store the
+/// result. The record always ends `passed` or `failed` with its `slot`
+/// cleared and one `qa.finished` emitted, so [`run_started`] always
+/// makes progress; only an unexpected I/O error writing a record
+/// returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -2326,6 +2334,33 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         }
     }
 
+    // The impact job (specs/qa-impact-job.md, GH-106): the blast radius
+    // of the files the record changes, from the module graph of the
+    // checked-out commit. Impact never fails a run.
+    let has_ci = rec.request.jobs.iter().any(|j| j == "ci");
+    let impact = rec.request.jobs.iter().any(|j| j == "impact").then(|| {
+        let changed = changed_files(cfg, checkout, &scratch, rec, &sha);
+        crate::code_graph::impact(&scratch, &changed)
+    });
+
+    // Without a `ci` job the run stores no checks: it ends `passed`
+    // with verdict `pass` and the impact, when computed.
+    if !has_ci {
+        return finish_run(
+            cfg,
+            checkout,
+            rec,
+            &scratch,
+            &RunOutcome {
+                state: QaState::Passed,
+                commit: Some(sha),
+                checks: None,
+                excerpt: None,
+                impact,
+            },
+        );
+    }
+
     // The checks, in order: the `[[qa.checks]]` list (else the proposed
     // checks for the scratch worktree), then the `command`-kind gate
     // checks when `[[gates.checks]]` is configured (the built-in default
@@ -2391,10 +2426,98 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         &RunOutcome {
             state,
             commit: Some(sha),
-            checks: results,
+            checks: Some(results),
             excerpt: failing,
+            impact,
         },
     )
+}
+
+/// The files the record changes in the scratch worktree (the impact
+/// job's changed-file rule, specs/qa-impact-job.md, GH-106): when the
+/// record carries a non-blank `patch`, the files the patch touches —
+/// `git diff --name-only HEAD` after `git apply`, plus the untracked
+/// files the patch added (`git ls-files --others --exclude-standard`) —
+/// else the branch's files against the merge-base of `<sha>` and
+/// `[merge] base` (resolved in the checkout, falling back to
+/// `origin/<base>`); when no merge-base exists or `<sha>` is the base
+/// itself, the files `<sha>` changed against its first parent (a root
+/// commit lists all its files).
+fn changed_files(
+    cfg: &crate::config::Config,
+    checkout: &Path,
+    scratch: &Path,
+    rec: &QaRecord,
+    sha: &str,
+) -> Vec<String> {
+    if rec
+        .request
+        .patch
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+    {
+        let (ok, out) = crate::worker::git_in(cfg, scratch, &["diff", "--name-only", "HEAD"]);
+        let mut files = if ok { git_out_lines(&out) } else { Vec::new() };
+        let (ok, out) = crate::worker::git_in(
+            cfg,
+            scratch,
+            &["ls-files", "--others", "--exclude-standard"],
+        );
+        if ok {
+            files.extend(git_out_lines(&out));
+        }
+        files.sort();
+        files.dedup();
+        return files;
+    }
+    let base = cfg.merge.base();
+    let (ok, _) = crate::worker::git_in(
+        cfg,
+        checkout,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    );
+    let base_ref = if ok {
+        base.to_owned()
+    } else {
+        format!("origin/{base}")
+    };
+    let (ok, out) = crate::worker::git_in(cfg, checkout, &["merge-base", sha, &base_ref]);
+    if ok {
+        let mb = out.trim();
+        if !mb.is_empty() && mb != sha {
+            let (ok, out) = crate::worker::git_in(cfg, checkout, &["diff", "--name-only", mb, sha]);
+            if ok {
+                return git_out_lines(&out);
+            }
+        }
+    }
+    // No merge-base, or `<sha>` is the base itself: the files `<sha>`
+    // changed against its first parent; a root commit lists all its
+    // files.
+    git_out_lines(
+        &crate::worker::git_in(
+            cfg,
+            scratch,
+            &[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                sha,
+            ],
+        )
+        .1,
+    )
+}
+
+/// The non-blank trimmed lines of a git output.
+fn git_out_lines(out: &str) -> Vec<String> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A run-level git failure (an unresolvable `ref`, a `worktree add`
@@ -2418,8 +2541,9 @@ fn fail_run(
         &RunOutcome {
             state: QaState::Failed,
             commit: sha,
-            checks: Vec::new(),
+            checks: Some(Vec::new()),
             excerpt: Some(reason),
+            impact: None,
         },
     )
 }
@@ -2432,10 +2556,14 @@ struct RunOutcome {
     /// The full SHA of the commit the run checked out; absent when the
     /// run failed before a ref could be resolved.
     commit: Option<String>,
-    /// One entry per check that ran, in run order.
-    checks: Vec<QaCheckResult>,
+    /// One entry per check that ran, in run order; absent when the run
+    /// had no `ci` job.
+    checks: Option<Vec<QaCheckResult>>,
     /// The failing check's scrubbed excerpt; absent on pass.
     excerpt: Option<String>,
+    /// The impact job's result; absent when the `impact` job did not
+    /// run.
+    impact: Option<crate::code_graph::Impact>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -2463,14 +2591,16 @@ fn finish_run(
     }
     .to_owned();
     // The result, stored atomically: `state`, `verdict`, `commit`,
-    // `checks`, `excerpt` (absent on pass), and the slot cleared, so a
-    // finished record no longer occupies its slot.
+    // `checks` (absent without a `ci` job), `impact` (absent without the
+    // `impact` job), `excerpt` (absent on pass), and the slot cleared,
+    // so a finished record no longer occupies its slot.
     let store = |record: &QaRecord| -> Result<(), String> {
         let mut done = record.clone();
         done.state = outcome.state;
         done.verdict = Some(verdict.clone());
         done.commit = outcome.commit.clone();
-        done.checks = Some(outcome.checks.clone());
+        done.checks = outcome.checks.clone();
+        done.impact = outcome.impact.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())

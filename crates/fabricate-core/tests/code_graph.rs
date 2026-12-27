@@ -1017,3 +1017,138 @@ fn code_graph_modules_stops_on_self_cycle() {
         json!([{ "from": "demo", "to": "demo::lib", "kind": "contains" }])
     );
 }
+
+/// Impact (specs/qa-impact-job.md, GH-106): a committed single-crate
+/// package `demo` whose root declares the modules `x`, `tested_user`
+/// (an importer of `x` that carries tests) and `bare_user` (an importer
+/// of `x` with no tests). Changing `x`'s file puts the files of all
+/// three modules in the blast radius, and `untested` is exactly
+/// `bare_user`'s file — the tested importer is not listed, and the
+/// changed module itself is never listed under `untested`.
+#[test]
+fn impact_lists_changed_module_and_importers_and_flags_untested_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The fixture: a single-crate package `demo`, committed in git.
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod x;\npub mod tested_user;\npub mod bare_user;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/x.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/tested_user.rs"),
+        "use crate::x::f;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_runs() {\n        crate::x::f();\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/bare_user.rs"), "use crate::x::f;\n").unwrap();
+    git_run(root, &["init", "-q", "-b", "main"]);
+    git_run(root, &["add", "."]);
+    git_run(root, &["commit", "-q", "-m", "fixture"]);
+
+    // The changed file is the fixture module x's file, repo-relative.
+    let impact = code_graph::impact(root, &["src/x.rs".to_owned()]);
+
+    // The blast radius carries the files of the changed module and both
+    // of its importers.
+    for file in ["src/x.rs", "src/tested_user.rs", "src/bare_user.rs"] {
+        assert!(
+            impact.blast_radius.contains(&file.to_owned()),
+            "the blast radius does not carry `{file}`: {impact:?}"
+        );
+    }
+
+    // `untested` is exactly the importer without tests: the tested
+    // importer and the changed module itself are not listed.
+    assert_eq!(impact.untested, vec!["src/bare_user.rs".to_owned()]);
+}
+
+/// Impact (GH-106 review fix): a direct dependant that has no inline
+/// tests but is imported by a separate test file is not flagged
+/// `untested`. The fixture is a single-crate package `demo` with the
+/// modules `x`, `bare_user` (an importer of `x` with no inline tests)
+/// and `lonely_user` (an importer of `x` with no inline tests and no
+/// test importing it), plus the test module `tests::bare_test` (a file
+/// under a `tests/` dir, hence a test file) that imports `bare_user`.
+/// Changing `x`'s file puts all three importers' files in the blast
+/// radius; `untested` is exactly `lonely_user`'s file — `bare_user` is
+/// covered by the separate test file and is not listed.
+#[test]
+fn impact_does_not_flag_dependant_covered_by_separate_test_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The fixture: a single-crate package `demo`, committed in git.
+    std::fs::create_dir_all(root.join("src/tests")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod x;\npub mod bare_user;\npub mod lonely_user;\npub mod tests;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/x.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/bare_user.rs"),
+        "use crate::x::f;\npub fn g() { f() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lonely_user.rs"),
+        "use crate::x::f;\npub fn g() { f() }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/tests/mod.rs"), "pub mod bare_test;\n").unwrap();
+    std::fs::write(
+        root.join("src/tests/bare_test.rs"),
+        "use crate::bare_user::g;\n\n#[test]\nfn it_runs() {\n    g();\n}\n",
+    )
+    .unwrap();
+    git_run(root, &["init", "-q", "-b", "main"]);
+    git_run(root, &["add", "."]);
+    git_run(root, &["commit", "-q", "-m", "fixture"]);
+
+    // The changed file is the fixture module x's file, repo-relative.
+    let impact = code_graph::impact(root, &["src/x.rs".to_owned()]);
+
+    // The blast radius carries the files of the changed module and all
+    // three of its importers.
+    for file in ["src/x.rs", "src/bare_user.rs", "src/lonely_user.rs"] {
+        assert!(
+            impact.blast_radius.contains(&file.to_owned()),
+            "the blast radius does not carry `{file}`: {impact:?}"
+        );
+    }
+
+    // `untested` is exactly the importer with no tests and no test
+    // importing it: `bare_user` is covered by the separate test file
+    // `tests::bare_test` and is not listed.
+    assert_eq!(impact.untested, vec!["src/lonely_user.rs".to_owned()]);
+}
+
+/// Run git in `dir` with a throwaway identity, asserting success.
+fn git_run(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
