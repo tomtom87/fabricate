@@ -136,22 +136,33 @@ pub struct QaRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<crate::code_graph::Impact>,
     /// The deps job's findings (specs/qa-deps-job.md, GH-108): one
-    /// `advisory` finding per non-empty line of `[qa] deps_cmd`'s
-    /// scrubbed output, in output order, or one `skipped` finding when
-    /// the job did not run; absent when the `deps` job did not run.
+    /// `finding` per line of `[qa] deps_cmd`'s scrubbed output whose
+    /// trimmed text contains `advisory` (case-insensitive) or a
+    /// `RUSTSEC-YYYY-NNNN` id, in output order, duplicates kept once,
+    /// or one `skipped` finding when the job did not run; absent when
+    /// the `deps` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<Vec<QaDepsFinding>>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
-/// line of `[qa] deps_cmd`'s output, or the reason the job was skipped.
+/// line of `[qa] deps_cmd`'s scrubbed output, stored as
+/// `{"status": "finding", "message": <the trimmed line>}`, or the
+/// reason the job was skipped, stored as `{"status": "skipped",
+/// "reason": <the reason>}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QaDepsFinding {
-    /// `"advisory"` or `"skipped"`.
+    /// `"finding"` or `"skipped"`.
     pub status: String,
-    /// The advisory line, or the skip reason.
-    pub reason: String,
+    /// The advisory line, when `status` is `"finding"`; absent on
+    /// `skipped` findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The skip reason, when `status` is `"skipped"`; absent on
+    /// `finding` findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The result of one check that ran in a local CI run.
@@ -2269,6 +2280,55 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
     }
 }
 
+/// The deps job's findings (specs/qa-deps-job.md, GH-108): one
+/// `finding` per line of the scrubbed output whose trimmed text
+/// contains `advisory` (ASCII case-insensitive) or an advisory id of
+/// the form `RUSTSEC-YYYY-NNNN`, in output order, duplicates kept once
+/// (the first occurrence); `[]` when no line matches.
+fn parse_deps_findings(scrubbed: &str) -> Vec<QaDepsFinding> {
+    let mut seen = std::collections::HashSet::new();
+    scrubbed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| is_advisory_line(line))
+        .filter(|line| seen.insert(line.to_owned()))
+        .map(|line| QaDepsFinding {
+            status: "finding".to_owned(),
+            message: Some(line.to_owned()),
+            reason: None,
+        })
+        .collect()
+}
+
+/// Whether a trimmed line of the deps output names an advisory: it
+/// contains `advisory` (ASCII case-insensitive) or an advisory id of
+/// the form `RUSTSEC-YYYY-NNNN`.
+fn is_advisory_line(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("advisory") || rustsec_id_in(line)
+}
+
+/// Whether `line` carries an advisory id of the form `RUSTSEC-YYYY-NNNN`
+/// (`RUSTSEC-`, four ASCII digits, a dash, four ASCII digits).
+fn rustsec_id_in(line: &str) -> bool {
+    const MARKER: &[u8] = b"RUSTSEC-";
+    const ID_LEN: usize = MARKER.len() + 9; // four digits, a dash, four digits
+    let bytes = line.as_bytes();
+    if bytes.len() < ID_LEN {
+        return false;
+    }
+    (0..=bytes.len() - ID_LEN).any(|i| {
+        &bytes[i..i + MARKER.len()] == MARKER
+            && bytes[i + MARKER.len()..i + MARKER.len() + 4]
+                .iter()
+                .all(u8::is_ascii_digit)
+            && bytes[i + MARKER.len() + 4] == b'-'
+            && bytes[i + MARKER.len() + 5..i + ID_LEN]
+                .iter()
+                .all(u8::is_ascii_digit)
+    })
+}
+
 /// Run one started `ci`, `impact` or `deps` record to completion and
 /// store the result. The record always ends `passed` or `failed` with
 /// its `slot` cleared and one `qa.finished` emitted, so
@@ -2365,42 +2425,42 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     });
 
     // The deps job (specs/qa-deps-job.md, GH-108): `[qa] deps_cmd` in
-    // the scratch worktree, under the deploy hook's watchdog process.
-    // Each non-empty line of the scrubbed output is one `advisory`
-    // finding, in output order; an empty `deps_cmd` or a tool that
-    // cannot start stores one `skipped` finding. Deps never fails a
-    // run.
+    // the scratch worktree, reusing the check runner so the command
+    // runs under the deploy hook's watchdog process and its output is
+    // scrubbed of every secret. Each line of the scrubbed output whose
+    // trimmed text contains `advisory` (case-insensitive) or a
+    // `RUSTSEC-YYYY-NNNN` id is one `finding`, in output order,
+    // duplicates kept once; an empty `deps_cmd`, a tool that cannot
+    // start, or a command that did not run for any other reason stores
+    // one `skipped` finding. The exit code does not matter; deps never
+    // fails a run.
     let deps = rec.request.jobs.iter().any(|j| j == "deps").then(|| {
         if cfg.qa.deps_cmd.is_empty() {
             return vec![QaDepsFinding {
                 status: "skipped".to_owned(),
-                reason: "`[qa] deps_cmd` is not configured".to_owned(),
+                message: None,
+                reason: Some("no deps_cmd configured".to_owned()),
             }];
         }
-        let output =
-            match crate::worker::run_watched(&cfg.qa.deps_cmd, &scratch, cfg.deploy.timeout_secs())
-            {
-                crate::worker::WatchedOutcome::CannotStart { reason } => {
-                    return vec![QaDepsFinding {
-                        status: "skipped".to_owned(),
-                        reason: format!("cannot start: {reason}"),
-                    }];
-                }
-                crate::worker::WatchedOutcome::Done { output, .. }
-                | crate::worker::WatchedOutcome::Failed { output, .. } => output,
-                crate::worker::WatchedOutcome::TimedOut { output } => {
-                    format!("{output}killed after the timeout")
-                }
-            };
-        crate::worker::scrub_secrets(cfg, &output)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|line| QaDepsFinding {
-                status: "advisory".to_owned(),
-                reason: line.to_owned(),
-            })
-            .collect()
+        let (ran, _exit_code, scrubbed, cannot_start) =
+            run_check(cfg, &scratch, "deps", &None, &cfg.qa.deps_cmd);
+        if cannot_start.is_some() {
+            return vec![QaDepsFinding {
+                status: "skipped".to_owned(),
+                message: None,
+                reason: Some(format!("missing tool: {}", cfg.qa.deps_cmd[0])),
+            }];
+        }
+        if !ran {
+            // The command did not run for a reason other than
+            // cannot-start: skip with the runner's reason.
+            return vec![QaDepsFinding {
+                status: "skipped".to_owned(),
+                message: None,
+                reason: Some(scrubbed),
+            }];
+        }
+        parse_deps_findings(&scrubbed)
     });
 
     // Without a `ci` job the run stores no checks: it ends `passed`
