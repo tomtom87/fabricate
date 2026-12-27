@@ -44,6 +44,7 @@
 //! fabricated recipe run <recipe> [--out FILE] [--work DIR] [--keep] [--config FILE]
 //! fabricated recipe verify <recipe> <report.json>
 //! fabricated --config fabricate.toml land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]...
+//! fabricated --config fabricate.toml onboard [<path>] [--pr] [--branch <name>]
 //! fabricated --config fabricate.toml qa status <request_id>
 //! ```
 //!
@@ -148,6 +149,21 @@
 //! `{"request_id": "<id>"}`. `qa status <request_id>` prints the stored
 //! record as JSON. Neither takes the writer lock.
 //!
+//! `onboard` runs the onboarding probe on the git repo at `<path>`
+//! (the `[repo] checkout` when set, else the current directory): it
+//! writes the Onboarding Report to `<state_root>/onboarding/report.md`
+//! and the proposed config to `<state_root>/onboarding/fabricate.toml`
+//! (the probe also writes `baseline.json` there) and prints a JSON
+//! summary. With `--pr` (and `--branch <name>`, default
+//! `fabricate/onboarding`) it opens the Onboarding PR: the report and
+//! the proposed config are committed on the new branch in a scratch
+//! worktree, only that branch is pushed, and the PR is opened against
+//! the base branch through the forge (an already open one from the
+//! branch is reused) — never mutating the repo's working tree, current
+//! branch, HEAD or the base branch. It calls the library directly,
+//! never through the control socket, so it works with no running
+//! daemon, and takes no lock.
+//!
 //! `wizard` is the hardware wizard (docs/wizard.md), CLI only: it emits
 //! `wizard.requested`, then runs the dispatcher and the `wizard` lane's
 //! worker until the events have run their course (`wizard.profiled`, then
@@ -222,7 +238,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -376,6 +392,7 @@ fn real_main(args: &[String]) -> Res<()> {
         "pm" => plant_manager(&cfg, tail),
         "watchdog" => watchdog(&cfg, tail),
         "land" => land(&cfg, project.as_deref(), tail),
+        "onboard" => onboard(&cfg, tail),
         "qa" => qa_cmd(&cfg, tail),
         "run" => run(&cfg),
         _ => Err(USAGE.into()),
@@ -1567,6 +1584,88 @@ fn land(cfg: &Config, project: Option<&str>, args: &[String]) -> Res<()> {
     let request_id =
         fabricate_core::qa::submit(&cfg.factory.state_root, &request).map_err(|e| e.to_string())?;
     print(&json!({ "request_id": request_id }))
+}
+
+/// `onboard [<path>] [--pr] [--branch <name>]`: run the onboarding
+/// probe on the git repo at `<path>` (the `[repo] checkout` when set,
+/// else the current directory), write the Onboarding Report to
+/// `<state_root>/onboarding/report.md` and the proposed config to
+/// `<state_root>/onboarding/fabricate.toml` atomically, and print a
+/// JSON summary. With `--pr`, commit them on a new branch (`--branch`,
+/// default `fabricate/onboarding`, only meaningful with `--pr`), push
+/// only that branch, and open the Onboarding PR through the forge.
+/// Direct library calls, never through the control socket, so it works
+/// with no running daemon. A probe failure (for example a path that is
+/// not a git repository) prints the error and exits non-zero, writing
+/// nothing.
+fn onboard(cfg: &Config, args: &[String]) -> Res<()> {
+    let usage = "usage: fabricated onboard [<path>] [--pr] [--branch <name>]";
+    let (mut path, mut pr) = (None, false);
+    let mut branch = "fabricate/onboarding".to_owned();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--pr" => pr = true,
+            "--branch" => branch = it.next().ok_or(usage)?.clone(),
+            f if !f.starts_with('-') => {
+                if path.is_some() {
+                    return Err(usage.into());
+                }
+                path = Some(PathBuf::from(f));
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    // The repo to probe: the given path, the `[repo] checkout` when
+    // set, else the current directory.
+    let root = path.unwrap_or_else(|| {
+        cfg.repo
+            .as_ref()
+            .and_then(|r| r.checkout.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    });
+    let probe = fabricate_core::qa::probe_onboarding(cfg, &root)?;
+    // The proposal the probe used: the profile and the proposed
+    // `fabricate.toml` text.
+    let proposal = fabricate_core::qa::propose_onboarding(&root, cfg);
+    let onboarding = cfg.factory.state_root.join("onboarding");
+    std::fs::create_dir_all(&onboarding)?;
+    let report = onboarding.join("report.md");
+    fabricate_core::atomic::write_bytes_atomic(&report, probe.report.as_bytes())?;
+    let proposed = onboarding.join("fabricate.toml");
+    fabricate_core::atomic::write_bytes_atomic(&proposed, proposal.toml_text.as_bytes())?;
+    let pr_result = if pr {
+        Some(fabricate_core::qa::open_onboarding_pr(
+            cfg,
+            &root,
+            &probe,
+            &proposal.toml_text,
+            &branch,
+        )?)
+    } else {
+        None
+    };
+    let mut checks = Vec::new();
+    for c in &probe.checks {
+        checks.push(json!({ "name": c.name, "status": c.status }));
+    }
+    let pr = pr_result.as_ref().map(|p| {
+        json!({
+            "branch": p.branch,
+            "url": p.url,
+            "number": p.number,
+            "reused": p.reused,
+        })
+    });
+    print(&json!({
+        "commit": probe.commit,
+        "profile": proposal.profile,
+        "checks": checks,
+        "baseline": onboarding.join("baseline.json").display().to_string(),
+        "report": report.display().to_string(),
+        "proposed_config": proposed.display().to_string(),
+        "pr": pr,
+    }))
 }
 
 /// `qa status <request_id>`: print the stored QA record as JSON, read
