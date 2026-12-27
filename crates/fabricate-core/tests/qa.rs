@@ -2,10 +2,13 @@
 //! `qa::submit` validates the request, allocates a `qa-NNNNNN` id, writes
 //! the queued record, and wakes the factory with exactly one inbox event.
 
-use fabricate_core::config::Config;
+use fabricate_core::config::{Config, ConfigError};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
-use fabricate_core::qa::{propose_checks, submit, QaMode, QaRecord, QaRequest, QaState};
+use fabricate_core::qa::{
+    propose_checks, propose_onboarding, submit, QaConfigMode, QaMode, QaRecord, QaRequest,
+    QaResultFormat, QaState,
+};
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
 
@@ -497,6 +500,644 @@ command = ["make", "check-b"]
             "`{}` carries a result format",
             check.name
         );
+    }
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a
+/// multi-stack repo — a root Node project, a `services/api` Rust project,
+/// a `legacy` PHP project, an existing `Jenkinsfile`, and a
+/// `node_modules` that must be ignored — gets path-scoped proposed
+/// `[[qa.checks]]`, the `Jenkinsfile` recorded as existing CI, the
+/// `qa-only` profile, a proposed `fabricate.toml` that parses with the
+/// config loader and carries the paths, and an Onboarding Report that
+/// names every stack, the CI file and the profile. The scan reads the
+/// fixture and writes nothing.
+#[test]
+fn onboarding_multi_stack_fixture_proposes_path_scoped_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A root Node project with a real `test` script.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    // A Rust service under `services/api` carrying the rustfmt marker.
+    std::fs::create_dir_all(root.join("services/api")).unwrap();
+    std::fs::write(
+        root.join("services/api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/api/rustfmt.toml"),
+        "hard_max_width = 100\n",
+    )
+    .unwrap();
+    // A legacy PHP project under `legacy`.
+    std::fs::create_dir_all(root.join("legacy")).unwrap();
+    std::fs::write(root.join("legacy/composer.json"), r#"{"name": "legacy"}"#).unwrap();
+    std::fs::write(root.join("legacy/phpunit.xml"), "<phpunit/>\n").unwrap();
+    // An existing CI file at the root.
+    std::fs::write(root.join("Jenkinsfile"), "node {}\n").unwrap();
+    // A `node_modules` that the scan must ignore.
+    std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+    std::fs::write(root.join("node_modules/x/package.json"), r#"{"name": "x"}"#).unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "onboarding"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+
+    // The fixture before the scan: the scan must write nothing.
+    let before = snapshot_tree(root);
+
+    let proposal = propose_onboarding(root, &cfg);
+
+    // The fixture is read, never written.
+    assert_eq!(
+        snapshot_tree(root),
+        before,
+        "the onboarding scan wrote to the fixture"
+    );
+
+    // The project directories: the root, the legacy PHP project and the
+    // Rust service, sorted by path; the `node_modules` is not a project.
+    let projects: Vec<(&str, Vec<&str>)> = proposal
+        .scan
+        .projects
+        .iter()
+        .map(|p| {
+            (
+                p.path.as_str(),
+                p.stacks.iter().map(|s| s.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projects,
+        vec![
+            (".", vec!["node"]),
+            ("legacy", vec!["php"]),
+            ("services/api", vec!["cargo"]),
+        ]
+    );
+
+    // The proposed checks, in order: the root node `test` with no path,
+    // the legacy `phpunit` scoped to `legacy`, and the Rust service's
+    // `fmt` and `test` scoped to `services/api`.
+    let checks: Vec<(&str, Option<&str>, Vec<String>)> = proposal
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.as_deref(), c.command.clone()))
+        .collect();
+    assert_eq!(
+        checks,
+        vec![
+            ("test", None, vec!["npm".to_owned(), "test".to_owned()]),
+            (
+                "legacy:phpunit",
+                Some("legacy"),
+                vec![
+                    "vendor/bin/phpunit".to_owned(),
+                    "--log-junit".to_owned(),
+                    "phpunit-junit.xml".to_owned(),
+                ]
+            ),
+            (
+                "services/api:fmt",
+                Some("services/api"),
+                vec![
+                    "cargo".to_owned(),
+                    "fmt".to_owned(),
+                    "--all".to_owned(),
+                    "--check".to_owned(),
+                ]
+            ),
+            (
+                "services/api:test",
+                Some("services/api"),
+                vec!["cargo".to_owned(), "test".to_owned(), "-q".to_owned()]
+            ),
+        ]
+    );
+
+    // The `phpunit` check carries its junit result file; the others carry
+    // none.
+    let phpunit = proposal
+        .checks
+        .iter()
+        .find(|c| c.name == "legacy:phpunit")
+        .unwrap_or_else(|| panic!("no `legacy:phpunit` check: {checks:?}"));
+    assert_eq!(phpunit.results.as_deref(), Some("phpunit-junit.xml"));
+    assert_eq!(phpunit.format, Some(QaResultFormat::Junit));
+    for check in &proposal.checks {
+        if check.name != "legacy:phpunit" {
+            assert!(
+                check.results.is_none(),
+                "`{}` carries a result file",
+                check.name
+            );
+            assert!(
+                check.format.is_none(),
+                "`{}` carries a result format",
+                check.name
+            );
+        }
+    }
+
+    // The existing CI file is recorded; there are no compose files.
+    assert_eq!(proposal.scan.ci_files, vec!["Jenkinsfile".to_owned()]);
+    assert!(
+        proposal.scan.compose_files.is_empty(),
+        "no compose files in the fixture: {:?}",
+        proposal.scan.compose_files
+    );
+
+    // Existing CI was found: the profile is `qa-only`.
+    assert_eq!(proposal.profile, "qa-only");
+
+    // The proposed `fabricate.toml` parses with the config loader, turns
+    // the QA stage on in `qa-only` mode, and its checks carry the paths.
+    let parsed = Config::from_toml_str(&proposal.toml_text).unwrap_or_else(|e| {
+        panic!(
+            "the proposed fabricate.toml does not parse: {e}\n{}",
+            proposal.toml_text
+        )
+    });
+    assert!(
+        parsed.qa.enabled,
+        "the proposed config does not enable [qa]"
+    );
+    assert_eq!(
+        parsed.qa.mode,
+        QaConfigMode::QaOnly,
+        "the proposed config is not in qa-only mode"
+    );
+    let parsed_checks: Vec<(&str, Option<&str>, Vec<String>)> = parsed
+        .qa
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.as_deref(), c.command.clone()))
+        .collect();
+    assert_eq!(parsed_checks, checks);
+    for (parsed_check, proposed_check) in parsed.qa.checks.iter().zip(&proposal.checks) {
+        assert_eq!(
+            parsed_check.results, proposed_check.results,
+            "`{}` results differ",
+            proposed_check.name
+        );
+        assert_eq!(
+            parsed_check.format, proposed_check.format,
+            "`{}` format differs",
+            proposed_check.name
+        );
+    }
+
+    // The Onboarding Report names every stack, the existing CI file and
+    // the recommended profile.
+    for needle in ["node", "cargo", "php", "Jenkinsfile", "qa-only"] {
+        assert!(
+            proposal.report.contains(needle),
+            "the report does not name `{needle}`:\n{}",
+            proposal.report
+        );
+    }
+}
+
+/// The files under `root` as sorted `(relative path, content)` pairs, to
+/// prove the onboarding scan reads the fixture and writes nothing.
+fn snapshot_tree(root: &std::path::Path) -> Vec<(String, String)> {
+    fn go(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            if p.is_dir() {
+                go(base, &p, out);
+            } else if let Ok(rel) = p.strip_prefix(base) {
+                let content = std::fs::read_to_string(&p).unwrap_or_default();
+                out.push((rel.to_string_lossy().replace('\\', "/"), content));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// A minimal factory config for the onboarding-scan tests: no
+/// `[[qa.checks]]`, so `propose_onboarding` proposes from the scan.
+fn onboarding_config(root: &std::path::Path) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "onboarding"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap()
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): one
+/// Rust project with a test check and no existing CI recommends
+/// `full-factory`.
+#[test]
+fn onboarding_single_rust_project_recommends_full_factory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rustfmt.toml"), "hard_max_width = 100\n").unwrap();
+
+    let cfg = onboarding_config(root);
+    let proposal = propose_onboarding(root, &cfg);
+
+    assert_eq!(proposal.profile, "full-factory");
+    assert_eq!(proposal.scan.projects.len(), 1);
+    assert!(proposal.scan.ci_files.is_empty());
+    // The Rust project proposes a `test` check.
+    assert!(
+        proposal.checks.iter().any(|c| c.name == "test"),
+        "no `test` check proposed: {:?}",
+        proposal.checks
+    );
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a root
+/// Node project plus a Python project, both with tests and no existing
+/// CI, recommends `gradual` (more than one project directory).
+#[test]
+fn onboarding_node_and_python_recommends_gradual() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A root Node project with a real `test` script.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    // A Python project under `tools/py` with a `tests` directory.
+    std::fs::create_dir_all(root.join("tools/py/tests")).unwrap();
+    std::fs::write(
+        root.join("tools/py/pyproject.toml"),
+        "[project]\nname = \"py\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tools/py/tests/test_a.py"),
+        "def test_a():\n    assert True\n",
+    )
+    .unwrap();
+
+    let cfg = onboarding_config(root);
+    let proposal = propose_onboarding(root, &cfg);
+
+    assert_eq!(proposal.profile, "gradual");
+    assert_eq!(proposal.scan.projects.len(), 2);
+    assert!(proposal.scan.ci_files.is_empty());
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a repo
+/// with no detectable tests recommends `qa-only`.
+#[test]
+fn onboarding_no_tests_recommends_qa_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // No stack markers: no project directories, no checks.
+    std::fs::write(root.join("README.md"), "# fixture\n").unwrap();
+
+    let cfg = onboarding_config(root);
+    let proposal = propose_onboarding(root, &cfg);
+
+    assert_eq!(proposal.profile, "qa-only");
+    assert!(proposal.scan.projects.is_empty());
+    assert!(proposal.checks.is_empty());
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a
+/// config with non-empty `[[qa.checks]]` keeps exactly those checks in
+/// the `propose_onboarding` proposal, and the proposed `fabricate.toml`
+/// writes the configured checks.
+#[test]
+fn onboarding_configured_checks_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A Rust fixture that would otherwise propose `fmt` and `test`.
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rustfmt.toml"), "hard_max_width = 100\n").unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "onboarding"
+state_root = "{root}/state"
+
+[[qa.checks]]
+name = "custom-a"
+command = ["make", "check-a"]
+path = "svc/a"
+
+[[qa.checks]]
+name = "custom-b"
+command = ["make", "check-b"]
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(!cfg.qa.checks.is_empty());
+
+    let proposal = propose_onboarding(root, &cfg);
+
+    // Exactly the configured checks, same names, commands, paths, order.
+    let checks: Vec<(&str, Option<&str>, Vec<String>)> = proposal
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.as_deref(), c.command.clone()))
+        .collect();
+    assert_eq!(
+        checks,
+        vec![
+            (
+                "custom-a",
+                Some("svc/a"),
+                vec!["make".to_owned(), "check-a".to_owned()]
+            ),
+            (
+                "custom-b",
+                None,
+                vec!["make".to_owned(), "check-b".to_owned()]
+            ),
+        ]
+    );
+
+    // The proposed `fabricate.toml` writes the configured checks.
+    let parsed = Config::from_toml_str(&proposal.toml_text).unwrap();
+    let parsed_checks: Vec<(&str, Option<&str>)> = parsed
+        .qa
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.path.as_deref()))
+        .collect();
+    assert_eq!(
+        parsed_checks,
+        vec![("custom-a", Some("svc/a")), ("custom-b", None)]
+    );
+}
+
+/// Local CI runner (specs/repo-onboarding-scan.md, GH-100): a check with
+/// `path = "sub"` runs with its working directory at `<worktree>/sub`,
+/// so a script that passes only inside `sub/` passes the run.
+#[test]
+fn onboarding_runner_pathed_check_runs_in_subdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout whose `sub/` holds a script that passes only when
+    // run with its working directory at `sub/`.
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(checkout.join("sub")).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("sub/only_in_sub.txt"), "marker\n").unwrap();
+    std::fs::write(
+        checkout.join("sub/check.sh"),
+        "#!/bin/sh\ntest -f only_in_sub.txt || exit 1\nexit 0\n",
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "sub check"]);
+    git_run(&checkout, &["branch", "sub-branch"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "sub-check"
+command = ["sh", "check.sh"]
+path = "sub"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("sub-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the pathed check should pass: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+    let checks = record["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["name"], json!("sub-check"));
+    assert_eq!(checks[0]["status"], json!("pass"));
+}
+
+/// Local CI runner (specs/repo-onboarding-scan.md, GH-100): a check
+/// whose `path` is missing from the worktree fails the run with an
+/// excerpt naming the missing path.
+#[test]
+fn onboarding_runner_missing_path_fails_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "base"]);
+    git_run(&checkout, &["branch", "missing-branch"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "missing-check"
+command = ["sh", "run_test.sh"]
+path = "missing"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("missing-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the missing path should fail the run: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("fail"));
+    let checks = record["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["name"], json!("missing-check"));
+    assert_eq!(checks[0]["status"], json!("fail"));
+    assert!(
+        checks[0]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing"),
+        "the excerpt does not name the missing path: {:?}",
+        checks[0]["excerpt"]
+    );
+}
+
+/// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a
+/// `[[qa.checks]]` `path` that is not relative, or that contains `..`,
+/// is rejected at config load with an error naming the check.
+#[test]
+fn onboarding_invalid_check_path_is_rejected_at_config_load() {
+    // `path = "../x"` contains `..`.
+    let bad = r#"
+[factory]
+name = "onboarding"
+state_root = "state"
+
+[[qa.checks]]
+name = "bad-dotdot"
+command = ["make", "check"]
+path = "../x"
+"#;
+    match Config::from_toml_str(bad) {
+        Err(ConfigError::Qa(msg)) => {
+            assert!(msg.contains("bad-dotdot"), "{msg}");
+            assert!(msg.contains(".."), "{msg}");
+        }
+        other => panic!("expected Qa error, got {other:?}"),
+    }
+
+    // An absolute path.
+    let bad = r#"
+[factory]
+name = "onboarding"
+state_root = "state"
+
+[[qa.checks]]
+name = "bad-abs"
+command = ["make", "check"]
+path = "/etc/passwd"
+"#;
+    match Config::from_toml_str(bad) {
+        Err(ConfigError::Qa(msg)) => {
+            assert!(msg.contains("bad-abs"), "{msg}");
+        }
+        other => panic!("expected Qa error, got {other:?}"),
     }
 }
 

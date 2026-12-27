@@ -154,12 +154,19 @@ fn markers(root: &Path) -> Vec<&'static str> {
     found
 }
 
-fn make_target(root: &Path, name: &str) -> bool {
+/// Whether any `Makefile`, `makefile` or `GNUmakefile` in `root` defines
+/// a target named `name` (a line starting with `name:`).
+pub fn make_target(root: &Path, name: &str) -> bool {
     ["Makefile", "makefile", "GNUmakefile"].iter().any(|f| {
         read(root, f)
             .lines()
             .any(|l| l.starts_with(&format!("{name}:")))
     })
+}
+
+/// Whether the `Cargo.toml` in `dir` declares a Cargo workspace.
+pub fn is_cargo_workspace(dir: &Path) -> bool {
+    read(dir, "Cargo.toml").contains("[workspace]")
 }
 
 fn defaults(lang: &str, root: &Path) -> (String, Commands) {
@@ -263,6 +270,52 @@ fn defaults(lang: &str, root: &Path) -> (String, Commands) {
     (tool.to_owned(), cmds)
 }
 
+/// `.fabricate/readiness.toml` in the repo: the same commands, set by the
+/// repo itself. An unreadable file is reported in `notes` and read as
+/// empty.
+fn repo_file(root: &Path, notes: &mut Vec<String>) -> RepoFile {
+    match fs::read_to_string(root.join(".fabricate/readiness.toml")) {
+        Ok(t) => toml::from_str::<RepoFile>(&t).unwrap_or_else(|e| {
+            notes.push(format!(".fabricate/readiness.toml is unreadable: {e}"));
+            RepoFile::default()
+        }),
+        Err(_) => RepoFile::default(),
+    }
+}
+
+/// The command precedence `detect` applies: a command in the factory
+/// config beats one in the repo's `.fabricate/readiness.toml`, which
+/// beats detection.
+fn apply_precedence(cmds: &mut Commands, cfg: &ReadinessConfig, repo: &RepoFile) {
+    let pick = |factory: &Cmd, repo: &Cmd, found: &mut Option<Cmd>| {
+        if !factory.is_empty() {
+            *found = Some(factory.clone());
+        } else if !repo.is_empty() {
+            *found = Some(repo.clone());
+        }
+    };
+    pick(&cfg.build, &repo.build, &mut cmds.build);
+    pick(&cfg.test, &repo.test, &mut cmds.test);
+    pick(&cfg.lint, &repo.lint, &mut cmds.lint);
+    cmds.smoke = if cfg.smoke.is_empty() {
+        repo.smoke.clone()
+    } else {
+        cfg.smoke.clone()
+    };
+}
+
+/// The commands for `lang` at `root` with the same precedence `detect`
+/// uses — the factory config's commands, then the repo's
+/// `.fabricate/readiness.toml`, then the language defaults — regardless
+/// of which markers are present.
+pub fn commands_for(lang: &str, root: &Path, cfg: &ReadinessConfig) -> Commands {
+    let (_, mut cmds) = defaults(lang, root);
+    let mut notes = Vec::new();
+    let repo = repo_file(root, &mut notes);
+    apply_precedence(&mut cmds, cfg, &repo);
+    cmds
+}
+
 /// Detect the language, tool, tests and lint of the repo at `root`. A
 /// command in the factory config beats one in the repo's
 /// `.fabricate/readiness.toml`, which beats detection.
@@ -284,29 +337,8 @@ pub fn detect(root: &Path, cfg: &ReadinessConfig) -> Detected {
         det.commands = cmds;
     }
     det.language = primary;
-    let repo_file = match fs::read_to_string(root.join(".fabricate/readiness.toml")) {
-        Ok(t) => toml::from_str::<RepoFile>(&t).unwrap_or_else(|e| {
-            det.notes
-                .push(format!(".fabricate/readiness.toml is unreadable: {e}"));
-            RepoFile::default()
-        }),
-        Err(_) => RepoFile::default(),
-    };
-    let pick = |factory: &Cmd, repo: &Cmd, found: &mut Option<Cmd>| {
-        if !factory.is_empty() {
-            *found = Some(factory.clone());
-        } else if !repo.is_empty() {
-            *found = Some(repo.clone());
-        }
-    };
-    pick(&cfg.build, &repo_file.build, &mut det.commands.build);
-    pick(&cfg.test, &repo_file.test, &mut det.commands.test);
-    pick(&cfg.lint, &repo_file.lint, &mut det.commands.lint);
-    det.commands.smoke = if cfg.smoke.is_empty() {
-        repo_file.smoke
-    } else {
-        cfg.smoke.clone()
-    };
+    let repo = repo_file(root, &mut det.notes);
+    apply_precedence(&mut det.commands, cfg, &repo);
     det
 }
 
@@ -331,6 +363,178 @@ fn walk_files(root: &Path) -> Vec<String> {
     go(root, root, &mut out);
     out.sort();
     out
+}
+
+// ---- the repo onboarding scan (specs/repo-onboarding-scan.md, GH-100)
+
+/// One project directory of an onboarding scan: a directory that directly
+/// holds at least one stack marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnboardingProject {
+    /// `"."` for the repo root, otherwise the `/`-separated relative
+    /// path.
+    pub path: String,
+    /// The stacks present directly in the directory, in the order
+    /// `cargo`, `node`, `php`, `python`, `go`, `expo`, `make`.
+    pub stacks: Vec<String>,
+}
+
+/// The onboarding scan of a repo: the project directories and their
+/// stacks, and the existing CI and compose files. Everything is only
+/// recorded: nothing is created, and no hosted CI workflow is ever
+/// written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OnboardingScan {
+    /// The project directories, sorted by path.
+    pub projects: Vec<OnboardingProject>,
+    /// The existing CI files, repo-relative, sorted.
+    pub ci_files: Vec<String>,
+    /// The compose files, repo-relative, sorted.
+    pub compose_files: Vec<String>,
+}
+
+/// Every directory under `root` as a `/`-separated relative path, `"."`
+/// for the root itself, skipping the same directories `walk_files`
+/// skips. Sorted by path.
+fn walk_dirs(root: &Path) -> Vec<String> {
+    fn go(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() && !IGNORED.contains(&name.as_str()) {
+                if let Ok(rel) = p.strip_prefix(base) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+                go(base, &p, out);
+            }
+        }
+    }
+    let mut out = vec![".".to_owned()];
+    go(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// The stacks present directly in `dir`, in the deterministic order
+/// `cargo`, `node`, `php`, `python`, `go`, `expo`, `make`.
+fn project_stacks(dir: &Path) -> Vec<&'static str> {
+    let mut stacks = Vec::new();
+    if has(dir, "Cargo.toml") {
+        stacks.push("cargo");
+    }
+    if has(dir, "package.json") {
+        stacks.push("node");
+    }
+    if [
+        "composer.json",
+        "phpunit.xml",
+        "phpunit.xml.dist",
+        "symfony.lock",
+    ]
+    .iter()
+    .any(|m| has(dir, m))
+    {
+        stacks.push("php");
+    }
+    if [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "Pipfile",
+    ]
+    .iter()
+    .any(|m| has(dir, m))
+    {
+        stacks.push("python");
+    }
+    if has(dir, "go.mod") {
+        stacks.push("go");
+    }
+    // An Expo project is a Node project with an `eas.json`.
+    if has(dir, "eas.json") {
+        stacks.push("expo");
+    }
+    if ["Makefile", "makefile", "GNUmakefile"]
+        .iter()
+        .any(|m| has(dir, m))
+    {
+        stacks.push("make");
+    }
+    stacks
+}
+
+/// The known existing-CI files, probed directly at the repo root (the
+/// dot-directories they live in are not walked for this).
+const CI_FILES: &[&str] = &[
+    "Jenkinsfile",
+    ".gitlab-ci.yml",
+    ".circleci/config.yml",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    ".travis.yml",
+];
+
+/// The compose files, probed directly at the repo root.
+const COMPOSE_FILES: &[&str] = &[
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+];
+
+/// Scan the repo at `root` for the onboarding report: the project
+/// directories (the root and the sub-directories that directly hold a
+/// stack marker, skipping the directories `walk_files` skips) and their
+/// stacks, the existing CI files (the known CI configs and the files
+/// directly under `.github/workflows/`) and the compose files, all
+/// recorded and sorted. Pure and deterministic: it reads the repo and
+/// writes nothing.
+pub fn scan_onboarding(root: &Path) -> OnboardingScan {
+    let mut projects = Vec::new();
+    for rel in walk_dirs(root) {
+        let dir = if rel == "." {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        let stacks = project_stacks(&dir);
+        if !stacks.is_empty() {
+            projects.push(OnboardingProject {
+                path: rel,
+                stacks: stacks.into_iter().map(|s| s.to_owned()).collect(),
+            });
+        }
+    }
+    let mut ci_files: Vec<String> = CI_FILES
+        .iter()
+        .filter(|f| root.join(**f).is_file())
+        .map(|f| (*f).to_owned())
+        .collect();
+    let workflows = root.join(".github").join("workflows");
+    if let Ok(rd) = fs::read_dir(&workflows) {
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    ci_files.push(format!(".github/workflows/{name}"));
+                }
+            }
+        }
+    }
+    ci_files.sort();
+    let mut compose_files: Vec<String> = COMPOSE_FILES
+        .iter()
+        .filter(|f| root.join(**f).is_file())
+        .map(|f| (*f).to_owned())
+        .collect();
+    compose_files.sort();
+    OnboardingScan {
+        projects,
+        ci_files,
+        compose_files,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
