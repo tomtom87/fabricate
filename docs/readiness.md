@@ -226,6 +226,31 @@ naming the reason, and writes no baseline.
 The probe is a library function; the `fabricated onboard` CLI and the
 Onboarding PR (never mutating main) are L18c.
 
+## `fabricated onboard` (L18c)
+
+`fabricated onboard [<path>] [--pr] [--branch <name>]` runs the L18b
+probe on the git repo at `<path>` (the `[repo] checkout` when set, else
+the current directory) and writes the Onboarding Report to
+`<state_root>/onboarding/report.md` and the proposed config to
+`<state_root>/onboarding/fabricate.toml` (the probe also writes
+`baseline.json` there), then prints a JSON summary: the probed
+`commit`, the recommended `profile`, one `{"name", "status"}` entry per
+probed check, the absolute paths `baseline`, `report` and
+`proposed_config`, and `pr` (null without `--pr`). A probe failure
+(for example a path that is not a git repository) exits non-zero and
+writes nothing.
+
+With `--pr` (and `--branch <name>`, default `fabricate/onboarding`) it
+opens the Onboarding PR: the report and the proposed config are
+committed on the new branch in a scratch worktree
+(`<worktrees root>/onboard-pr`, removed afterwards) as `ONBOARDING.md`
+plus `fabricate.toml` — or `fabricate.onboarding.toml` when the commit
+already has a `fabricate.toml`, which is never overwritten — only that
+branch is pushed, and the pull request is opened against the base
+branch through the forge (an already open one from the branch is
+reused). The repo's working tree, current branch, HEAD and the base
+branch are never changed.
+
 ## Not built yet
 
 - Languages beyond python and rust for scaffolding; a Node or Go scaffold.

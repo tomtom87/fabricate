@@ -1946,6 +1946,218 @@ pub fn probe_onboarding(
 }
 
 // ----------------------------------------------------------------------
+// The Onboarding PR (specs/repo-onboarding-cli.md, GH-104, L18c):
+// commit the Onboarding Report and the proposed config on a new branch
+// built in a scratch worktree, push only that branch, and open (or
+// reuse) the Onboarding PR through the forge — never touching the
+// repo's working tree, current branch, HEAD or the base branch. No
+// timers (docs/RULES.md §1).
+
+/// The Onboarding PR: the branch it lives on, its URL, its number
+/// (when the forge gave one) and whether an already open PR was reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OnboardingPr {
+    /// The branch the report and the proposed config were committed on.
+    pub branch: String,
+    /// The pull request's URL.
+    pub url: String,
+    /// The pull request's number, when the forge reported one.
+    pub number: Option<u64>,
+    /// True when an already open PR from `branch` was reused.
+    pub reused: bool,
+}
+
+/// Open the Onboarding PR for the git repo at `root`:
+///
+/// 1. `[repo]` must be configured (the forge's owner and name); the
+///    base branch is `cfg.merge.base()` and the remote `cfg.merge.remote()`.
+/// 2. `branch` must not equal the base branch and must not exist
+///    locally (`refs/heads/<branch>`) or on the remote (`git
+///    ls-remote --heads <remote> <branch>`): it is never rewritten or
+///    force-pushed.
+/// 3. A scratch worktree `<worktrees root>/onboard-pr` is added on a
+///    new `branch` at `probe.commit` (a stale worktree at that path is
+///    removed first); every file write and the commit happen only
+///    there.
+/// 4. `ONBOARDING.md` carries `probe.report`, and the proposed config
+///    is written as `fabricate.toml` — or
+///    `fabricate.onboarding.toml` when the commit already has a
+///    `fabricate.toml`, which is never overwritten.
+/// 5. The commit is made under the configured `[merge]` author (as
+///    [`crate::worker::git_in`] applies it) and only `branch` is
+///    pushed to the remote, never the base branch.
+/// 6. The PR is opened through [`crate::forge::forge_for`]: an open PR
+///    from `branch` is reused (`reused = true`), otherwise one is
+///    opened with head `branch`, base the base branch, title
+///    `Onboard with Fabricate` and body `probe.report`.
+/// 7. The scratch worktree is removed (on success and on failure),
+///    leaving the repo's working tree, current branch and HEAD and the
+///    base branch (locally and on the remote) unchanged.
+///
+/// Any git or forge failure returns `Err` naming the reason.
+pub fn open_onboarding_pr(
+    cfg: &crate::config::Config,
+    root: &Path,
+    probe: &OnboardingProbe,
+    proposed_toml: &str,
+    branch: &str,
+) -> Result<OnboardingPr, String> {
+    // The forge's owner and name come from `[repo]`.
+    let repo = cfg.repo.as_ref().ok_or_else(|| {
+        "no [repo] is configured: the Onboarding PR needs the forge's owner and name".to_owned()
+    })?;
+    let base = cfg.merge.base();
+    let remote = cfg.merge.remote();
+
+    // The branch must not be the base branch and must not exist: it is
+    // never rewritten or force-pushed.
+    if branch == base {
+        return Err(format!(
+            "`{branch}` is the base branch; the Onboarding PR needs a different branch"
+        ));
+    }
+    let (ok, _out) = crate::worker::git_in(
+        cfg,
+        root,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    );
+    if ok {
+        return Err(format!(
+            "branch `{branch}` already exists locally; it is never rewritten"
+        ));
+    }
+    let (ok, out) = crate::worker::git_in(cfg, root, &["ls-remote", "--heads", remote, branch]);
+    if ok && !out.trim().is_empty() {
+        return Err(format!(
+            "branch `{branch}` already exists on `{remote}`; it is never rewritten"
+        ));
+    }
+
+    // The scratch worktree on the new branch at the probed commit:
+    // create the worktrees root (nothing on this path creates it, and
+    // `git worktree add` does not create missing parents), remove a
+    // stale worktree at that path first, and add the worktree.
+    let scratch = cfg.worktrees_root().join("onboard-pr");
+    if let Err(e) = std::fs::create_dir_all(cfg.worktrees_root()) {
+        return Err(format!(
+            "cannot create {}: {e}",
+            cfg.worktrees_root().display()
+        ));
+    }
+    if scratch.exists() {
+        let stale = scratch.display().to_string();
+        crate::worker::git_in(cfg, root, &["worktree", "remove", "--force", &stale]);
+        crate::worker::git_in(cfg, root, &["worktree", "prune"]);
+        if scratch.exists() {
+            // A leftover directory no longer registered as a worktree.
+            if let Err(e) = std::fs::remove_dir_all(&scratch) {
+                return Err(format!("cannot remove the stale worktree {stale}: {e}"));
+            }
+        }
+    }
+    let scratch_path = scratch.display().to_string();
+    let add = [
+        "worktree",
+        "add",
+        "-b",
+        branch,
+        scratch_path.as_str(),
+        probe.commit.as_str(),
+    ];
+    let (ok, out) = crate::worker::git_in(cfg, root, &add);
+    if !ok {
+        return Err(format!("worktree add failed: {}", out.trim()));
+    }
+    // The scratch worktree is removed when the guard drops, on success
+    // or on failure: the repo's working tree, current branch and HEAD
+    // stay unchanged.
+    let _guard = ScratchGuard {
+        cfg,
+        root,
+        scratch: scratch_path,
+    };
+
+    // The report and the proposed config, written only in the scratch
+    // worktree. An existing fabricate.toml is never overwritten: the
+    // proposal goes to fabricate.onboarding.toml instead.
+    let toml_name = if scratch.join("fabricate.toml").exists() {
+        "fabricate.onboarding.toml"
+    } else {
+        "fabricate.toml"
+    };
+    std::fs::write(scratch.join("ONBOARDING.md"), &probe.report)
+        .map_err(|e| format!("cannot write ONBOARDING.md in the worktree: {e}"))?;
+    std::fs::write(scratch.join(toml_name), proposed_toml)
+        .map_err(|e| format!("cannot write {toml_name} in the worktree: {e}"))?;
+    let (ok, out) = crate::worker::git_in(cfg, &scratch, &["add", "ONBOARDING.md", toml_name]);
+    if !ok {
+        return Err(format!("git add failed: {}", out.trim()));
+    }
+    let (ok, out) = crate::worker::git_in(
+        cfg,
+        &scratch,
+        &[
+            "commit",
+            "-m",
+            "Onboard with Fabricate: Day-0 baseline and proposed QA checks",
+        ],
+    );
+    if !ok {
+        return Err(format!("commit failed: {}", out.trim()));
+    }
+
+    // Push only the branch, never the base branch.
+    let (ok, out) = crate::worker::git_in(
+        cfg,
+        root,
+        &[
+            "push",
+            remote,
+            &format!("refs/heads/{branch}:refs/heads/{branch}"),
+        ],
+    );
+    if !ok {
+        return Err(format!("push {branch} failed: {}", out.trim()));
+    }
+
+    // The PR through the forge: reuse an open one from `branch`, else
+    // open one against the base branch.
+    let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
+    let repo_ref = crate::forge::RepoRef {
+        owner: repo.owner.clone(),
+        name: repo.name.clone(),
+    };
+    match forge
+        .find_open(&repo_ref, branch)
+        .map_err(|e| e.to_string())?
+    {
+        Some(pr) => Ok(OnboardingPr {
+            branch: branch.to_owned(),
+            url: pr.url,
+            number: pr.number,
+            reused: true,
+        }),
+        None => {
+            let pr = forge
+                .open(&crate::forge::PullRequestSpec {
+                    repo: repo_ref,
+                    head: branch.to_owned(),
+                    base: base.to_owned(),
+                    title: "Onboard with Fabricate".to_owned(),
+                    body: probe.report.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(OnboardingPr {
+                branch: branch.to_owned(),
+                url: pr.url,
+                number: pr.number,
+                reused: false,
+            })
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
 // The local CI runner (specs/qa-local-ci-runner.md, GH-95): when the
 // `[repo] checkout` is a git repository, the qa stage runs every started
 // `ci` run to completion. Each run checks the record's `ref` out into a
