@@ -761,22 +761,52 @@ fn run_backlog(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::V
     }
 }
 
+/// The qa lane's slots: from `<state_root>/state/lanes/<lane>.json` when
+/// the lane file is recorded (read-only, no lock), else the configured
+/// lane's slots, else 1.
+fn qa_lane_slots(cfg: &Config, state_root: &Path) -> u32 {
+    let Some(lane) = cfg.lanes.iter().find(|l| l.stage == Some(Stage::Qa)) else {
+        return 1;
+    };
+    let reader = crate::lanes::LaneReader::new(state_root, &cfg.lanes);
+    match reader.load(&lane.name) {
+        Ok(state) => state.slots,
+        Err(_) => lane.slots,
+    }
+}
+
+/// The slot of the run `record` is in, if it is running: the record's own
+/// slot when it is running, else the slot of the run it shares.
+fn qa_run_slot(state_root: &Path, record: &crate::qa::QaRecord) -> Option<u32> {
+    if record.state == crate::qa::QaState::Running {
+        return record.slot;
+    }
+    let shared = record.shared_with.as_deref()?;
+    let run = crate::qa::read_record(state_root, shared).ok()?;
+    match run.state {
+        crate::qa::QaState::Running => run.slot,
+        crate::qa::QaState::Queued => None,
+    }
+}
+
 /// The `qa` stage (docs/workers.md): on a `land.requested` or a
-/// `qa.requested` it reads the queued record named by the event's
-/// `request_id` from `<state_root>/state/qa/<request_id>.json`, re-runs
-/// the scheduler over every queued record (starting any queued record —
-/// including a held background record — whose slot is free, and recording
-/// the schedule durably), then announces: for `land.requested`,
-/// `land.queued` with at least `request_id` (plus `slot` when that record
-/// is running); for `qa.requested`, `qa.started` with `request_id` and
+/// `qa.requested` it reads the record named by the event's `request_id`
+/// from `<state_root>/state/qa/<request_id>.json`, re-runs the scheduler
+/// over every record on disk (deduplicating identical runs and starting
+/// any queued record — including a held background record — whose slot is
+/// free), then announces from the record's current state: for
+/// `land.requested`, `land.queued` with at least `request_id`, plus
+/// `slot` when that record is running and `shared_with` when it was
+/// deduplicated; for `qa.requested`, `qa.started` with `request_id` and
 /// `slot` when that record (or the run it shares) is running, otherwise
 /// `qa.deferred` with `request_id`, so the job succeeds and the record
-/// stays queued. `job.finished` is a scheduler kind that is never routed
-/// to a lane, so a freed QA slot is picked up on the next qa-stage claim.
-/// It reads the state root, not the repo checkout. Any other kind fails
-/// the job, and a missing or non-string `request_id`, or a missing,
-/// invalid or path-traversal record, fails the job with that error. No
-/// timers, no polling (RULES.md §1, §5).
+/// stays queued. A record that is already running (a re-claim) announces
+/// as running. `job.finished` is a scheduler kind that is never routed to
+/// a lane, so a freed QA slot is picked up on the next qa-stage claim. It
+/// reads the state root, not the repo checkout. Any other kind fails the
+/// job, and a missing or non-string `request_id`, or a missing, invalid or
+/// path-traversal record, fails the job with that error. No timers, no
+/// polling (RULES.md §1, §5).
 fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
     if job.kind != crate::qa::LAND_REQUESTED && job.kind != crate::qa::QA_REQUESTED {
         return Err(format!(
@@ -790,38 +820,35 @@ fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .ok_or_else(|| format!("`{}` payload needs `request_id`", job.kind))?;
-    let record = crate::qa::read_record(&cfg.factory.state_root, &request_id)?;
-    match record.state {
-        crate::qa::QaState::Queued => {
-            // The qa lane's slots: the budget when `[qa] slots` is `auto`.
-            let lane_slots = cfg
-                .lanes
-                .iter()
-                .find(|l| l.stage == Some(Stage::Qa))
-                .map(|l| l.slots)
-                .unwrap_or(1);
-            // Re-run the scheduler over every queued record: it starts any
-            // queued record (including a held background record) whose
-            // slot is free, and records the schedule durably. No timers,
-            // no polling (RULES.md §1, §5).
-            let slot =
-                crate::qa::schedule_qa(&cfg.factory.state_root, &cfg.qa, lane_slots, &record)
-                    .map_err(|e| e.to_string())?;
-            if job.kind == crate::qa::LAND_REQUESTED {
-                let mut payload = json!({ "request_id": record.request_id });
-                if let Some(slot) = slot {
-                    payload["slot"] = json!(slot);
-                }
-                Ok(("land.queued", payload))
-            } else {
-                match slot {
-                    Some(slot) => Ok((
-                        "qa.started",
-                        json!({ "request_id": record.request_id, "slot": slot }),
-                    )),
-                    None => Ok(("qa.deferred", json!({ "request_id": record.request_id }))),
-                }
+    let state_root = &cfg.factory.state_root;
+    // The record must exist and be readable before the scheduler runs.
+    crate::qa::read_record(state_root, &request_id)?;
+    // Re-run the scheduler over every record on disk: it starts any queued
+    // record (including a held background record) whose slot is free. No
+    // timers, no polling (RULES.md §1, §5).
+    crate::qa::schedule_qa(state_root, &cfg.qa, qa_lane_slots(cfg, state_root))
+        .map_err(|e| e.to_string())?;
+    // Announce from the record's current state: a re-claimed record that
+    // is already running announces as running.
+    let record = crate::qa::read_record(state_root, &request_id)?;
+    if job.kind == crate::qa::LAND_REQUESTED {
+        let mut payload = json!({ "request_id": record.request_id });
+        if record.state == crate::qa::QaState::Running {
+            if let Some(slot) = record.slot {
+                payload["slot"] = json!(slot);
             }
+        }
+        if let Some(shared) = &record.shared_with {
+            payload["shared_with"] = json!(shared);
+        }
+        Ok(("land.queued", payload))
+    } else {
+        match qa_run_slot(state_root, &record) {
+            Some(slot) => Ok((
+                "qa.started",
+                json!({ "request_id": record.request_id, "slot": slot }),
+            )),
+            None => Ok(("qa.deferred", json!({ "request_id": record.request_id }))),
         }
     }
 }
