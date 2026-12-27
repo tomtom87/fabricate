@@ -232,6 +232,31 @@ verdict of a record with `ci`, where the checks decide and the fuzz
 result is only stored; records whose jobs do not include `fuzz` are
 unchanged.
 
+**Testgen job (L12a).** When a started record's `jobs` include
+`testgen`, the runner runs `[qa] testgen_cmd` in the scratch worktree,
+reusing the check runner (the deploy hook's watchdog process, stdin
+closed, output scrubbed of every secret), with the record's changed
+files (the impact job's changed-file rule) appended as extra
+arguments. On exit 0 the command's scrubbed stdout is saved as the
+proposed tests at
+`<state_root>/state/qa/<request_id>/proposed-tests.md` and the record
+carries `testgen: {"status": "proposed", "artifact": <that path>,
+"changed_files": [...]}`; the proposals are artifacts only, never
+written into the checkout or committed. An empty `testgen_cmd` stores
+`testgen: {"status": "skipped", "reason": "no testgen_cmd
+configured"}`, a tool that cannot start stores
+`testgen: {"status": "skipped", "reason": "missing tool:
+<program>"}` (the program is `testgen_cmd[0]`), a command that did not
+run stores `skipped` with the runner's reason, a non-zero exit or a
+kill stores `skipped` with the scrubbed output as the reason, and an
+I/O error writing the artifact stores `testgen: {"status": "skipped",
+"reason": "cannot write artifact: <error>"}`; none of these fails the
+run. A testgen-only record (no `ci` job) runs no checks and ends
+`passed` with verdict `pass`; testgen never changes the verdict of a
+run that also runs `ci`, where the checks decide and the testgen
+result is only stored; records whose jobs do not include `testgen`
+are unchanged.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,

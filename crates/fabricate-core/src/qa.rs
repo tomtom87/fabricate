@@ -155,6 +155,13 @@ pub struct QaRecord {
     /// absent when the `fuzz` job did not run or did not crash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repro_tests: Option<Vec<String>>,
+    /// The testgen job's result (specs/qa-testgen-job.md, GH-113): the
+    /// proposed tests' outcome — `proposed` (with the saved
+    /// `proposed-tests.md` artifact path and the record's changed
+    /// files) or `skipped` (with the reason); absent when the
+    /// `testgen` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testgen: Option<QaTestgenResult>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
@@ -197,6 +204,30 @@ pub struct QaFuzzResult {
     /// on `pass` and `skipped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_input: Option<String>,
+}
+
+/// The result of the testgen job (specs/qa-testgen-job.md, GH-113):
+/// the proposed tests' outcome — `proposed` with the saved
+/// `proposed-tests.md` artifact path and the record's changed files,
+/// or `skipped` with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaTestgenResult {
+    /// `"proposed"` or `"skipped"`.
+    pub status: String,
+    /// The saved proposed tests artifact path, when `status` is
+    /// `"proposed"`; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    /// The record's changed files (the impact job's changed-file rule)
+    /// appended to the command, when `status` is `"proposed"`; absent
+    /// on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<Vec<String>>,
+    /// The skip reason, when `status` is `"skipped"`; absent on
+    /// `proposed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The result of one check that ran in a local CI run.
@@ -280,6 +311,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         deps: None,
         fuzz: None,
         repro_tests: None,
+        testgen: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -884,6 +916,12 @@ pub struct QaConfig {
     /// final argument).
     #[serde(default)]
     pub fuzz_cmd: Vec<String>,
+    /// The test-writing command a QA run runs (for example
+    /// `["cargo", "test", "--no-run"]`); the record's changed files
+    /// (the impact job's changed-file rule) are appended as extra
+    /// arguments.
+    #[serde(default)]
+    pub testgen_cmd: Vec<String>,
     /// The code grinder (the `grinder` job).
     #[serde(default)]
     pub grinder: QaGrinderConfig,
@@ -2245,15 +2283,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci`, `impact`, `deps` or `fuzz` run to
-/// completion.
+/// Run every started `ci`, `impact`, `testgen`, `deps` or `fuzz` run
+/// to completion.
 /// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
 /// missing (today's behaviour); otherwise a progress-bounded loop (no
 /// timers) that finds every record with `state = running`, no
-/// `shared_with`, and `"ci"`, `"impact"`, `"deps"` or `"fuzz"` in
-/// `jobs` (the remaining background jobs are later slices and are
-/// left running), runs each, then re-runs [`schedule_qa`] with the
-/// same lane-slot budget the qa stage uses so freed slots start
+/// `shared_with`, and `"ci"`, `"impact"`, `"testgen"`, `"deps"` or
+/// `"fuzz"` in `jobs` (the remaining background jobs are later slices
+/// and are left running), runs each, then re-runs [`schedule_qa`] with
+/// the same lane-slot budget the qa stage uses so freed slots start
 /// waiting records, repeating until no runnable record is left.
 ///
 /// Per run: the record's `ref` is resolved in the checkout
@@ -2305,10 +2343,9 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
             .filter(|r| {
                 r.state == QaState::Running
                     && r.shared_with.is_none()
-                    && r.request
-                        .jobs
-                        .iter()
-                        .any(|j| j == "ci" || j == "impact" || j == "deps" || j == "fuzz")
+                    && r.request.jobs.iter().any(|j| {
+                        j == "ci" || j == "impact" || j == "testgen" || j == "deps" || j == "fuzz"
+                    })
             })
             .cloned()
             .collect();
@@ -2518,11 +2555,105 @@ fn run_fuzz_job(
     )
 }
 
-/// Run one started `ci`, `impact`, `deps` or `fuzz` record to
-/// completion and store the result. The record always ends `passed` or
-/// `failed` with its `slot` cleared and one `qa.finished` emitted, so
-/// [`run_started`] always makes progress; only an unexpected I/O error
-/// writing a record returns `Err`.
+/// Run the testgen job (specs/qa-testgen-job.md, GH-113): `[qa]
+/// testgen_cmd` in `scratch` with the record's changed files (the
+/// impact job's changed-file rule) appended as extra arguments, through
+/// the check runner so the command runs under the deploy hook's
+/// watchdog process and its output is scrubbed of every secret. On
+/// exit 0 the command's scrubbed stdout is saved as the proposed tests
+/// at `<state_root>/state/qa/<request_id>/proposed-tests.md` —
+/// artifacts only, never written into the checkout or committed — and
+/// the result is `{"status": "proposed", "artifact": <that path>,
+/// "changed_files": [...]}`. An empty `testgen_cmd` stores a `skipped`
+/// result with reason `no testgen_cmd configured`; a tool that cannot
+/// start stores `skipped` with reason
+/// `missing tool: <testgen_cmd[0]>`; a command that did not run for any
+/// other reason stores `skipped` with the runner's reason; a non-zero
+/// exit or a kill stores `skipped` with the scrubbed output; and an I/O
+/// error writing the artifact stores `skipped` with reason
+/// `cannot write artifact: <error>`. None of these fails the run, and
+/// testgen never changes the verdict.
+fn run_testgen_job(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    rec: &QaRecord,
+    changed: &[String],
+) -> QaTestgenResult {
+    if cfg.qa.testgen_cmd.is_empty() {
+        return QaTestgenResult {
+            status: "skipped".to_owned(),
+            artifact: None,
+            changed_files: None,
+            reason: Some("no testgen_cmd configured".to_owned()),
+        };
+    }
+    // The command: `[qa] testgen_cmd` with the record's changed files
+    // appended as extra arguments.
+    let mut cmd = cfg.qa.testgen_cmd.clone();
+    cmd.extend(changed.iter().cloned());
+    let (ran, exit_code, scrubbed, cannot_start) = run_check(cfg, scratch, "testgen", &None, &cmd);
+    if cannot_start.is_some() {
+        return QaTestgenResult {
+            status: "skipped".to_owned(),
+            artifact: None,
+            changed_files: None,
+            reason: Some(format!("missing tool: {}", cfg.qa.testgen_cmd[0])),
+        };
+    }
+    if !ran {
+        // The command did not run for a reason other than cannot-start:
+        // skip with the runner's reason.
+        return QaTestgenResult {
+            status: "skipped".to_owned(),
+            artifact: None,
+            changed_files: None,
+            reason: Some(scrubbed),
+        };
+    }
+    if exit_code != Some(0) {
+        // A non-zero exit or a kill: skip with the scrubbed output.
+        return QaTestgenResult {
+            status: "skipped".to_owned(),
+            artifact: None,
+            changed_files: None,
+            reason: Some(scrubbed),
+        };
+    }
+    // Exit 0: save the command's scrubbed stdout as the proposed tests
+    // at the artifact path. Artifacts only: the checkout is never
+    // written and nothing is committed.
+    let artifacts_dir = cfg
+        .factory
+        .state_root
+        .join("state")
+        .join("qa")
+        .join(&rec.request_id);
+    let artifact_path = artifacts_dir.join("proposed-tests.md");
+    if let Err(e) = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&artifacts_dir)?;
+        std::fs::write(&artifact_path, &scrubbed)?;
+        Ok(())
+    })() {
+        return QaTestgenResult {
+            status: "skipped".to_owned(),
+            artifact: None,
+            changed_files: None,
+            reason: Some(format!("cannot write artifact: {e}")),
+        };
+    }
+    QaTestgenResult {
+        status: "proposed".to_owned(),
+        artifact: Some(artifact_path.display().to_string()),
+        changed_files: Some(changed.to_vec()),
+        reason: None,
+    }
+}
+
+/// Run one started `ci`, `impact`, `testgen`, `deps` or `fuzz` record
+/// to completion and store the result. The record always ends `passed`
+/// or `failed` with its `slot` cleared and one `qa.finished` emitted,
+/// so [`run_started`] always makes progress; only an unexpected I/O
+/// error writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -2608,10 +2739,17 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // of the files the record changes, from the module graph of the
     // checked-out commit. Impact never fails a run.
     let has_ci = rec.request.jobs.iter().any(|j| j == "ci");
-    let impact = rec.request.jobs.iter().any(|j| j == "impact").then(|| {
-        let changed = changed_files(cfg, checkout, &scratch, rec, &sha);
-        crate::code_graph::impact(&scratch, &changed)
-    });
+    let has_testgen = rec.request.jobs.iter().any(|j| j == "testgen");
+    // The record's changed files (the impact job's changed-file rule),
+    // computed when the impact or the testgen job runs.
+    let changed = (rec.request.jobs.iter().any(|j| j == "impact") || has_testgen)
+        .then(|| changed_files(cfg, checkout, &scratch, rec, &sha));
+    let impact = rec
+        .request
+        .jobs
+        .iter()
+        .any(|j| j == "impact")
+        .then(|| crate::code_graph::impact(&scratch, changed.as_deref().unwrap_or(&[])));
 
     // The deps job (specs/qa-deps-job.md, GH-108): `[qa] deps_cmd` in
     // the scratch worktree, reusing the check runner so the command
@@ -2672,10 +2810,27 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         (None, None)
     };
 
+    // The testgen job (specs/qa-testgen-job.md, GH-113): `[qa]
+    // testgen_cmd` in the scratch worktree with the record's changed
+    // files (the impact job's changed-file rule) appended as extra
+    // arguments, reusing the check runner so the command runs under the
+    // deploy hook's watchdog process and its output is scrubbed of
+    // every secret. On exit 0 the scrubbed stdout is saved as the
+    // proposed tests at
+    // `<state_root>/state/qa/<request_id>/proposed-tests.md` (artifacts
+    // only, never written into the checkout or committed); an empty
+    // `testgen_cmd`, a tool that cannot start, a command that did not
+    // run, a non-zero exit or a kill, or an I/O error writing the
+    // artifact stores a `skipped` result. Testgen never fails a run and
+    // never changes the verdict.
+    let testgen =
+        has_testgen.then(|| run_testgen_job(cfg, &scratch, rec, changed.as_deref().unwrap_or(&[])));
+
     // Without a `ci` job the run stores no checks: a fuzz crash ends it
     // `failed` with verdict `fail` and an excerpt naming the crash
     // input; a fuzz pass or skip keeps it `passed` with verdict `pass`
-    // and the impact, when computed.
+    // and the impact, when computed. A testgen result never changes the
+    // verdict.
     if !has_ci {
         let (state, excerpt) = match fuzz.as_ref().and_then(|f| f.crash_input.clone()) {
             Some(path) => (QaState::Failed, Some(format!("fuzz crash: {path}"))),
@@ -2695,6 +2850,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 deps,
                 fuzz,
                 repro_tests,
+                testgen,
             },
         );
     }
@@ -2770,6 +2926,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             deps,
             fuzz,
             repro_tests,
+            testgen,
         },
     )
 }
@@ -2888,6 +3045,7 @@ fn fail_run(
             deps: None,
             fuzz: None,
             repro_tests: None,
+            testgen: None,
         },
     )
 }
@@ -2915,6 +3073,9 @@ struct RunOutcome {
     /// The repro test paths saved for a fuzz crash; absent when the
     /// `fuzz` job did not run or did not crash.
     repro_tests: Option<Vec<String>>,
+    /// The testgen job's result; absent when the `testgen` job did not
+    /// run.
+    testgen: Option<QaTestgenResult>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -2945,8 +3106,9 @@ fn finish_run(
     // `checks` (absent without a `ci` job), `impact` (absent without the
     // `impact` job), `deps` (absent without the `deps` job), `fuzz`
     // and `repro_tests` (absent without the `fuzz` job, and `repro_tests`
-    // only on a crash), `excerpt` (absent on pass), and the slot
-    // cleared, so a finished record no longer occupies its slot.
+    // only on a crash), `testgen` (absent without the `testgen` job),
+    // `excerpt` (absent on pass), and the slot cleared, so a finished
+    // record no longer occupies its slot.
     let store = |record: &QaRecord| -> Result<(), String> {
         let mut done = record.clone();
         done.state = outcome.state;
@@ -2957,6 +3119,7 @@ fn finish_run(
         done.deps = outcome.deps.clone();
         done.fuzz = outcome.fuzz.clone();
         done.repro_tests = outcome.repro_tests.clone();
+        done.testgen = outcome.testgen.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
