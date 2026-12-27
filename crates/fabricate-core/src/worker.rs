@@ -372,6 +372,11 @@ pub fn run_stage(
     if stage == Stage::Backlog {
         return run_backlog(cfg, job);
     }
+    // The qa stage reads the queued record from the state root; it reads
+    // no repo of the factory's.
+    if stage == Stage::Qa {
+        return run_qa(cfg, job);
+    }
     let checkout = cfg
         .repo
         .as_ref()
@@ -552,7 +557,8 @@ pub fn run_stage(
         | Stage::PlantManager
         | Stage::Ci
         | Stage::MergeTrain
-        | Stage::Backlog => {
+        | Stage::Backlog
+        | Stage::Qa => {
             unreachable!("handled before the repo is read")
         }
         Stage::Merge => {
@@ -752,6 +758,35 @@ fn run_backlog(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::V
             ))
         }
         None => Ok(("backlog.empty", json!({}))),
+    }
+}
+
+/// The `qa` stage (docs/workers.md): on a `land.requested` it reads the
+/// queued record named by the event's `request_id` from
+/// `<state_root>/state/qa/<request_id>.json` and announces `land.queued`
+/// for it. It reads the state root, not the repo checkout. It does not
+/// rewrite the record and does not run CI in this slice (the scheduler is
+/// L5b). Any other kind fails the job, and a missing or non-string
+/// `request_id`, or a missing, invalid or path-traversal record, fails
+/// the job with that error. No timers, no polling (RULES.md §1, §5).
+fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
+    if job.kind != crate::qa::LAND_REQUESTED {
+        return Err(format!(
+            "the qa stage runs on `land.requested`, not `{}`",
+            job.kind
+        ));
+    }
+    let request_id = job
+        .payload
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("`{}` payload needs `request_id`", job.kind))?;
+    let record = crate::qa::read_record(&cfg.factory.state_root, &request_id)?;
+    match record.state {
+        crate::qa::QaState::Queued => {
+            Ok(("land.queued", json!({ "request_id": record.request_id })))
+        }
     }
 }
 

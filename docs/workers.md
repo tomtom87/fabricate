@@ -1,7 +1,7 @@
 # Workers
 
 The dispatcher routes events and hands out lane slots. It never does the
-work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`, `plant-manager`)
+work itself. A lane with a built-in `stage` (`spec-lint`, `grill`, `code`, `merge`, `readiness`, `wizard`, `gate`, `recipe`, `plant-manager`, `qa`)
 has its work done by **workers**: separate `fabricated work <lane>`
 processes. A slow reviewer or coder holds only its own lane.
 
@@ -46,6 +46,31 @@ worker (notify on pending/) ─ rename ─► active/<event_id>.json   (only one
 fabricated --config fabricate.toml run            # the dispatcher
 fabricated --config fabricate.toml work grill     # one worker per staged lane, as many as you like
 fabricated --config fabricate.toml work coder
+```
+
+## The `qa` stage
+
+The `qa` stage announces a queued QA record. On a `land.requested`
+claimed on a lane with `stage = "qa"`, it reads the record named by the
+event's `request_id` from `<state_root>/state/qa/<request_id>.json` and
+announces `land.queued` for it. It reads the state root, not the repo
+checkout; in this slice it only announces — it does not rewrite the
+record and does not run CI (the scheduler is L5b). The operator routes
+the wake events to the lane:
+
+```toml
+[[lanes]]
+name = "qa"
+slots = 1
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
 ```
 
 Tests: `crates/fabricate-core/tests/worker.rs` (handoff, exclusive claims,

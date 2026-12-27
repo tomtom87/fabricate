@@ -299,6 +299,14 @@ pub enum Stage {
     /// is false (the default: no forge call, nothing emitted), and a forge
     /// refusal or failure fails the job with the scrubbed reason.
     Backlog,
+    /// `land.requested` claimed on a lane with `stage = "qa"` -> read the
+    /// queued record named by the event's `request_id` from
+    /// `<state_root>/state/qa/<request_id>.json` and announce
+    /// `land.queued` for it. It reads the state root, not the repo
+    /// checkout; a missing, invalid or path-traversal `request_id` fails
+    /// the job with that error, and the record is not rewritten and no CI
+    /// runs in this slice (the scheduler is L5b).
+    Qa,
 }
 
 /// Where specs and plans live in the repo, and the spec size limits.

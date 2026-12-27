@@ -97,6 +97,11 @@ slots = 1
 name = "operator"
 slots = 1
 
+[[lanes]]
+name = "qa"
+slots = 1
+stage = "qa"
+
 [[routes]]
 kind = "spec.saved"
 lane = "specs"
@@ -128,6 +133,10 @@ lane = "coder"
 [[routes]]
 kind = "plan.escalated"
 lane = "operator"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
 "#,
         root = dir.path().display(),
         co = co.display(),
@@ -158,7 +167,7 @@ impl Rig {
         loop {
             self.disp.drain().unwrap();
             let mut ran = 0;
-            for lane in ["specs", "grill"] {
+            for lane in ["specs", "grill", "qa"] {
                 let r = worker::drain(&self.cfg, lane).unwrap();
                 ran += r.len();
                 reports.extend(r);
@@ -289,4 +298,40 @@ fn a_stage_that_cannot_run_finishes_its_job_failed_and_frees_the_slot() {
     // The lane still works.
     let outs = r.emit("plan.saved", json!({ "plan": "plans/close-ticket.md" }));
     assert_eq!(stage_results(&outs), vec!["plan.approved"]);
+}
+
+#[test]
+fn a_land_requested_on_a_qa_lane_is_announced_as_land_queued() {
+    let r = rig();
+    // A queued QA record the `land.requested` names, at the contract path.
+    let qa_dir = r.cfg.factory.state_root.join("state").join("qa");
+    std::fs::create_dir_all(&qa_dir).unwrap();
+    let record = json!({
+        "request_id": "qa-000001",
+        "state": "queued",
+        "request": {
+            "mode": "land",
+            "ref": "fabricate/GH-89",
+            "patch": null,
+            "jobs": ["ci"],
+            "targets": [],
+            "project": "stages",
+        },
+    });
+    std::fs::write(
+        qa_dir.join("qa-000001.json"),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+    let outs = r.emit("land.requested", json!({ "request_id": "qa-000001" }));
+    assert_eq!(stage_results(&outs), vec!["land.queued"], "{outs:?}");
+    assert_eq!(
+        outs[0].detail["request_id"], "qa-000001",
+        "the announcement carries the request_id: {:?}",
+        outs[0].detail
+    );
+    assert!(
+        r.lane_kinds("qa").is_empty(),
+        "the stage finished its job and freed the slot"
+    );
 }
