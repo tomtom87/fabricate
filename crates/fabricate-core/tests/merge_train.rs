@@ -12,6 +12,7 @@ use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::event::Event;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::procinfo::{Liveness, ProcessId};
+use fabricate_core::qa::{submit, QaMode, QaRequest};
 use fabricate_core::worker;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -113,6 +114,79 @@ fn rig_backlog(gh_body: &str, extra_toml: &str, token: Option<&str>) -> Rig {
     let gh = script(dir.path(), "gh", gh_body);
     let (tok_toml, token) = token_section(dir.path(), token);
     finish_rig(dir, gh, extra_toml, &tok_toml, token, None, true)
+}
+
+/// The `land.passed` / `land.failed` routes to the `merge-train` lane.
+const LAND_ROUTES: &str = r#"
+[[routes]]
+kind = "land.passed"
+lane = "merge-train"
+[[routes]]
+kind = "land.failed"
+lane = "merge-train"
+"#;
+
+/// The fake `gh` body of the land rigs: it logs its args to `gh.log` and
+/// answers `gh pr list --head <branch> ... --json number,url` with a JSON
+/// array, matched on the head branch by the `case` body.
+fn land_gh_body(cases: &str) -> String {
+    format!(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  h=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--head" ]; then h="$2"; shift 2; else shift; fi
+  done
+  case "$h" in
+{cases}  esac
+fi
+"#
+    )
+}
+
+/// The rig with the `land.passed` / `land.failed` routes to the
+/// `merge-train` lane, and a fake `gh` that answers `gh pr list --head
+/// <branch> ... --json number,url` with a JSON array: the open pull request
+/// for the head branch `fabricate/T-1` (number 7), `[]` for any other head.
+/// It keeps logging its args to `gh.log`.
+fn rig_land() -> Rig {
+    rig_with(
+        &land_gh_body(
+            r#"  "fabricate/T-1")
+    echo '[{"number":7,"url":"https://github.com/o/n/pull/7"}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+"#,
+        ),
+        LAND_ROUTES,
+        None,
+    )
+}
+
+/// The land rig with two open pull requests: the head branch
+/// `fabricate/T-1` resolves to the open pull request 7 and
+/// `fabricate/T-2` to the open pull request 8, any other head to `[]`.
+fn rig_land_two_prs() -> Rig {
+    rig_with(
+        &land_gh_body(
+            r#"  "fabricate/T-1")
+    echo '[{"number":7,"url":"https://github.com/o/n/pull/7"}]'
+    ;;
+  "fabricate/T-2")
+    echo '[{"number":8,"url":"https://github.com/o/n/pull/8"}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+"#,
+        ),
+        LAND_ROUTES,
+        None,
+    )
 }
 
 /// The rig, with a `[deploy]` section: `command = [script, args...]` (the
@@ -418,6 +492,34 @@ impl Rig {
             .map(|t| serde_json::from_str(&t).unwrap())
     }
 
+    /// The recorded land verdict parsed from
+    /// `state/merge-train/land/<number>.json` (under the state root), or
+    /// `None` when the file is absent.
+    fn land_verdict(&self, number: u64) -> Option<serde_json::Value> {
+        let path = self
+            .dir
+            .path()
+            .join("state/state/merge-train/land")
+            .join(format!("{number}.json"));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
+    /// The held land verdict parsed from
+    /// `state/merge-train/land/held/<request_id>.json` (under the state
+    /// root), or `None` when the file is absent.
+    fn held_land_verdict(&self, request_id: &str) -> Option<serde_json::Value> {
+        let path = self
+            .dir
+            .path()
+            .join("state/state/merge-train/land/held")
+            .join(format!("{request_id}.json"));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+
     /// The `deploy.*` events in the inbox, in emit order.
     fn deploy_events(&self) -> Vec<Event> {
         let inbox = Inbox::attach(self.dir.path().join("state").as_path());
@@ -538,6 +640,55 @@ fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
         .status()
         .unwrap()
         .success()
+}
+
+/// Drain the dispatcher and the `qa` worker until no more work is done,
+/// returning the workers' reports in order (the `tests/qa.rs` settle
+/// pattern: the dispatcher stays open across the worker drains).
+fn settle_qa(cfg: &Config) -> Vec<worker::WorkReport> {
+    let disp = Dispatcher::open(cfg).unwrap();
+    let mut reports = Vec::new();
+    loop {
+        disp.drain().unwrap();
+        let ran = worker::drain(cfg, "qa").unwrap();
+        let n = ran.len();
+        reports.extend(ran);
+        if n == 0 {
+            return reports;
+        }
+    }
+}
+
+/// Every inbox event of `kind`, scanning `events/`, `processed/` and
+/// `rejected/` (not only `Inbox::history()`, which reads the first two).
+fn find_inbox_events(state_root: &Path, kind: &str) -> Vec<serde_json::Value> {
+    let inbox = state_root.join("inbox");
+    let mut out = Vec::new();
+    for sub in ["events", "processed", "rejected"] {
+        let dir = inbox.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.filter_map(Result::ok) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("event-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(ev) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if ev["kind"] == json!(kind) {
+                out.push(ev);
+            }
+        }
+    }
+    out
 }
 
 /// A lane with `stage = "merge-train"` is a built-in stage.
@@ -831,6 +982,609 @@ fn a_ci_passed_for_the_head_sha_merges_it_and_announces_pr_merged() {
     let log = r.gh_log();
     let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
     assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"]);
+}
+
+/// A `land.passed` for the head's recorded SHA (the finished `mode=land`
+/// run's `commit`, resolved to the head's pull request by its land `ref`)
+/// merges the head through the forge exactly as a matching `ci.passed`
+/// does, removes it from the queue and announces `pr.merged` with
+/// `ticket`, `number` and `commit`.
+#[test]
+fn a_land_passed_for_the_head_sha_merges_it_and_announces_pr_merged() {
+    let r = rig_land();
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `land.passed` for the head's recorded SHA merges it; the queue is
+    // now empty, so the outcome of the head that just finished is
+    // announced.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": sha.as_str(),
+            "ref": "fabricate/T-1",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The head is out of the queue.
+    let q = r.queue().unwrap();
+    assert!(q.is_empty(), "{q:?}");
+    // The forge merged it, by rebase (the default `[merge]`).
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"]);
+}
+
+/// A `land.failed` for the head's recorded SHA (the finished `mode=land`
+/// run's `commit`, resolved to the head's pull request by its land `ref`)
+/// drops the head exactly as a matching `ci.failed` does: it is removed
+/// from the queue, recorded in `state/merge-train/failed.json` with a
+/// reason naming `land.failed` and the excerpt, and `merge.train.failed`
+/// is announced (the queue is empty, so no next head is prepared). No merge
+/// call is made.
+#[test]
+fn a_land_failed_for_the_head_sha_drops_it_and_records_the_excerpt() {
+    let r = rig_land();
+    let head = r.ticket_worktree("T-1");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `land.failed` for the head's recorded SHA drops it.
+    let reports = r.emit_and_run(
+        "land.failed",
+        json!({
+            "request_id": "land-1",
+            "commit": sha.as_str(),
+            "ref": "fabricate/T-1",
+            "excerpt": "boom: expected 1, got 2",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    // The reason names `land.failed` and carries the excerpt.
+    let reason = d["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("land.failed"), "{reason:?}");
+    assert!(reason.contains("boom: expected 1, got 2"), "{reason:?}");
+    // The head is out of the queue.
+    let q = r.queue().unwrap();
+    assert!(q.is_empty(), "{q:?}");
+    // It is recorded in failed.json with the same reason.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["ticket"], "T-1");
+    assert_eq!(f[0]["number"], 7);
+    assert!(
+        f[0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("land.failed"),
+        "{f:?}"
+    );
+    // No merge call.
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// A `land.passed` whose `ref` names no open pull request (the forge
+/// answers `[]`) — and one that names no `ref` at all (a patch-only run) —
+/// is **held**, not queued: each is written to
+/// `state/merge-train/land/held/<request_id>.json`, the queue is unchanged
+/// and no merge call is made, and the stage announces `merge.train.idle`.
+#[test]
+fn a_land_passed_for_a_ref_with_no_open_pr_is_held_and_merges_nothing() {
+    let r = rig_land();
+    // `fabricate/T-2` names no open pull request (the fake `gh` answers
+    // `[]` for any head but `fabricate/T-1`), so the verdict is held.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": "deadbeef",
+            "ref": "fabricate/T-2",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    // The verdict is held, with its payload.
+    let held = r.held_land_verdict("land-1").expect("the verdict is held");
+    assert_eq!(held["request_id"], "land-1");
+    assert_eq!(held["ref"], "fabricate/T-2");
+    assert_eq!(held["verdict"], "pass");
+    // A `land.passed` that names no `ref` (a patch-only run) is held too.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-2",
+            "commit": "deadbeef2",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    let held = r.held_land_verdict("land-2").expect("the verdict is held");
+    assert_eq!(held["request_id"], "land-2");
+    assert_eq!(held["commit"], "deadbeef2");
+    assert_eq!(held["verdict"], "pass");
+    assert!(
+        held.get("ref").is_none() || held["ref"].is_null(),
+        "{held:?}"
+    );
+    // The queue is unchanged (empty) and no merge call was made.
+    assert!(r.queue().map(|q| q.is_empty()).unwrap_or(true));
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// A `land.passed` for an open pull request that is not in the queue (not
+/// yet approved) is **recorded**, not acted on: it is written to
+/// `state/merge-train/land/<number>.json`, the queue is unchanged and no
+/// merge call is made, and the stage announces `merge.train.idle` (the
+/// queue is empty).
+#[test]
+fn a_land_passed_for_a_pr_not_in_the_queue_is_recorded_and_announces_idle() {
+    let r = rig_land();
+    // `fabricate/T-1` resolves to the open pull request 7, which is not in
+    // the queue (nothing has been approved), so the verdict is recorded.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": "deadbeef",
+            "ref": "fabricate/T-1",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    // The verdict is recorded for pull request 7.
+    let recorded = r.land_verdict(7).expect("the verdict is recorded");
+    assert_eq!(recorded["number"], 7);
+    assert_eq!(recorded["request_id"], "land-1");
+    assert_eq!(recorded["ref"], "fabricate/T-1");
+    assert_eq!(recorded["commit"], "deadbeef");
+    assert_eq!(recorded["verdict"], "pass");
+    // The queue is unchanged (empty) and no merge call was made.
+    assert!(r.queue().map(|q| q.is_empty()).unwrap_or(true));
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// A `land.passed` for an open pull request that is queued behind the head
+/// (not the head itself) is **recorded**, not acted on: it is written to
+/// `state/merge-train/land/<number>.json`, the queue is unchanged (both
+/// pull requests stay, in order), no merge call is made, and the stage
+/// announces `merge.train.queued` for the head.
+#[test]
+fn a_land_passed_for_a_queued_pr_behind_the_head_is_recorded_and_waits() {
+    let r = rig_land_two_prs();
+    // Two tickets: T-1 (pull request 7) is the head, T-2 (pull request 8)
+    // is queued behind it.
+    let head = r.ticket_worktree("T-1");
+    let t2 = r.ticket_worktree("T-2");
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `land.passed` for the queued pull request 8 (behind the head) is
+    // recorded, not acted on.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": t2.as_str(),
+            "ref": "fabricate/T-2",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["ticket"], "T-1");
+    assert_eq!(reports[0].detail["number"], 7);
+    assert_eq!(reports[0].detail["position"], 1);
+    // The verdict is recorded for pull request 8.
+    let recorded = r.land_verdict(8).expect("the verdict is recorded");
+    assert_eq!(recorded["number"], 8);
+    assert_eq!(recorded["request_id"], "land-1");
+    assert_eq!(recorded["ref"], "fabricate/T-2");
+    assert_eq!(recorded["commit"], t2.as_str());
+    assert_eq!(recorded["verdict"], "pass");
+    // The queue is unchanged: both pull requests, in order.
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 2, "{q:?}");
+    assert_eq!(q[0]["number"], 7);
+    assert_eq!(q[1]["number"], 8);
+    // No merge call.
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// A `land.passed` for the head whose `commit` is not the head's recorded
+/// SHA is **recorded**, not acted on: it is written to
+/// `state/merge-train/land/<number>.json`, the head is neither merged nor
+/// dropped (it stays in the queue with its recorded SHA), and the stage
+/// announces `merge.train.queued` for the head.
+#[test]
+fn a_land_passed_for_the_head_with_a_different_sha_merges_nothing_and_drops_nothing() {
+    let r = rig_land();
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and records the new head SHA.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `land.passed` for a different (stale) SHA records the verdict and
+    // leaves the head untouched.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": "stale-sha",
+            "ref": "fabricate/T-1",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["ticket"], "T-1");
+    assert_eq!(reports[0].detail["number"], 7);
+    assert_eq!(reports[0].detail["position"], 1);
+    // The verdict is recorded for pull request 7.
+    let recorded = r.land_verdict(7).expect("the verdict is recorded");
+    assert_eq!(recorded["commit"], "stale-sha");
+    assert_eq!(recorded["verdict"], "pass");
+    // No merge call, and the head is still in the queue with its SHA.
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 7);
+    assert_eq!(q[0]["commit"], sha.as_str());
+}
+
+/// A `land.passed` recorded for a pull request that is not yet in the queue
+/// is applied when that pull request is approved and prepared as the head:
+/// the head is merged exactly as a matching `ci.passed` would, the recorded
+/// verdict is removed from `state/merge-train/land/`, and `pr.merged` is
+/// announced.
+#[test]
+fn a_land_passed_before_approval_is_recorded_and_merges_when_the_prepared_sha_matches() {
+    let r = rig_land();
+    let head = r.ticket_worktree("T-1");
+    // A `land.passed` for the open pull request 7, not yet in the queue, is
+    // recorded (the queue is empty, so the stage announces idle).
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": head.as_str(),
+            "ref": "fabricate/T-1",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    assert!(r.land_verdict(7).is_some(), "the verdict is recorded");
+    // Approving the pull request prepares it as the head; the recorded
+    // verdict matches the new head SHA, so the head is merged.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], head.as_str());
+    // The head is out of the queue and the applied verdict is removed.
+    let q = r.queue().unwrap();
+    assert!(q.is_empty(), "{q:?}");
+    assert!(
+        r.land_verdict(7).is_none(),
+        "the applied verdict is removed"
+    );
+    // The forge merged it, by rebase.
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"]);
+}
+
+/// A `land.failed` recorded for a pull request that is not yet in the queue
+/// is applied when that pull request is approved and prepared as the head:
+/// the head is dropped exactly as a matching `ci.failed` would (the
+/// `failed.json` reason naming `land.failed` and the excerpt), the recorded
+/// verdict is removed from `state/merge-train/land/`, and
+/// `merge.train.failed` is announced.
+#[test]
+fn a_recorded_land_failed_verdict_drops_when_the_head_is_prepared() {
+    let r = rig_land();
+    let head = r.ticket_worktree("T-1");
+    // A `land.failed` for the open pull request 7, not yet in the queue, is
+    // recorded (the queue is empty, so the stage announces idle).
+    let reports = r.emit_and_run(
+        "land.failed",
+        json!({
+            "request_id": "land-1",
+            "commit": head.as_str(),
+            "ref": "fabricate/T-1",
+            "excerpt": "boom: expected 1, got 2",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    assert!(r.land_verdict(7).is_some(), "the verdict is recorded");
+    // Approving the pull request prepares it as the head; the recorded
+    // verdict matches the new head SHA, so the head is dropped.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.failed");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    let reason = d["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("land.failed"), "{reason:?}");
+    assert!(reason.contains("boom: expected 1, got 2"), "{reason:?}");
+    // The head is out of the queue and the applied verdict is removed.
+    let q = r.queue().unwrap();
+    assert!(q.is_empty(), "{q:?}");
+    assert!(
+        r.land_verdict(7).is_none(),
+        "the applied verdict is removed"
+    );
+    // It is recorded in failed.json; no merge call was made.
+    let f = r.failed().unwrap();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["number"], 7);
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// A recorded land verdict whose `commit` differs from the SHA the head is
+/// prepared to (the base advanced, so the rebase changed the SHA) is left
+/// recorded, and the head is neither merged nor dropped: the stage
+/// announces `ci.requested` with the new SHA (there is no automatic
+/// re-run of the land run).
+#[test]
+fn a_land_passed_before_approval_is_stale_when_the_rebase_changes_the_sha() {
+    let r = rig_land();
+    let head = r.ticket_worktree("T-1");
+    // A `land.passed` for the open pull request 7, not yet in the queue, is
+    // recorded for the branch's current SHA.
+    let reports = r.emit_and_run(
+        "land.passed",
+        json!({
+            "request_id": "land-1",
+            "commit": head.as_str(),
+            "ref": "fabricate/T-1",
+        }),
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.idle");
+    // The base advances, so preparing the head rebases it onto the new base
+    // and records a different SHA than the recorded verdict's.
+    let _base = r.advance_base();
+    // Approving the pull request prepares it; the recorded verdict's commit
+    // differs from the new head SHA, so it is left recorded and the stage
+    // asks for CI on the new SHA.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-1");
+    assert_eq!(reports[0].detail["number"], 7);
+    let new_sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    assert_ne!(new_sha, head, "the rebase changed the head SHA");
+    // The verdict is still recorded (for the old SHA), and the head is in
+    // the queue with the new SHA: neither merged nor dropped.
+    let recorded = r.land_verdict(7).expect("the verdict is left recorded");
+    assert_eq!(recorded["commit"], head.as_str());
+    assert_eq!(recorded["verdict"], "pass");
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 7);
+    assert_eq!(q[0]["commit"], new_sha.as_str());
+    // No merge call.
+    assert!(
+        !r.gh_log().lines().any(|l| l.starts_with("pr merge ")),
+        "{}",
+        r.gh_log()
+    );
+}
+
+/// The `[qa]` section, the `qa` lane and the wake-event routes the
+/// runner-side land tests add to the rig: one check, `repro`, that runs
+/// `run_test.sh` in the run's scratch worktree.
+const QA_RIG_TOML: &str = r#"
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "repro"
+command = ["sh", "run_test.sh"]
+"#;
+
+/// Commit a failing `run_test.sh` (printing `error_line`, exiting 1) on
+/// the rig checkout's `main`, so a run resolved at `main` sees it in its
+/// scratch worktree. Returns the new head SHA.
+fn commit_failing_check(r: &Rig, error_line: &str) -> String {
+    std::fs::write(
+        r.checkout.join("run_test.sh"),
+        format!("#!/bin/sh\necho '{error_line}'\nexit 1\n"),
+    )
+    .unwrap();
+    git(&r.checkout, &["add", "."]);
+    git(&r.checkout, &["commit", "-q", "-m", "failing check"]);
+    git(&r.checkout, &["rev-parse", "HEAD"])
+}
+
+/// A finished `mode=land` run whose check fails writes `land.failed` to
+/// the inbox directly, once, with `request_id`, the full `commit` SHA, the
+/// land `ref` and the failing check's `excerpt` — and no `verdict` field
+/// (the kind is the verdict) — and no `land.passed`.
+#[test]
+fn a_finished_land_run_emits_land_failed_to_the_inbox_with_the_repro_excerpt() {
+    let r = rig_with(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+"#,
+        QA_RIG_TOML,
+        None,
+    );
+    let error_line = "boom: expected 1, got 2";
+    let sha = commit_failing_check(&r, error_line);
+    let state_root = r.dir.path().join("state");
+    // Submit the land run: `submit` writes the record and emits the
+    // `land.requested` wake event itself.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("main".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "merge-train".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle_qa(&r.cfg);
+    // The record ends failed with the stored result.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["state"], json!("failed"), "{record:?}");
+    assert_eq!(record["verdict"], json!("fail"));
+    assert_eq!(record["commit"], json!(sha));
+    // Exactly one `land.failed`, with the run's payload and no `verdict`
+    // field (the kind is the verdict); no `land.passed`.
+    let failed = find_inbox_events(&state_root, "land.failed");
+    assert_eq!(
+        failed.len(),
+        1,
+        "expected exactly one `land.failed` event, got {failed:?}"
+    );
+    let ev = &failed[0];
+    assert_eq!(ev["payload"]["request_id"], json!(request_id));
+    assert_eq!(ev["payload"]["commit"], json!(sha));
+    assert_eq!(ev["payload"]["ref"], json!("main"));
+    assert!(
+        ev["payload"]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(error_line),
+        "the `land.failed` excerpt does not carry the error line: {:?}",
+        ev["payload"]["excerpt"]
+    );
+    assert!(
+        ev["payload"].get("verdict").is_none(),
+        "the kind is the verdict: {ev:?}"
+    );
+    assert!(
+        find_inbox_events(&state_root, "land.passed").is_empty(),
+        "a failing run must not announce `land.passed`"
+    );
+}
+
+/// A finished `mode=check` run writes no land verdict to the inbox: the
+/// run's only result event is `qa.finished`, so a `mode=check` run can
+/// never merge or drop a head.
+#[test]
+fn a_finished_check_run_emits_no_land_verdict() {
+    let r = rig_with(
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+"#,
+        QA_RIG_TOML,
+        None,
+    );
+    let error_line = "boom: expected 1, got 2";
+    let sha = commit_failing_check(&r, error_line);
+    let state_root = r.dir.path().join("state");
+    // Submit the check run: `submit` writes the record and emits the
+    // `qa.requested` wake event itself.
+    let request = QaRequest {
+        mode: QaMode::Check,
+        r#ref: Some("main".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "merge-train".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle_qa(&r.cfg);
+    // The record ends failed with the stored result.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["state"], json!("failed"), "{record:?}");
+    assert_eq!(record["verdict"], json!("fail"));
+    assert_eq!(record["commit"], json!(sha));
+    // Exactly one `qa.finished`, and no land verdict at all.
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(
+        finished.len(),
+        1,
+        "expected exactly one `qa.finished` event, got {finished:?}"
+    );
+    let ev = &finished[0];
+    assert_eq!(ev["payload"]["request_id"], json!(request_id));
+    assert_eq!(ev["payload"]["verdict"], json!("fail"));
+    assert_eq!(ev["payload"]["commit"], json!(sha));
+    assert_eq!(ev["payload"]["mode"], json!("check"));
+    assert!(
+        find_inbox_events(&state_root, "land.passed").is_empty(),
+        "a `mode=check` run must not announce `land.passed`"
+    );
+    assert!(
+        find_inbox_events(&state_root, "land.failed").is_empty(),
+        "a `mode=check` run must not announce `land.failed`"
+    );
 }
 
 /// A `ci.passed` for a SHA that is not the head's recorded SHA changes

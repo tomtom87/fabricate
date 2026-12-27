@@ -981,6 +981,52 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// `merge.train.queued` for the head (`merge.train.idle` when the queue is
 /// empty).
 ///
+/// The stage also runs on `land.passed` and `land.failed` (routed to the
+/// merge-train lane), the finished `mode=land` QA run's verdict. They carry
+/// `request_id`, `commit` and `ref` (and `excerpt` on failure), not
+/// `ticket`/`number`, so they are handled before the `ticket`/`number`
+/// payload requirement. The stage resolves the pull request the verdict is
+/// about by the land `ref` — the PR head branch `fabricate/<ticket>` —
+/// through `RepoRef::from_config`, `forge_for` and `Forge::find_open`.
+/// With no `ref` (patch-only) or a `ref` naming no open pull request
+/// (including an unresolvable forge) the verdict is **held**, not queued:
+/// it is written atomically to
+/// `state/merge-train/land/held/<request_id>.json` with `request_id`,
+/// `ref`, `commit`, `verdict` (`"pass"`/`"fail"`) and `excerpt` when
+/// present. With an open pull request whose number is not in the queue (not
+/// yet queued by `pm.approved`) or is queued behind the head the verdict is
+/// **recorded**, not acted on: it is written atomically to
+/// `state/merge-train/land/<number>.json` with `number`, `request_id`,
+/// `ref`, `commit`, `verdict` and `excerpt` when present (a later verdict
+/// for the same pull request replaces it). In both cases there is no queue
+/// change or addition and no merge call, and the stage announces
+/// `merge.train.queued` for the current head (`ticket`, `number`,
+/// `position` 1) or `merge.train.idle` when the queue is empty;
+/// `pm.approved` is never bypassed. When the open pull request is the head,
+/// a `land.passed` whose `commit` exactly equals the head's recorded SHA
+/// (both present and equal) merges the head exactly as a matching
+/// `ci.passed` does, and a `land.failed` with a matching SHA drops it
+/// exactly as a matching `ci.failed` does (the `failed.json` reason naming
+/// `land.failed` and the excerpt); otherwise (a different SHA, or the head
+/// has no recorded SHA yet) the verdict is recorded in
+/// `state/merge-train/land/<number>.json` and the head is neither merged
+/// nor dropped, announcing `merge.train.queued` for the head.
+///
+/// Whenever the stage prepares a head and records its new SHA — on
+/// `pm.approved` when the approved pull request is the head, and in
+/// `advance` when the next head is prepared — it then looks for that head's
+/// `state/merge-train/land/<number>.json`: a recorded `verdict` `"pass"`
+/// whose recorded `commit` exactly equals the newly recorded SHA merges the
+/// head as a matching `ci.passed` would and continues with the resulting
+/// announcement, a recorded `verdict` `"fail"` with a matching commit drops
+/// it as a matching `ci.failed` would and continues, and a recorded
+/// `commit` that differs (the rebase or merge onto the latest base changed
+/// the SHA, or the land ran on another commit) leaves the earlier verdict
+/// recorded and the head neither merged nor dropped, announcing
+/// `ci.requested` with the new SHA — there is no automatic re-run of
+/// `/land`. An applied (merged or dropped) recorded verdict is removed from
+/// `state/merge-train/land/`.
+///
 /// After a head is merged or dropped the stage prepares the new head in the
 /// same run and announces its `ci.requested`, so the queue keeps moving
 /// without another approval; when nothing is left it announces the outcome
@@ -1016,6 +1062,12 @@ fn save_train_queue(cfg: &Config, queue: &Vec<QueueEntry>) -> Result<(), String>
 /// the announced result (`pr.merged` or the next head's `ci.requested`) is
 /// unchanged. No timers, no polling (RULES.md §1, §5).
 fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
+    // `land.passed` and `land.failed` carry `request_id`, `commit`, `ref`
+    // (and `excerpt` on failure), not `ticket`/`number`: handle them
+    // before the `ticket`/`number` payload requirement.
+    if job.kind == "land.passed" || job.kind == "land.failed" {
+        return handle_land_verdict(cfg, job);
+    }
     let ticket = job
         .payload
         .get("ticket")
@@ -1067,10 +1119,10 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                 Ok(sha) => {
                     queue[0].commit = Some(sha.clone());
                     save_train_queue(cfg, &queue)?;
-                    Ok((
-                        "ci.requested",
-                        json!({ "ticket": &head.ticket, "number": head.number, "commit": sha }),
-                    ))
+                    // The head's new SHA is recorded: apply a recorded land
+                    // verdict for it, when one matches the new SHA.
+                    let head = queue[0].clone();
+                    apply_recorded_land_verdict(cfg, &head, &sha, queue)
                 }
                 Err((reason, refused)) => drop_and_advance(cfg, head, reason, refused),
             }
@@ -1097,50 +1149,7 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
                 // The head is green: merge it.
                 let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
                 let forge = forge_for(cfg).map_err(|e| e.to_string())?;
-                match forge.merge_pr(&repo, number, cfg.merge.method()) {
-                    Ok(()) => {
-                        let mut q = queue;
-                        q.remove(0);
-                        save_train_queue(cfg, &q)?;
-                        // The head is merged and out of the queue: close
-                        // its linked issue, when the ticket names one,
-                        // before the `[deploy]` hook runs. A failed close
-                        // is recorded and never undoes the merge or stops
-                        // the train.
-                        close_head_issue(cfg, &*forge, &repo, &head)?;
-                        // The head is merged and out of the queue: run the
-                        // `[deploy]` hook, if one is configured, before the
-                        // train advances. A failed or timed-out hook never
-                        // undoes the merge or stops the train.
-                        run_deploy_hook(cfg, &head)?;
-                        // The head is merged and out of the queue: sync the
-                        // `[repo]` checkout to the merged base, before the
-                        // train advances. A failed sync never undoes the
-                        // merge, never stops the train and never changes the
-                        // announced result.
-                        sync_checkout(cfg, &head)?;
-                        // The head is merged and out of the queue: wake the
-                        // backlog feeder, when it is on and a
-                        // `backlog.check` route is configured, so the feed
-                        // moves without another approval. A dropped head
-                        // never reaches here, and the announced result is
-                        // unchanged.
-                        wake_backlog_feeder(cfg)?;
-                        advance(
-                            cfg,
-                            HeadOutcome::Merged {
-                                ticket: head.ticket.clone(),
-                                number: head.number,
-                                commit: head.commit.clone(),
-                            },
-                        )
-                    }
-                    // A refusal (401/403) or any other failed merge drops the
-                    // head; no other credential is tried, and the forge
-                    // scrubs the token from its message.
-                    Err(ForgeError::Refused(reason)) => drop_and_advance(cfg, head, reason, true),
-                    Err(e) => drop_and_advance(cfg, head, e.to_string(), false),
-                }
+                merge_head(cfg, &*forge, &repo, head, queue)
             } else {
                 // A `ci.failed` or a `ci.timed_out` for the head: drop it,
                 // the reason naming the failing or the timed-out checks.
@@ -1154,6 +1163,343 @@ fn run_merge_train(cfg: &Config, job: &Event) -> Result<(&'static str, serde_jso
         }
         other => Err(format!("`{other}` is not handled by the merge-train stage")),
     }
+}
+
+/// The recorded land verdict for pull request `number`:
+/// `<state_root>/state/merge-train/land/<number>.json`.
+fn land_verdict_path(cfg: &Config, number: u64) -> PathBuf {
+    cfg.factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("land")
+        .join(format!("{number}.json"))
+}
+
+/// Record a land verdict for pull request `number`, atomically, in
+/// `state/merge-train/land/<number>.json`, with `number`, `request_id`,
+/// `ref`, `commit`, `verdict` and `excerpt` when present. A later verdict
+/// for the same pull request replaces it.
+fn record_land_verdict(
+    cfg: &Config,
+    number: u64,
+    request_id: &str,
+    r#ref: Option<&str>,
+    commit: Option<&str>,
+    verdict: &str,
+    excerpt: Option<&str>,
+) -> Result<(), String> {
+    let mut record = json!({
+        "number": number,
+        "request_id": request_id,
+        "ref": r#ref,
+        "commit": commit,
+        "verdict": verdict,
+    });
+    if let Some(e) = excerpt {
+        record["excerpt"] = json!(e);
+    }
+    let path = land_verdict_path(cfg, number);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, &record).map_err(|e| e.to_string())
+}
+
+/// Hold a land verdict that names no open pull request (no `ref`, or a
+/// `ref` naming no open PR), atomically, in
+/// `state/merge-train/land/held/<request_id>.json`, with `request_id`,
+/// `ref`, `commit`, `verdict` and `excerpt` when present. The verdict is
+/// not queued and no merge call is made; the stage announces the current
+/// head (`merge.train.queued`) or `merge.train.idle` when the queue is
+/// empty.
+fn hold_land_verdict(
+    cfg: &Config,
+    request_id: &str,
+    r#ref: Option<&str>,
+    commit: Option<&str>,
+    verdict: &str,
+    excerpt: Option<&str>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let mut record = json!({
+        "request_id": request_id,
+        "ref": r#ref,
+        "commit": commit,
+        "verdict": verdict,
+    });
+    if let Some(e) = excerpt {
+        record["excerpt"] = json!(e);
+    }
+    let path = cfg
+        .factory
+        .state_root
+        .join("state")
+        .join("merge-train")
+        .join("land")
+        .join("held")
+        .join(format!("{request_id}.json"));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, &record).map_err(|e| e.to_string())?;
+    announce_head_or_idle(cfg)
+}
+
+/// Announce `merge.train.queued` for the current head (`ticket`, `number`,
+/// `position` 1), or `merge.train.idle` when the queue is empty.
+fn announce_head_or_idle(cfg: &Config) -> Result<(&'static str, serde_json::Value), String> {
+    let queue = train_queue(cfg)?;
+    match queue.first() {
+        Some(head) => Ok((
+            "merge.train.queued",
+            json!({ "ticket": &head.ticket, "number": head.number, "position": 1 }),
+        )),
+        None => Ok(("merge.train.idle", json!({}))),
+    }
+}
+
+/// The finished `mode=land` QA run's verdict (`land.passed` or
+/// `land.failed`): resolve the pull request the verdict is about by the
+/// land `ref` (the PR head branch `fabricate/<ticket>`) through
+/// `RepoRef::from_config`, `forge_for` and `Forge::find_open`, and hold,
+/// record or act on it. The verdict carries `request_id`, `commit` and
+/// `ref` (and `excerpt` on failure), not `ticket`/`number`.
+fn handle_land_verdict(
+    cfg: &Config,
+    job: &Event,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let request_id = job
+        .payload
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("`{}` payload needs `request_id`", job.kind))?;
+    let commit = job
+        .payload
+        .get("commit")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let r#ref = job
+        .payload
+        .get("ref")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let excerpt = job
+        .payload
+        .get("excerpt")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let verdict = if job.kind == "land.passed" {
+        "pass"
+    } else {
+        "fail"
+    };
+
+    // Resolve the pull request the verdict is about by the land `ref`
+    // (the PR head branch `fabricate/<ticket>`). With no `ref`
+    // (patch-only) or a `ref` naming no open pull request (including an
+    // unresolvable forge) the verdict is held, not queued.
+    let pr_number = match r#ref.as_deref() {
+        None => None,
+        Some(r#ref) => match RepoRef::from_config(cfg) {
+            None => None,
+            Some(repo) => match forge_for(cfg) {
+                Err(_) => None,
+                Ok(forge) => match forge.find_open(&repo, r#ref) {
+                    Ok(Some(pr)) => pr.number,
+                    _ => None,
+                },
+            },
+        },
+    };
+    let Some(pr_number) = pr_number else {
+        return hold_land_verdict(
+            cfg,
+            &request_id,
+            r#ref.as_deref(),
+            commit.as_deref(),
+            verdict,
+            excerpt.as_deref(),
+        );
+    };
+
+    let queue = train_queue(cfg)?;
+    let Some(head) = queue.first().cloned() else {
+        // The queue is empty: record the verdict, announce idle.
+        record_land_verdict(
+            cfg,
+            pr_number,
+            &request_id,
+            r#ref.as_deref(),
+            commit.as_deref(),
+            verdict,
+            excerpt.as_deref(),
+        )?;
+        return Ok(("merge.train.idle", json!({})));
+    };
+    if head.number != pr_number {
+        // The pull request is not the head (not yet queued by
+        // `pm.approved`, or queued behind the head): record the verdict,
+        // announce the head.
+        record_land_verdict(
+            cfg,
+            pr_number,
+            &request_id,
+            r#ref.as_deref(),
+            commit.as_deref(),
+            verdict,
+            excerpt.as_deref(),
+        )?;
+        return Ok((
+            "merge.train.queued",
+            json!({ "ticket": &head.ticket, "number": head.number, "position": 1 }),
+        ));
+    }
+    // The open pull request is the head. A `commit` that exactly equals
+    // the head's recorded SHA (both present and equal) acts on the head;
+    // otherwise the verdict is recorded and the head is neither merged
+    // nor dropped.
+    if commit
+        .as_deref()
+        .is_some_and(|c| head.commit.as_deref() == Some(c))
+    {
+        // A later verdict for the same pull request replaces any recorded
+        // one; the head is acted on, so the record is removed.
+        let _ = fs::remove_file(land_verdict_path(cfg, head.number));
+        if job.kind == "land.passed" {
+            let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
+            let forge = forge_for(cfg).map_err(|e| e.to_string())?;
+            return merge_head(cfg, &*forge, &repo, head, queue);
+        }
+        let reason = match &excerpt {
+            Some(e) => format!("land.failed: {e}"),
+            None => "land.failed".to_owned(),
+        };
+        return drop_and_advance(cfg, head, reason, false);
+    }
+    // A different SHA, or the head has no recorded SHA yet: record the
+    // verdict, announce the head.
+    record_land_verdict(
+        cfg,
+        pr_number,
+        &request_id,
+        r#ref.as_deref(),
+        commit.as_deref(),
+        verdict,
+        excerpt.as_deref(),
+    )?;
+    Ok((
+        "merge.train.queued",
+        json!({ "ticket": &head.ticket, "number": head.number, "position": 1 }),
+    ))
+}
+
+/// Merge the `head` through the forge with `[merge] method`, remove it
+/// from the queue, close its linked issue, run the `[deploy]` hook, sync
+/// the checkout, wake the backlog feeder, and advance. A refused or failed
+/// merge drops the head.
+fn merge_head(
+    cfg: &Config,
+    forge: &dyn Forge,
+    repo: &RepoRef,
+    head: QueueEntry,
+    queue: Vec<QueueEntry>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    match forge.merge_pr(repo, head.number, cfg.merge.method()) {
+        Ok(()) => {
+            let mut q = queue;
+            q.remove(0);
+            save_train_queue(cfg, &q)?;
+            // The head is merged and out of the queue: close its linked
+            // issue, when the ticket names one, before the `[deploy]` hook
+            // runs. A failed close is recorded and never undoes the merge
+            // or stops the train.
+            close_head_issue(cfg, forge, repo, &head)?;
+            // The head is merged and out of the queue: run the `[deploy]`
+            // hook, if one is configured, before the train advances. A
+            // failed or timed-out hook never undoes the merge or stops the
+            // train.
+            run_deploy_hook(cfg, &head)?;
+            // The head is merged and out of the queue: sync the `[repo]`
+            // checkout to the merged base, before the train advances. A
+            // failed sync never undoes the merge, never stops the train
+            // and never changes the announced result.
+            sync_checkout(cfg, &head)?;
+            // The head is merged and out of the queue: wake the backlog
+            // feeder, when it is on and a `backlog.check` route is
+            // configured, so the feed moves without another approval. A
+            // dropped head never reaches here, and the announced result is
+            // unchanged.
+            wake_backlog_feeder(cfg)?;
+            advance(
+                cfg,
+                HeadOutcome::Merged {
+                    ticket: head.ticket.clone(),
+                    number: head.number,
+                    commit: head.commit.clone(),
+                },
+            )
+        }
+        // A refusal (401/403) or any other failed merge drops the head; no
+        // other credential is tried, and the forge scrubs the token from
+        // its message.
+        Err(ForgeError::Refused(reason)) => drop_and_advance(cfg, head, reason, true),
+        Err(e) => drop_and_advance(cfg, head, e.to_string(), false),
+    }
+}
+
+/// After `prepare_head` records the head's new SHA, look for the head's
+/// recorded land verdict (`state/merge-train/land/<number>.json`): a
+/// recorded `verdict` `"pass"` whose recorded `commit` exactly equals the
+/// newly recorded SHA merges the head as a matching `ci.passed` would and
+/// continues with the resulting announcement, a recorded `verdict`
+/// `"fail"` with a matching commit drops it as a matching `ci.failed`
+/// would and continues, and a recorded `commit` that differs leaves the
+/// earlier verdict recorded and the head neither merged nor dropped,
+/// announcing `ci.requested` with the new SHA. An applied (merged or
+/// dropped) recorded verdict is removed from `state/merge-train/land/`.
+fn apply_recorded_land_verdict(
+    cfg: &Config,
+    head: &QueueEntry,
+    new_sha: &str,
+    queue: Vec<QueueEntry>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let ci_requested = || -> Result<(&'static str, serde_json::Value), String> {
+        Ok((
+            "ci.requested",
+            json!({ "ticket": &head.ticket, "number": head.number, "commit": new_sha }),
+        ))
+    };
+    let path = land_verdict_path(cfg, head.number);
+    let Ok(text) = fs::read_to_string(&path) else {
+        // No recorded verdict: announce `ci.requested` with the new SHA.
+        return ci_requested();
+    };
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return ci_requested();
+    };
+    let verdict = record.get("verdict").and_then(|v| v.as_str());
+    let commit = record.get("commit").and_then(|v| v.as_str());
+    if commit == Some(new_sha) {
+        // A matching verdict: apply it and remove the record.
+        let _ = fs::remove_file(&path);
+        if verdict == Some("pass") {
+            let repo = RepoRef::from_config(cfg).ok_or("no [repo] is configured")?;
+            let forge = forge_for(cfg).map_err(|e| e.to_string())?;
+            return merge_head(cfg, &*forge, &repo, head.clone(), queue);
+        }
+        if verdict == Some("fail") {
+            let excerpt = record.get("excerpt").and_then(|v| v.as_str());
+            let reason = match excerpt {
+                Some(e) => format!("land.failed: {e}"),
+                None => "land.failed".to_owned(),
+            };
+            return drop_and_advance(cfg, head.clone(), reason, false);
+        }
+    }
+    // A differing commit (or an unknown verdict): leave the verdict
+    // recorded and announce `ci.requested` with the new SHA.
+    ci_requested()
 }
 
 /// What a finished head did, for the announcement when the queue runs dry.
@@ -1268,10 +1614,10 @@ fn advance(
                 let mut q = queue;
                 q[0].commit = Some(sha.clone());
                 save_train_queue(cfg, &q)?;
-                return Ok((
-                    "ci.requested",
-                    json!({ "ticket": &next.ticket, "number": next.number, "commit": sha }),
-                ));
+                // The next head's new SHA is recorded: apply a recorded
+                // land verdict for it, when one matches the new SHA.
+                let next = q[0].clone();
+                return apply_recorded_land_verdict(cfg, &next, &sha, q);
             }
             Err((reason, refused)) => {
                 // This head cannot be prepared either: drop it and keep
