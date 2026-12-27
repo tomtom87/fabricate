@@ -250,6 +250,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         checks: None,
         excerpt: None,
         impact: None,
+        deps: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -1858,6 +1859,259 @@ fn impact_job_stores_blast_radius_and_untested_on_the_record() {
         ci_record.get("impact").is_none(),
         "the `ci`-only record carries an `impact` field: {ci_record:?}"
     );
+}
+
+/// Deps job (specs/qa-deps-job.md, GH-108): a `mode=check` record whose
+/// jobs are `["deps"]` is run by the qa runner: `[qa] deps_cmd` runs in
+/// the scratch worktree, and each non-empty line of its output is
+/// stored on the record as a `deps` finding with `status` `"advisory"`
+/// and the line as `reason`, in output order; the record ends `passed`
+/// with verdict `pass` (a deps-only run runs no checks), its slot
+/// cleared and the scratch worktree removed. A `ci`-only run's record
+/// carries no `deps` field. When the tool cannot start, the record
+/// still ends `passed` with verdict `pass` (the run is not failed) and
+/// carries one `deps` finding `{"status": "skipped", "reason": ...}`
+/// with a non-empty reason naming that the command could not start.
+#[test]
+fn deps_job_records_advisory_finding_and_skips_missing_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding the fake audit tool (exactly two advisory
+    // lines) and the passing check script the config's check runs.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    let advisory_foo = "advisory: crate foo 1.0.0 has a known vulnerability (RUSTSEC-2026-0001)";
+    let advisory_bar = "advisory: crate bar 2.0.0 is unmaintained";
+    std::fs::write(
+        checkout.join("deps_audit.sh"),
+        format!("#!/bin/sh\necho '{advisory_foo}'\necho '{advisory_bar}'\n"),
+    )
+    .unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "deps-branch"]);
+
+    // Scenario A: `[qa] deps_cmd` runs and its two advisory lines are
+    // stored on the deps-only record, in output order.
+    let state_root = root.join("state");
+    let cfg = deps_job_config(&checkout, &state_root, r#"["sh", "deps_audit.sh"]"#);
+
+    // The deps-only request is a background-class request under
+    // `submit`'s default background list, so it emits no wake event and
+    // must be started by the scheduler; under the config's background
+    // list (`fuzz` only) it is an agent check, as is the `ci`-only
+    // request.
+    let deps_id = submit(
+        &state_root,
+        &QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("deps-branch".to_owned()),
+            patch: None,
+            jobs: vec!["deps".to_owned()],
+            targets: vec![],
+            project: "qa-deps".to_owned(),
+        },
+    )
+    .unwrap();
+    let ci_id = submit(
+        &state_root,
+        &QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("deps-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-deps".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Start the queued records and run every started run to completion:
+    // both runs finish in the one drain, as in the impact test.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The deps record ends passed with the two advisory findings, in
+    // output order. Read it as raw JSON: the runner's result fields are
+    // asserted against the on-disk contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{deps_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the deps record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+    let deps = record
+        .get("deps")
+        .unwrap_or_else(|| panic!("no `deps` on the record: {record:?}"));
+    assert_eq!(
+        *deps,
+        json!([
+            {
+                "status": "advisory",
+                "reason": advisory_foo
+            },
+            {
+                "status": "advisory",
+                "reason": advisory_bar
+            }
+        ]),
+        "the `deps` findings differ: {record:?}"
+    );
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    let wt = cfg.worktrees_root().join(format!("qa-{deps_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+
+    // The `ci`-only run's record carries no `deps` field.
+    let ci_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_id}.json"));
+    let ci_record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ci_path).unwrap()).unwrap();
+    assert_eq!(ci_record["state"], json!("passed"), "{ci_record:?}");
+    assert!(
+        ci_record.get("deps").is_none(),
+        "the `ci`-only record carries a `deps` field: {ci_record:?}"
+    );
+
+    // Scenario B: a tool that cannot start stores one `skipped` finding
+    // with a non-empty reason, and the run is not failed. A second state
+    // root beside the first, the same checkout, the same config shape.
+    let state_root_b = root.join("state-b");
+    let cfg_b = deps_job_config(
+        &checkout,
+        &state_root_b,
+        r#"["fabricate-no-such-deps-tool"]"#,
+    );
+
+    let deps_b_id = submit(
+        &state_root_b,
+        &QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("deps-branch".to_owned()),
+            patch: None,
+            jobs: vec!["deps".to_owned()],
+            targets: vec![],
+            project: "qa-deps".to_owned(),
+        },
+    )
+    .unwrap();
+
+    schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
+    run_started(&cfg_b).unwrap();
+
+    let record_b_path = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{deps_b_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_b_path).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("passed"),
+        "a tool that cannot start must not fail the run: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("pass"));
+    let deps_b = record_b
+        .get("deps")
+        .unwrap_or_else(|| panic!("no `deps` on the record: {record_b:?}"));
+    assert_eq!(
+        deps_b.as_array().map(Vec::len),
+        Some(1),
+        "exactly one `deps` finding: {record_b:?}"
+    );
+    assert_eq!(deps_b[0]["status"], json!("skipped"));
+    let reason = deps_b[0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        !reason.is_empty(),
+        "the skipped finding carries no reason: {record_b:?}"
+    );
+    assert!(
+        reason.contains("cannot start"),
+        "the skipped reason does not name that the command could not start: {reason:?}"
+    );
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record_b["slot"].is_null(),
+        "the slot is not cleared: {record_b:?}"
+    );
+    let wt_b = cfg_b.worktrees_root().join(format!("qa-{deps_b_id}"));
+    assert!(
+        !wt_b.exists(),
+        "the scratch worktree was not removed: {}",
+        wt_b.display()
+    );
+}
+
+/// A factory config for the deps job test: the same shape as
+/// `runner_config` — the git `checkout`, `fuzz` as the only background
+/// job, one reserved land slot, `slots = 2`, and one `[[qa.checks]]`
+/// entry running `sh run_test.sh` in the worktree — plus the given
+/// `[qa] deps_cmd` (a TOML array literal) and the given state root, so
+/// the two scenarios keep separate state roots beside one checkout.
+fn deps_job_config(
+    checkout: &std::path::Path,
+    state_root: &std::path::Path,
+    deps_cmd: &str,
+) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+deps_cmd = {cmd}
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+        cmd = deps_cmd,
+    ))
+    .unwrap()
 }
 
 /// Run git in `dir` with a throwaway identity; return trimmed stdout.
