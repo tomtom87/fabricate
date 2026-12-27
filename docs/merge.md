@@ -128,9 +128,11 @@ that cannot close issues keep the trait's default, which reports
 
 A lane with `stage = "merge-train"` keeps a serialised queue of approved
 pull requests and advances them one at a time, in queue order. It is reached
-by the `pm.approved` route (a recorded Plant Manager approval) and by the
+by the `pm.approved` route (a recorded Plant Manager approval), by the
 `ci.passed`, `ci.failed` and `ci.timed_out` routes (a CI result for a
-queued pull request), and runs in a worker, like the `ci` stage.
+queued pull request), and by the `land.passed` and `land.failed` routes
+(the finished `mode=land` QA run's verdict, from the `qa` stage), and runs
+in a worker, like the `ci` stage.
 
 ```toml
 [[lanes]]
@@ -149,6 +151,12 @@ kind = "ci.failed"
 lane = "merge-train"
 [[routes]]
 kind = "ci.timed_out"
+lane = "merge-train"
+[[routes]]
+kind = "land.passed"
+lane = "merge-train"
+[[routes]]
+kind = "land.failed"
 lane = "merge-train"
 ```
 
@@ -179,6 +187,53 @@ timed-out checks (`ci failed: <names>`, `ci timed out: <names>`). A
 another SHA changes nothing and announces `merge.train.queued` for the head
 (`merge.train.idle` when the queue is empty). A `ci.pending` is not routed
 to the lane and is not acted on.
+
+The stage also runs on `land.passed` and `land.failed`, the finished
+`mode=land` QA run's verdict (the `qa` stage writes them to the inbox
+directly, once per finished run). They carry `request_id`, `commit` and
+`ref` (and `excerpt` on failure), not `ticket`/`number`, so the stage
+resolves the pull request the verdict is about by the land `ref` — the PR
+head branch `fabricate/<ticket>` — through the forge's `find_open`. With no
+`ref` (a patch-only run) or a `ref` naming no open pull request (including
+an unresolvable forge) the verdict is **held**, not queued: it is written
+atomically to `state/merge-train/land/held/<request_id>.json` with
+`request_id`, `ref`, `commit`, `verdict` (`"pass"`/`"fail"`) and `excerpt`
+when present. When the `ref` names an open pull request that is not in the
+queue (not yet approved) or is queued behind the head, the verdict is
+**recorded**, not acted on: it is written atomically to
+`state/merge-train/land/<number>.json` with `number`, `request_id`, `ref`,
+`commit`, `verdict` and `excerpt` when present (a later verdict for the
+same pull request replaces it). In both cases there is no queue change and
+no merge call, and the stage announces `merge.train.queued` for the current
+head (`ticket`, `number`, `position` 1) or `merge.train.idle` when the
+queue is empty; `pm.approved` is never bypassed. A recorded verdict for a
+pull request that is not yet approved applies nothing on its own —
+`pm.approved` remains required before any merge, and with `[merge]
+auto_merge` off the approval prepares no head (it only records the
+position) — and a later matching `land.passed` then merges the head
+exactly as a matching `ci.passed` does. When the open pull request is the
+head, a `land.passed` whose `commit` exactly equals the head's
+recorded SHA (both present and equal) merges the head exactly as a matching
+`ci.passed` does, and a `land.failed` with a matching SHA drops it exactly
+as a matching `ci.failed` does (the `failed.json` reason naming
+`land.failed` and the excerpt); otherwise (a different SHA, or the head has
+no recorded SHA yet) the verdict is recorded in
+`state/merge-train/land/<number>.json` and the head is neither merged nor
+dropped, announcing `merge.train.queued` for the head.
+
+Whenever the stage prepares a head and records its new SHA — on
+`pm.approved` when the approved pull request is the head, and when it
+prepares the next head after one finishes — it then looks for that head's
+`state/merge-train/land/<number>.json`: a recorded `verdict` `"pass"` whose
+recorded `commit` exactly equals the newly recorded SHA merges the head as
+a matching `ci.passed` would and continues with the resulting announcement,
+a recorded `verdict` `"fail"` with a matching commit drops it as a matching
+`ci.failed` would and continues, and a recorded `commit` that differs (the
+update onto the latest base changed the SHA, or the land ran on another
+commit) leaves the earlier verdict recorded and the head neither merged nor
+dropped, announcing `ci.requested` with the new SHA — there is no automatic
+re-run of the land run. An applied (merged or dropped) recorded verdict is
+removed from `state/merge-train/land/`.
 
 Right after a head is merged and removed from the queue — before the
 `[deploy]` hook runs — the stage closes the head's linked issue when its
@@ -211,7 +266,12 @@ logged.
 
 The queue is kept in `state/merge-train/queue.json` under the factory state
 root, and the dropped heads in `state/merge-train/failed.json`, both written
-by atomic rename in queue order.
+by atomic rename in queue order. A land verdict that names an open pull
+request but does not act on the head yet is kept in
+`state/merge-train/land/<number>.json` (one per pull request, a later
+verdict replacing it), and a land verdict that names no open pull request is
+held in `state/merge-train/land/held/<request_id>.json`, both written by
+atomic rename.
 
 The project status reads the train read-only: `project_status` (and the
 `fabricated project-status` and MCP `project_status` it backs) carries a
@@ -312,11 +372,11 @@ the checkout, with `<remote>` the `[merge] remote` (default `origin`) and
 
 | Event | When | Payload |
 |---|---|---|
-| `merge.train.queued` | an approved pull request entered the queue (or was already there), or a `ci.*` result did not act on the head | `ticket`, `number`, `position` |
-| `merge.train.idle` | a `ci.*` result arrived for an empty queue | `ticket`, `number`, `commit` |
+| `merge.train.queued` | an approved pull request entered the queue (or was already there), or a `ci.*` result or a `land.*` verdict did not act on the head | `ticket`, `number`, `position` |
+| `merge.train.idle` | a `ci.*` result or a `land.*` verdict arrived for an empty queue | `ticket`, `number`, `commit` |
 | `ci.requested` | the head was prepared onto the latest base and pushed | `ticket`, `number`, `commit` (the new head SHA) |
-| `pr.merged` | the head was merged on a `ci.passed` for its recorded SHA | `ticket`, `number`, `commit` |
-| `merge.train.failed` | the head was dropped (conflict, `ci.failed`, `ci.timed_out`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
+| `pr.merged` | the head was merged on a `ci.passed` or a `land.passed` for its recorded SHA | `ticket`, `number`, `commit` |
+| `merge.train.failed` | the head was dropped (conflict, `ci.failed`, `ci.timed_out`, a `land.failed`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
 | `deploy.done` | the `[deploy]` hook ran after a merge and exited 0 (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` |
 | `deploy.failed` | the hook exited non-zero, timed out, or could not start (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `reason`, `output` (scrubbed) |
 | `checkout.synced` | the checkout was fast-forwarded to `<remote>/<base>` after a merge (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` (the checkout's new HEAD SHA), `updated` |

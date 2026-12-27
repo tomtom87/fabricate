@@ -149,7 +149,13 @@ full `commit` SHA, one `checks` entry per check that ran (`name`,
 whose `shared_with` is the run's `request_id`, so duplicates share one
 result. `qa.finished` is written to the inbox directly, once per finished
 run (shared records get none), with `request_id`, `verdict`, `commit`,
-`mode`, and `excerpt` on failure. The scratch worktree is removed (also
+`mode`, and `excerpt` on failure. A finished run whose record is
+`mode=land` writes one more event to the inbox directly, once per finished
+run (shared records get none): `land.passed` for a pass verdict,
+`land.failed` for a fail verdict, each with `request_id`, `commit` and
+`ref` (and `excerpt` on failure) — the merge-train handoff (see
+[merge.md](merge.md), the merge-train stage); a `mode=check` run writes
+neither. The scratch worktree is removed (also
 on failure) with `git worktree remove --force` and `git worktree prune`,
 never touching the checkout's own working tree or current branch; a
 run-level git failure (an unresolvable `ref`, a `worktree add` failure,
@@ -160,7 +166,6 @@ over all records after its runs, so with one slot the second queued run
 starts and finishes in the same qa-stage claim. The stage's announcement
 is chosen from the record and slot captured before the runner ran, so
 `land.queued`, `qa.started` and `qa.deferred` keep their payload rules.
-The merge-train handoff of a passed run is L8.
 
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and

@@ -34,6 +34,12 @@ pub const QA_REQUESTED: &str = "qa.requested";
 /// The run-finished event the local CI runner emits directly to the
 /// inbox, once per finished run.
 pub const QA_FINISHED: &str = "qa.finished";
+/// The finished `mode=land` run's pass verdict, handed to the merge train
+/// directly to the inbox, once per finished run.
+pub const LAND_PASSED: &str = "land.passed";
+/// The finished `mode=land` run's fail verdict, handed to the merge train
+/// directly to the inbox, once per finished run.
+pub const LAND_FAILED: &str = "land.failed";
 
 /// The jobs a QA run may request.
 pub const KNOWN_JOBS: &[&str] = &[
@@ -1182,9 +1188,13 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
 /// whose `shared_with` is the run's `request_id`, so duplicates share one
 /// result. [`QA_FINISHED`] is emitted directly to the inbox once per
 /// finished run (shared records get none) with `request_id`, `verdict`,
-/// `commit`, `mode`, and `excerpt` on failure, and the scratch worktree
-/// is removed (also on failure), never touching the checkout's own
-/// working tree or current branch. A run-level git failure (an
+/// `commit`, `mode`, and `excerpt` on failure, and — for a run whose
+/// record has `request.mode == QaMode::Land` — [`LAND_PASSED`] (a pass
+/// verdict) or [`LAND_FAILED`] (a fail verdict, with the repro `excerpt`)
+/// is emitted directly to the inbox too, once per finished run (a
+/// `mode=check` run emits neither), and the scratch worktree is removed
+/// (also on failure), never touching the checkout's own working tree or
+/// current branch. A run-level git failure (an
 /// unresolvable `ref`, a `worktree add` failure, or a `git apply`
 /// failure) is a `failed` run with an excerpt naming the reason, so the
 /// loop always makes progress; only an unexpected I/O error writing a
@@ -1435,9 +1445,13 @@ struct RunOutcome {
 /// Store the finished run's result on `rec` and on every record whose
 /// `shared_with` is `rec`'s `request_id` (the same fields, so duplicates
 /// share one result), emit [`QA_FINISHED`] directly to the inbox once
-/// (shared records get none), and remove the scratch worktree (also on
-/// failure), never touching the checkout's own working tree or current
-/// branch.
+/// (shared records get none), and — for a run whose record has
+/// `request.mode == QaMode::Land` — emit one more event directly to the
+/// inbox, once per finished run (sharers emit none): [`LAND_PASSED`] for a
+/// pass verdict, [`LAND_FAILED`] for a fail verdict. A `mode=check` run
+/// emits neither. [`QA_FINISHED`] and the qa stage announcement are
+/// unchanged. The scratch worktree is removed (also on failure), never
+/// touching the checkout's own working tree or current branch.
 fn finish_run(
     cfg: &crate::config::Config,
     checkout: &Path,
@@ -1487,6 +1501,27 @@ fn finish_run(
     let inbox = Inbox::open(state_root).map_err(|e| e.to_string())?;
     let ev = Event::new(QA_FINISHED, "worker", payload).map_err(|e| e.to_string())?;
     inbox.emit(&ev).map_err(|e| e.to_string())?;
+    // A finished `mode=land` run hands its verdict to the merge train:
+    // `land.passed` or `land.failed`, once per finished run (sharers emit
+    // none), written to the inbox directly. A `mode=check` run emits
+    // neither.
+    if rec.request.mode == QaMode::Land {
+        let kind = if outcome.state == QaState::Passed {
+            LAND_PASSED
+        } else {
+            LAND_FAILED
+        };
+        let mut land_payload = json!({
+            "request_id": rec.request_id,
+            "commit": outcome.commit.as_ref(),
+            "ref": rec.request.r#ref.as_ref(),
+        });
+        if let Some(excerpt) = &outcome.excerpt {
+            land_payload["excerpt"] = json!(excerpt);
+        }
+        let ev = Event::new(kind, "worker", land_payload).map_err(|e| e.to_string())?;
+        inbox.emit(&ev).map_err(|e| e.to_string())?;
+    }
     // Remove the scratch worktree (also on failure); the checkout's own
     // working tree and current branch are never touched.
     let scratch_path = scratch.display().to_string();
