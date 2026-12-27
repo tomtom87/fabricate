@@ -148,6 +148,57 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
     Ok(record.request_id)
 }
 
+/// The project's state root and the project name a request will carry,
+/// resolved from the registry: `projects::load` the registry,
+/// `projects::resolve` the named project (or the selected one when
+/// `project` is `None`) to its config path, and
+/// `Config::load_resolved` the config, so a relative `state_root` comes
+/// back absolute. `project_name` is the given `project` or, when absent,
+/// `cfg.factory.name`. A registry, resolve, or config error is returned
+/// as its message; the caller (the remote API dispatch) turns it into a
+/// 400.
+pub fn project_state_root(
+    registry: &Path,
+    project: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let reg = crate::projects::load(registry)?;
+    let config_path = crate::projects::resolve(&reg, project)?;
+    let cfg = crate::config::Config::load_resolved(&config_path).map_err(|e| e.to_string())?;
+    let project_name = project
+        .map(str::to_owned)
+        .unwrap_or_else(|| cfg.factory.name.clone());
+    Ok((cfg.factory.state_root, project_name))
+}
+
+/// The stored QA record for `request_id`, read from
+/// `<state_root>/state/qa/<request_id>.json`. The id must be non-empty
+/// and contain no `/`, `\` or `..`: it names a file, so a traversal
+/// would read outside the qa directory. Same rules and messages as
+/// `mcp::read_qa_record`.
+pub fn read_record(state_root: &Path, request_id: &str) -> Result<QaRecord, String> {
+    if request_id.is_empty()
+        || request_id.contains('/')
+        || request_id.contains('\\')
+        || request_id.contains("..")
+    {
+        return Err(format!(
+            "`request_id` `{request_id}` is invalid: it must be non-empty and contain no `/`, `\\` or `..`"
+        ));
+    }
+    let path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("no QA record `{request_id}` at {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "the QA record at {} is not a QA record: {e}",
+            path.display()
+        )
+    })
+}
+
 /// Validate `request` and return its normalized jobs (`["ci"]` when none
 /// were named).
 fn validate(request: &QaRequest) -> Result<Vec<String>, QaError> {

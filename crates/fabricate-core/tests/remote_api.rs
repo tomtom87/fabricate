@@ -10,7 +10,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fabricate_core::{gui_api, projects, remote_api};
+use fabricate_core::{gui_api, inbox::Inbox, projects, remote_api};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -71,6 +71,11 @@ impl Rig {
 
     fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// The temp dir holding the registry and the project's state.
+    fn dir(&self) -> &Path {
+        self._dir.path()
     }
 }
 
@@ -160,6 +165,169 @@ fn ping_list_projects_and_project_status_are_200() {
     let v = body_of(&resp);
     assert_eq!(v["project"], "a");
     assert!(v["status"].is_object(), "{v}");
+}
+
+/// An authenticated `land.submit` queues a QA request for the named
+/// project: it answers 200 with the allocated `request_id`, writes the
+/// queued record to the project's state root, and wakes the factory with
+/// exactly one `land.requested` inbox event.
+#[test]
+fn authenticated_land_submit_queues_a_request() {
+    let r = Rig::new();
+
+    // An authenticated `land.submit` with a `ref` on the Rig project.
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"land.submit","params":{"project":"a","ref":"main"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200);
+    let v = body_of(&resp);
+    assert_eq!(v["request_id"], "qa-000001");
+
+    // The queued record lives at the project's state root:
+    // `<dir>/a/state/state/qa/qa-000001.json`.
+    let state_root = r.dir().join("a").join("state");
+    let record_path = state_root.join("state").join("qa").join("qa-000001.json");
+    assert!(record_path.is_file(), "{} missing", record_path.display());
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["request_id"], "qa-000001");
+    assert_eq!(record["state"], "queued");
+    assert_eq!(record["request"]["ref"], "main");
+    assert_eq!(record["request"]["project"], "a");
+
+    // Exactly one `land.requested` wake event in the project inbox. The
+    // count filters on the kind, not the total, because `Rig::new()`'s
+    // `projects::add_project` already wrote a `projects.changed` audit
+    // event into that same inbox.
+    let events = Inbox::attach(&state_root).history().unwrap();
+    let land_requested: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "land.requested")
+        .collect();
+    assert_eq!(
+        land_requested.len(),
+        1,
+        "expected exactly one land.requested event, got {events:?}"
+    );
+    assert_eq!(land_requested[0].payload["request_id"], "qa-000001");
+}
+
+/// A `land.submit` with a wrong bearer token is refused 401 before the
+/// dispatch is consulted: no QA record is written and no
+/// `land.requested` event is emitted.
+#[test]
+fn land_submit_with_a_bad_token_is_401_and_writes_nothing() {
+    let r = Rig::new();
+
+    let resp = post_call(
+        r.addr,
+        Some("wrong-token"),
+        r#"{"method":"land.submit","params":{"project":"a","ref":"main"}}"#,
+    );
+    assert_eq!(status_of(&resp), 401);
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+
+    // Nothing was written: no record file, no `land.requested` event.
+    let state_root = r.dir().join("a").join("state");
+    assert!(
+        !state_root
+            .join("state")
+            .join("qa")
+            .join("qa-000001.json")
+            .is_file(),
+        "no QA record may be written"
+    );
+    let events = Inbox::attach(&state_root).history().unwrap();
+    let land_requested: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "land.requested")
+        .collect();
+    assert!(
+        land_requested.is_empty(),
+        "no land.requested event may be emitted: {events:?}"
+    );
+}
+
+/// `land.status` answers 200 with the stored `QaRecord` for a submitted
+/// request: the record's fields come back as the response body.
+#[test]
+fn land_status_returns_the_stored_record() {
+    let r = Rig::new();
+
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"land.submit","params":{"project":"a","ref":"main"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200);
+    let request_id = body_of(&resp)["request_id"].as_str().unwrap().to_owned();
+
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        &format!(r#"{{"method":"land.status","params":{{"request_id":"{request_id}"}}}}"#),
+    );
+    assert_eq!(status_of(&resp), 200);
+    let v = body_of(&resp);
+    assert_eq!(v["request_id"], request_id);
+    assert_eq!(v["state"], "queued");
+    assert_eq!(v["request"]["mode"], "land");
+    assert_eq!(v["request"]["ref"], "main");
+    assert_eq!(v["request"]["project"], "a");
+    assert_eq!(v["request"]["jobs"], json!(["ci"]));
+}
+
+/// Invalid `land.submit` input and bad `land.status` ids are all 400
+/// with the error message, and the refused submits write nothing.
+#[test]
+fn land_submit_invalid_request_and_bad_status_id_are_400() {
+    let r = Rig::new();
+
+    // One authenticated call that must answer 400; returns the error.
+    let bad = |body: &str| -> String {
+        let resp = post_call(r.addr, Some(TOKEN), body);
+        assert_eq!(status_of(&resp), 400, "{resp}");
+        body_of(&resp)["error"].as_str().unwrap().to_owned()
+    };
+
+    // A bad `mode` is a 400.
+    let err =
+        bad(r#"{"method":"land.submit","params":{"project":"a","ref":"main","mode":"bogus"}}"#);
+    assert!(err.contains("mode"), "{err}");
+
+    // A non-array `jobs` is a 400.
+    let err = bad(r#"{"method":"land.submit","params":{"project":"a","ref":"main","jobs":"ci"}}"#);
+    assert!(err.contains("jobs"), "{err}");
+
+    // A non-string `targets` entry is a 400.
+    let err =
+        bad(r#"{"method":"land.submit","params":{"project":"a","ref":"main","targets":[1]}}"#);
+    assert!(err.contains("targets"), "{err}");
+
+    // An unknown `project` is a 400.
+    let err = bad(r#"{"method":"land.submit","params":{"project":"nope","ref":"main"}}"#);
+    assert!(err.contains("nope"), "{err}");
+
+    // A missing `request_id` is a 400.
+    let err = bad(r#"{"method":"land.status","params":{}}"#);
+    assert!(err.contains("request_id"), "{err}");
+
+    // A path-traversal `request_id` is a 400.
+    let err = bad(r#"{"method":"land.status","params":{"request_id":"../projects.toml"}}"#);
+    assert!(err.contains("request_id"), "{err}");
+
+    // A missing record is a 400.
+    let err = bad(r#"{"method":"land.status","params":{"request_id":"qa-000042"}}"#);
+    assert!(err.contains("qa-000042"), "{err}");
+
+    // The refused submits wrote nothing.
+    let state_root = r.dir().join("a").join("state");
+    assert!(
+        !state_root.join("state").join("qa").is_dir(),
+        "no qa directory may be created by a refused submit"
+    );
 }
 
 #[test]

@@ -370,6 +370,62 @@ fn dispatch_method(registry: &Path, method: &str, params: &Value) -> Result<Valu
             os("state_root").map(Path::new),
             dry("dry_run"),
         ))?,
+        "land.submit" => {
+            let project = os("project");
+            let mode = match params.get("mode") {
+                None => crate::qa::QaMode::Land,
+                Some(Value::String(m)) if m.as_str() == "check" => crate::qa::QaMode::Check,
+                Some(Value::String(m)) if m.as_str() == "land" => crate::qa::QaMode::Land,
+                Some(other) => {
+                    return Err(DispatchError::BadRequest(format!(
+                        "invalid `mode` {other}: use `check` or `land`"
+                    )))
+                }
+            };
+            let str_list = |key: &str| -> Result<Vec<String>, DispatchError> {
+                let Some(value) = params.get(key) else {
+                    return Ok(Vec::new());
+                };
+                let array = value.as_array().ok_or_else(|| {
+                    DispatchError::BadRequest(format!(
+                        "parameter `{key}` must be an array of strings"
+                    ))
+                })?;
+                let mut out = Vec::with_capacity(array.len());
+                for (i, entry) in array.iter().enumerate() {
+                    let item = entry.as_str().ok_or_else(|| {
+                        DispatchError::BadRequest(format!(
+                            "parameter `{key}[{i}]` must be a string"
+                        ))
+                    })?;
+                    out.push(item.to_owned());
+                }
+                Ok(out)
+            };
+            let (state_root, project_name) = crate::qa::project_state_root(registry, project)
+                .map_err(DispatchError::BadRequest)?;
+            let request = crate::qa::QaRequest {
+                mode,
+                r#ref: os("ref").map(str::to_owned),
+                patch: os("patch").map(str::to_owned),
+                jobs: str_list("jobs")?,
+                targets: str_list("targets")?,
+                project: project_name,
+            };
+            // Directly on the state root, never through the Unix-only
+            // control socket: it works with no running daemon.
+            let request_id = crate::qa::submit(&state_root, &request)
+                .map_err(|e| DispatchError::BadRequest(e.to_string()))?;
+            json!({ "request_id": request_id })
+        }
+        "land.status" => {
+            let request_id = s("request_id")?;
+            let (state_root, _) = crate::qa::project_state_root(registry, os("project"))
+                .map_err(DispatchError::BadRequest)?;
+            let record = crate::qa::read_record(&state_root, request_id)
+                .map_err(DispatchError::BadRequest)?;
+            serde_json::to_value(record).map_err(|e| DispatchError::BadRequest(e.to_string()))?
+        }
         _ => return Err(DispatchError::NotFound(format!("unknown method: {method}"))),
     })
 }
