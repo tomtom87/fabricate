@@ -2536,7 +2536,7 @@ fn fuzz_job_saves_crash_input_and_repro_test_and_skips_missing_tool() {
 
 /// Testgen job (specs/qa-testgen-job.md, GH-113, L12a): a started QA
 /// record whose `jobs` include `testgen` is run by the qa runner:
-/// `[qa] testgen_cmd` runs in the scratch worktree with the record's
+/// `[qa] testgen` runs in the scratch worktree with the record's
 /// changed files (the impact job's changed-file rule) appended as extra
 /// arguments. On exit 0 the command's scrubbed stdout is saved as the
 /// proposed tests at `<state_root>/state/qa/<request_id>/proposed-tests.md`
@@ -2545,12 +2545,12 @@ fn fuzz_job_saves_crash_input_and_repro_test_and_skips_missing_tool() {
 /// only — never written into the checkout or committed — and the record
 /// ends `passed` with verdict `pass`, its slot cleared and the scratch
 /// worktree removed. A tool that cannot start stores `{"status":
-/// "skipped", "reason": "missing tool: <program>"}`, an empty
-/// `testgen_cmd` stores `{"status": "skipped", "reason": "no testgen_cmd
-/// configured"}`, and a non-zero exit stores `skipped` with the scrubbed
-/// output as the reason — none of them fails the run, and testgen never
-/// changes the verdict of a record with a `ci` job. A `ci`-only record
-/// carries no `testgen` field.
+/// "skipped", "reason": "missing tool: <program>"}`, an empty `testgen`
+/// stores `{"status": "skipped", "reason": "no testgen configured"}`,
+/// and a non-zero exit or a kill stores `{"status": "skipped", "reason":
+/// "testgen failed"}` and writes no `proposed-tests.md` — none of them
+/// fails the run, and testgen never changes the verdict of a record
+/// with a `ci` job. A `ci`-only record carries no `testgen` field.
 #[test]
 fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
     let dir = tempfile::tempdir().unwrap();
@@ -2625,7 +2625,7 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
         .unwrap()
     };
 
-    // Scenario A: `[qa] testgen_cmd` runs in the scratch worktree with the
+    // Scenario A: `[qa] testgen` runs in the scratch worktree with the
     // record's changed file appended as an extra argument, and exits 0.
     // The testgen-only record ends `passed` with verdict `pass` and
     // `testgen == {"status": "proposed", "artifact": <path>,
@@ -2782,8 +2782,8 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
         artifacts_b.display()
     );
 
-    // Scenario C: an empty `testgen_cmd` stores `testgen ==
-    // {"status": "skipped", "reason": "no testgen_cmd configured"}`, and
+    // Scenario C: an empty `testgen` stores `testgen ==
+    // {"status": "skipped", "reason": "no testgen configured"}`, and
     // the run is not failed. A fresh state root, the same checkout, the
     // same config shape.
     let state_root_c = root.join("state-c");
@@ -2802,21 +2802,22 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
     assert_eq!(
         record_c["state"],
         json!("passed"),
-        "an empty testgen_cmd must not fail the run: {record_c:?}"
+        "an empty testgen must not fail the run: {record_c:?}"
     );
     assert_eq!(record_c["verdict"], json!("pass"));
     assert_eq!(
         record_c["testgen"],
         json!({
             "status": "skipped",
-            "reason": "no testgen_cmd configured"
+            "reason": "no testgen configured"
         }),
         "the `testgen` result differs: {record_c:?}"
     );
 
     // Scenario D: a non-zero exit stores `testgen == {"status": "skipped",
-    // "reason": <the scrubbed output>}`, and the run is not failed. A fresh
-    // state root, the same checkout, the same config shape.
+    // "reason": "testgen failed"}`, writes no `proposed-tests.md`, and the
+    // run is not failed. A fresh state root, the same checkout, the same
+    // config shape.
     let state_root_d = root.join("state-d");
     let cfg_d = testgen_job_config(&checkout, &state_root_d, r#"["sh", "testgen_fail.sh"]"#);
     let testgen_d_id = submit_jobs(&state_root_d, vec!["testgen".to_owned()]);
@@ -2840,9 +2841,20 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
         record_d["testgen"],
         json!({
             "status": "skipped",
-            "reason": format!("{fail_line}\n")
+            "reason": "testgen failed"
         }),
         "the `testgen` result differs: {record_d:?}"
+    );
+    // A failed generator writes no proposed tests artifact.
+    let artifact_d = state_root_d
+        .join("state")
+        .join("qa")
+        .join(&testgen_d_id)
+        .join("proposed-tests.md");
+    assert!(
+        !artifact_d.exists(),
+        "a failed testgen must not write a proposed tests artifact: {}",
+        artifact_d.display()
     );
 
     // Scenario E: a `ci` + `testgen` record whose `ci` check passes ends
@@ -2881,7 +2893,7 @@ fn testgen_job_stores_proposed_tests_uncommitted_and_skips_missing_tool() {
         record_e["testgen"],
         json!({
             "status": "skipped",
-            "reason": format!("{fail_line}\n")
+            "reason": "testgen failed"
         }),
         "the `testgen` result differs: {record_e:?}"
     );
@@ -2999,14 +3011,14 @@ command = ["sh", "run_test.sh"]
 /// A factory config for the testgen job test: the same shape as
 /// `fuzz_job_config` — the git `checkout`, `slots = 2`, one reserved land
 /// slot, one `[[qa.checks]]` entry running `sh run_test.sh` in the
-/// worktree, and the given `[qa] testgen_cmd` (a TOML array literal) and
+/// worktree, and the given `[qa] testgen` (a TOML array literal) and
 /// state root — but with no `background` key, so `testgen` keeps its
 /// default background class. The scenarios keep separate state roots
 /// beside one checkout.
 fn testgen_job_config(
     checkout: &std::path::Path,
     state_root: &std::path::Path,
-    testgen_cmd: &str,
+    testgen: &str,
 ) -> Config {
     Config::from_toml_str(&format!(
         r#"
@@ -3024,7 +3036,7 @@ checkout = "{co}"
 enabled = true
 slots = 2
 reserve_land_slots = 1
-testgen_cmd = {cmd}
+testgen = {cmd}
 
 [[lanes]]
 name = "qa"
@@ -3045,7 +3057,7 @@ command = ["sh", "run_test.sh"]
 "#,
         state = state_root.display(),
         co = checkout.display(),
-        cmd = testgen_cmd,
+        cmd = testgen,
     ))
     .unwrap()
 }

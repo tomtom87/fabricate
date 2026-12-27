@@ -233,7 +233,7 @@ result is only stored; records whose jobs do not include `fuzz` are
 unchanged.
 
 **Testgen job (L12a).** When a started record's `jobs` include
-`testgen`, the runner runs `[qa] testgen_cmd` in the scratch worktree,
+`testgen`, the runner runs `[qa] testgen` in the scratch worktree,
 reusing the check runner (the deploy hook's watchdog process, stdin
 closed, output scrubbed of every secret), with the record's changed
 files (the impact job's changed-file rule) appended as extra
@@ -242,16 +242,15 @@ proposed tests at
 `<state_root>/state/qa/<request_id>/proposed-tests.md` and the record
 carries `testgen: {"status": "proposed", "artifact": <that path>,
 "changed_files": [...]}`; the proposals are artifacts only, never
-written into the checkout or committed. An empty `testgen_cmd` stores
-`testgen: {"status": "skipped", "reason": "no testgen_cmd
-configured"}`, a tool that cannot start stores
-`testgen: {"status": "skipped", "reason": "missing tool:
-<program>"}` (the program is `testgen_cmd[0]`), a command that did not
-run stores `skipped` with the runner's reason, a non-zero exit or a
-kill stores `skipped` with the scrubbed output as the reason, and an
-I/O error writing the artifact stores `testgen: {"status": "skipped",
-"reason": "cannot write artifact: <error>"}`; none of these fails the
-run. A testgen-only record (no `ci` job) runs no checks and ends
+written into the checkout or committed. An empty `testgen` stores
+`testgen: {"status": "skipped", "reason": "no testgen configured"}`,
+a tool that cannot start stores `testgen: {"status": "skipped",
+"reason": "missing tool: <program>"}` (the program is `testgen[0]`),
+a command that did not run stores `skipped` with the runner's reason,
+a non-zero exit or a kill stores `skipped` with reason `testgen
+failed` (no `proposed-tests.md` is written), and an I/O error writing
+the artifact stores `testgen: {"status": "skipped", "reason": "cannot
+write artifact: <error>"}`; none of these fails the run. A testgen-only record (no `ci` job) runs no checks and ends
 `passed` with verdict `pass`; testgen never changes the verdict of a
 run that also runs `ci`, where the checks decide and the testgen
 result is only stored; records whose jobs do not include `testgen`
