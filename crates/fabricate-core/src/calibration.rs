@@ -40,6 +40,10 @@ use crate::sha256::sha256_hex;
 pub const SCHEMA: u32 = 1;
 /// The label that means "no defect".
 pub const CLEAN: &str = "clean";
+/// The default calibration set, relative to the working directory (the
+/// checkout for `fabricated calibrate`, the scratch worktree for the qa
+/// eval job).
+pub const DEFAULT_SET: &str = "recipes/sbak-assurance/calibration.json";
 /// Tokens a fixture's content must not carry: they would give away the label.
 const ANSWER_TOKENS: &[&str] = &["expected:", "must-flag"];
 
@@ -240,11 +244,20 @@ pub fn blind_prompt(set: &Set) -> String {
 /// runs in the current working directory. A missing or failing reviewer is
 /// an error that names the command.
 pub fn run_reviewer(reviewer: &[String], prompt: &str) -> Result<String, String> {
+    let dir =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    run_reviewer_in(reviewer, prompt, &dir)
+}
+
+/// [`run_reviewer`] with the reviewer's working directory set to `dir`
+/// (the qa eval job runs it in the scratch worktree).
+pub fn run_reviewer_in(reviewer: &[String], prompt: &str, dir: &Path) -> Result<String, String> {
     let (cmd, args) = reviewer
         .split_first()
         .ok_or("no `[grill] reviewer` is configured")?;
     let mut child = Command::new(cmd)
         .args(args)
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

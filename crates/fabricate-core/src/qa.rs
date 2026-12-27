@@ -103,7 +103,7 @@ pub struct QaRequest {
 /// The records are the schedule: a running record carries the slot it
 /// occupies, and a deduplicated record carries the `request_id` of the run
 /// it shares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QaRecord {
     /// `qa-NNNNNN`, unique per state root.
@@ -162,6 +162,13 @@ pub struct QaRecord {
     /// `testgen` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testgen: Option<QaTestgenResult>,
+    /// The eval job's result (specs/qa-eval-job.md, GH-115): the
+    /// calibration score of the `[grill] reviewer` over the sealed eval
+    /// set at `[qa] eval_set` — `scored` (with the set path and the
+    /// score's fields) or `skipped` (with the reason); absent when the
+    /// `eval` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<QaEvalResult>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
@@ -226,6 +233,49 @@ pub struct QaTestgenResult {
     pub changed_files: Option<Vec<String>>,
     /// The skip reason, when `status` is `"skipped"`; absent on
     /// `proposed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The result of the eval job (specs/qa-eval-job.md, GH-115): the
+/// calibration score of the `[grill] reviewer` over the sealed eval set
+/// at `[qa] eval_set` — `scored` with the set path and the score's
+/// fields, or `skipped` with the reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaEvalResult {
+    /// `"scored"` or `"skipped"`.
+    pub status: String,
+    /// The `[qa] eval_set` path, when `status` is `"scored"`; absent on
+    /// `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    /// Seeded fixtures, when `status` is `"scored"`; absent on
+    /// `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeds: Option<usize>,
+    /// Seeded fixtures called back with their class, when `status` is
+    /// `"scored"`; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught: Option<usize>,
+    /// The names of the missed seeds, sorted, when `status` is
+    /// `"scored"`; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Vec<String>>,
+    /// Clean fixtures called back clean, when `status` is `"scored"`;
+    /// absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<usize>,
+    /// The names of the false alarms, sorted, when `status` is
+    /// `"scored"`; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub false_alarms: Option<Vec<String>>,
+    /// The false-negative rate (`missed / seeds`), when `status` is
+    /// `"scored"`; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnr: Option<f64>,
+    /// The skip reason, when `status` is `"skipped"`; absent on
+    /// `scored`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -312,6 +362,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         fuzz: None,
         repro_tests: None,
         testgen: None,
+        eval: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -922,6 +973,12 @@ pub struct QaConfig {
     /// arguments.
     #[serde(default)]
     pub testgen: Vec<String>,
+    /// The calibration set the `eval` job scores (a path relative to
+    /// the scratch worktree). Default
+    /// `recipes/sbak-assurance/calibration.json`, the same default as
+    /// `fabricated calibrate`.
+    #[serde(default)]
+    pub eval_set: Option<String>,
     /// The code grinder (the `grinder` job).
     #[serde(default)]
     pub grinder: QaGrinderConfig,
@@ -955,6 +1012,14 @@ impl QaConfig {
     /// `[qa] flake_retries`: default 1.
     pub fn flake_retries(&self) -> u32 {
         self.flake_retries.unwrap_or(1)
+    }
+    /// `[qa] eval_set`: default
+    /// `recipes/sbak-assurance/calibration.json`, the same default as
+    /// `fabricated calibrate`.
+    pub fn eval_set(&self) -> &str {
+        self.eval_set
+            .as_deref()
+            .unwrap_or(crate::calibration::DEFAULT_SET)
     }
 }
 
@@ -2283,14 +2348,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci`, `impact`, `testgen`, `deps` or `fuzz` run
-/// to completion.
+/// Run every started `ci`, `impact`, `testgen`, `deps`, `fuzz` or
+/// `eval` run to completion.
 /// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
 /// missing (today's behaviour); otherwise a progress-bounded loop (no
 /// timers) that finds every record with `state = running`, no
-/// `shared_with`, and `"ci"`, `"impact"`, `"testgen"`, `"deps"` or
-/// `"fuzz"` in `jobs` (the remaining background jobs are later slices
-/// and are left running), runs each, then re-runs [`schedule_qa`] with
+/// `shared_with`, and `"ci"`, `"impact"`, `"testgen"`, `"deps"`,
+/// `"fuzz"` or `"eval"` in `jobs` (the remaining background jobs are
+/// later slices and are left running), runs each, then re-runs
+/// [`schedule_qa`] with
 /// the same lane-slot budget the qa stage uses so freed slots start
 /// waiting records, repeating until no runnable record is left.
 ///
@@ -2344,7 +2410,12 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
                 r.state == QaState::Running
                     && r.shared_with.is_none()
                     && r.request.jobs.iter().any(|j| {
-                        j == "ci" || j == "impact" || j == "testgen" || j == "deps" || j == "fuzz"
+                        j == "ci"
+                            || j == "impact"
+                            || j == "testgen"
+                            || j == "deps"
+                            || j == "fuzz"
+                            || j == "eval"
                     })
             })
             .cloned()
@@ -2650,11 +2721,76 @@ fn run_testgen_job(
     }
 }
 
-/// Run one started `ci`, `impact`, `testgen`, `deps` or `fuzz` record
-/// to completion and store the result. The record always ends `passed`
-/// or `failed` with its `slot` cleared and one `qa.finished` emitted,
-/// so [`run_started`] always makes progress; only an unexpected I/O
-/// error writing a record returns `Err`.
+/// Run the eval job (specs/qa-eval-job.md, GH-115): load the sealed
+/// calibration set at `[qa] eval_set` (a path relative to the scratch
+/// worktree; default
+/// `recipes/sbak-assurance/calibration.json`) with
+/// `calibration::check_set`, run the configured `[grill] reviewer`
+/// once, blind, in the scratch worktree with `calibration::blind_prompt`
+/// on its stdin (`calibration::run_reviewer_in` feeds stdin, unlike the
+/// check runner), keep the verdict lines with
+/// `calibration::verdict_lines`, and score them with
+/// `calibration::score`. Success stores `{"status": "scored", "set":
+/// <eval_set path>, ...}` with the score's fields; a set file that does
+/// not exist stores `skipped` with reason `no eval set: <eval_set
+/// path>`; an empty `[grill] reviewer` stores `skipped` with reason
+/// `no [grill] reviewer configured`; a set that fails `check_set`, a
+/// reviewer that cannot start or exits non-zero, or verdicts `score`
+/// rejects store `skipped` with the error text as the reason. No skip
+/// fails the run, and eval never changes the verdict.
+fn run_eval_job(cfg: &crate::config::Config, scratch: &Path) -> QaEvalResult {
+    let eval_set = cfg.qa.eval_set();
+    let skipped = |reason: String| QaEvalResult {
+        status: "skipped".to_owned(),
+        set: None,
+        seeds: None,
+        caught: None,
+        missed: None,
+        clean: None,
+        false_alarms: None,
+        fnr: None,
+        reason: Some(reason),
+    };
+    // The set path, relative to the scratch worktree.
+    let set_path = scratch.join(eval_set);
+    if !set_path.is_file() {
+        return skipped(format!("no eval set: {eval_set}"));
+    }
+    if cfg.grill.reviewer.is_empty() {
+        return skipped("no [grill] reviewer configured".to_owned());
+    }
+    let set = match crate::calibration::check_set(&set_path) {
+        Ok(set) => set,
+        Err(errors) => return skipped(errors.join("; ")),
+    };
+    let prompt = crate::calibration::blind_prompt(&set);
+    let reply = match crate::calibration::run_reviewer_in(&cfg.grill.reviewer, &prompt, scratch) {
+        Ok(reply) => reply,
+        Err(e) => return skipped(e),
+    };
+    let lines = crate::calibration::verdict_lines(&reply);
+    let score = match crate::calibration::score(&set, &lines) {
+        Ok(score) => score,
+        Err(errors) => return skipped(errors.join("; ")),
+    };
+    QaEvalResult {
+        status: "scored".to_owned(),
+        set: Some(eval_set.to_owned()),
+        seeds: Some(score.seeds),
+        caught: Some(score.caught),
+        missed: Some(score.missed),
+        clean: Some(score.clean),
+        false_alarms: Some(score.false_alarms),
+        fnr: Some(score.fnr),
+        reason: None,
+    }
+}
+
+/// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz` or `eval`
+/// record to completion and store the result. The record always ends
+/// `passed` or `failed` with its `slot` cleared and one `qa.finished`
+/// emitted, so [`run_started`] always makes progress; only an unexpected
+/// I/O error writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -2827,11 +2963,23 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     let testgen =
         has_testgen.then(|| run_testgen_job(cfg, &scratch, rec, changed.as_deref().unwrap_or(&[])));
 
+    // The eval job (specs/qa-eval-job.md, GH-115): the sealed
+    // calibration set at `[qa] eval_set` (relative to the scratch
+    // worktree), the `[grill] reviewer` run once, blind, in the
+    // scratch worktree with `calibration::blind_prompt` on its stdin,
+    // and the verdict lines scored with `calibration::score`. A
+    // missing set file, an empty `[grill] reviewer`, a set that fails
+    // `check_set`, a reviewer that cannot start or exits non-zero, or
+    // verdicts `score` rejects store a `skipped` result. Eval never
+    // fails a run and never changes the verdict.
+    let has_eval = rec.request.jobs.iter().any(|j| j == "eval");
+    let eval = has_eval.then(|| run_eval_job(cfg, &scratch));
+
     // Without a `ci` job the run stores no checks: a fuzz crash ends it
     // `failed` with verdict `fail` and an excerpt naming the crash
     // input; a fuzz pass or skip keeps it `passed` with verdict `pass`
-    // and the impact, when computed. A testgen result never changes the
-    // verdict.
+    // and the impact, when computed. A testgen or eval result never
+    // changes the verdict.
     if !has_ci {
         let (state, excerpt) = match fuzz.as_ref().and_then(|f| f.crash_input.clone()) {
             Some(path) => (QaState::Failed, Some(format!("fuzz crash: {path}"))),
@@ -2852,6 +3000,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 fuzz,
                 repro_tests,
                 testgen,
+                eval,
             },
         );
     }
@@ -2928,6 +3077,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             fuzz,
             repro_tests,
             testgen,
+            eval,
         },
     )
 }
@@ -3047,6 +3197,7 @@ fn fail_run(
             fuzz: None,
             repro_tests: None,
             testgen: None,
+            eval: None,
         },
     )
 }
@@ -3077,6 +3228,8 @@ struct RunOutcome {
     /// The testgen job's result; absent when the `testgen` job did not
     /// run.
     testgen: Option<QaTestgenResult>,
+    /// The eval job's result; absent when the `eval` job did not run.
+    eval: Option<QaEvalResult>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -3108,8 +3261,9 @@ fn finish_run(
     // `impact` job), `deps` (absent without the `deps` job), `fuzz`
     // and `repro_tests` (absent without the `fuzz` job, and `repro_tests`
     // only on a crash), `testgen` (absent without the `testgen` job),
-    // `excerpt` (absent on pass), and the slot cleared, so a finished
-    // record no longer occupies its slot.
+    // `eval` (absent without the `eval` job), `excerpt` (absent on
+    // pass), and the slot cleared, so a finished record no longer
+    // occupies its slot.
     let store = |record: &QaRecord| -> Result<(), String> {
         let mut done = record.clone();
         done.state = outcome.state;
@@ -3121,6 +3275,7 @@ fn finish_run(
         done.fuzz = outcome.fuzz.clone();
         done.repro_tests = outcome.repro_tests.clone();
         done.testgen = outcome.testgen.clone();
+        done.eval = outcome.eval.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
