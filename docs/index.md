@@ -2,6 +2,14 @@
 
 ![Fabricate logo: a pixel-art 10-Sefirot tree beside the 8-bit FABRICATE wordmark](assets/fabricate-logo.png)
 
+**Bring any agent. Run one factory.**
+
+The open-source toolkit that ties your agents, CI, and QA together across every stack and platform — desktop, mobile, or self-hosted, on your hardware or theirs.
+
+*Unified. Consistent. Collaborative. Quantified. Fabricated.*
+
+Fabricate handles fuzzing, scoping, benchmarking, ideation, reporting, and delegation in a departmentalized fashion — each discipline on its own lane, ready for the post-quantum era as convergence to singularity beckons.
+
 ![Fabricate desktop app walkthrough](assets/fabricate-demo.gif)
 
 *The desktop app moving through the Factory Floor, Review & Gates, Code Graph, Config & Plugins, the Wizard, and the Add Remote Daemon dialog.*

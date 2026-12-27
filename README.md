@@ -4,7 +4,13 @@
 
 <img src="docs/assets/fabricate-logo.png" alt="Fabricate logo: a pixel-art 10-Sefirot tree beside the 8-bit FABRICATE wordmark" width="560">
 
-**Fabricate is an open-source, local-first software factory — a headless daemon and a desktop app — that turns tickets into reviewed pull requests through explicit gates.**
+**Bring any agent. Run one factory.**
+
+The open-source toolkit that ties your agents, CI, and QA together across every stack and platform — desktop, mobile, or self-hosted, on your hardware or theirs.
+
+*Unified. Consistent. Collaborative. Quantified. Fabricated.*
+
+Fabricate handles fuzzing, scoping, benchmarking, ideation, reporting, and delegation in a departmentalized fashion — each discipline on its own lane, ready for the post-quantum era as convergence to singularity beckons.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.89%20or%20newer-orange.svg)](https://www.rust-lang.org)
