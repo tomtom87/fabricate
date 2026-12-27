@@ -921,7 +921,7 @@ pub struct QaConfig {
     /// (the impact job's changed-file rule) are appended as extra
     /// arguments.
     #[serde(default)]
-    pub testgen_cmd: Vec<String>,
+    pub testgen: Vec<String>,
     /// The code grinder (the `grinder` job).
     #[serde(default)]
     pub grinder: QaGrinderConfig,
@@ -2556,7 +2556,7 @@ fn run_fuzz_job(
 }
 
 /// Run the testgen job (specs/qa-testgen-job.md, GH-113): `[qa]
-/// testgen_cmd` in `scratch` with the record's changed files (the
+/// testgen` in `scratch` with the record's changed files (the
 /// impact job's changed-file rule) appended as extra arguments, through
 /// the check runner so the command runs under the deploy hook's
 /// watchdog process and its output is scrubbed of every secret. On
@@ -2564,32 +2564,32 @@ fn run_fuzz_job(
 /// at `<state_root>/state/qa/<request_id>/proposed-tests.md` —
 /// artifacts only, never written into the checkout or committed — and
 /// the result is `{"status": "proposed", "artifact": <that path>,
-/// "changed_files": [...]}`. An empty `testgen_cmd` stores a `skipped`
-/// result with reason `no testgen_cmd configured`; a tool that cannot
-/// start stores `skipped` with reason
-/// `missing tool: <testgen_cmd[0]>`; a command that did not run for any
-/// other reason stores `skipped` with the runner's reason; a non-zero
-/// exit or a kill stores `skipped` with the scrubbed output; and an I/O
-/// error writing the artifact stores `skipped` with reason
-/// `cannot write artifact: <error>`. None of these fails the run, and
-/// testgen never changes the verdict.
+/// "changed_files": [...]}`. An empty `testgen` stores a `skipped`
+/// result with reason `no testgen configured`; a tool that cannot
+/// start stores `skipped` with reason `missing tool: <testgen[0]>`; a
+/// command that did not run for any other reason stores `skipped` with
+/// the runner's reason; a non-zero exit or a kill stores `skipped`
+/// with reason `testgen failed` (no proposed tests artifact is
+/// written); and an I/O error writing the artifact stores `skipped`
+/// with reason `cannot write artifact: <error>`. None of these fails
+/// the run, and testgen never changes the verdict.
 fn run_testgen_job(
     cfg: &crate::config::Config,
     scratch: &Path,
     rec: &QaRecord,
     changed: &[String],
 ) -> QaTestgenResult {
-    if cfg.qa.testgen_cmd.is_empty() {
+    if cfg.qa.testgen.is_empty() {
         return QaTestgenResult {
             status: "skipped".to_owned(),
             artifact: None,
             changed_files: None,
-            reason: Some("no testgen_cmd configured".to_owned()),
+            reason: Some("no testgen configured".to_owned()),
         };
     }
-    // The command: `[qa] testgen_cmd` with the record's changed files
+    // The command: `[qa] testgen` with the record's changed files
     // appended as extra arguments.
-    let mut cmd = cfg.qa.testgen_cmd.clone();
+    let mut cmd = cfg.qa.testgen.clone();
     cmd.extend(changed.iter().cloned());
     let (ran, exit_code, scrubbed, cannot_start) = run_check(cfg, scratch, "testgen", &None, &cmd);
     if cannot_start.is_some() {
@@ -2597,7 +2597,7 @@ fn run_testgen_job(
             status: "skipped".to_owned(),
             artifact: None,
             changed_files: None,
-            reason: Some(format!("missing tool: {}", cfg.qa.testgen_cmd[0])),
+            reason: Some(format!("missing tool: {}", cfg.qa.testgen[0])),
         };
     }
     if !ran {
@@ -2611,12 +2611,13 @@ fn run_testgen_job(
         };
     }
     if exit_code != Some(0) {
-        // A non-zero exit or a kill: skip with the scrubbed output.
+        // A non-zero exit or a kill: skip with reason `testgen failed`;
+        // no proposed tests artifact is written.
         return QaTestgenResult {
             status: "skipped".to_owned(),
             artifact: None,
             changed_files: None,
-            reason: Some(scrubbed),
+            reason: Some("testgen failed".to_owned()),
         };
     }
     // Exit 0: save the command's scrubbed stdout as the proposed tests
@@ -2811,7 +2812,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     };
 
     // The testgen job (specs/qa-testgen-job.md, GH-113): `[qa]
-    // testgen_cmd` in the scratch worktree with the record's changed
+    // testgen` in the scratch worktree with the record's changed
     // files (the impact job's changed-file rule) appended as extra
     // arguments, reusing the check runner so the command runs under the
     // deploy hook's watchdog process and its output is scrubbed of
@@ -2819,7 +2820,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // proposed tests at
     // `<state_root>/state/qa/<request_id>/proposed-tests.md` (artifacts
     // only, never written into the checkout or committed); an empty
-    // `testgen_cmd`, a tool that cannot start, a command that did not
+    // `testgen`, a tool that cannot start, a command that did not
     // run, a non-zero exit or a kill, or an I/O error writing the
     // artifact stores a `skipped` result. Testgen never fails a run and
     // never changes the verdict.
