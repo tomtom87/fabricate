@@ -2,8 +2,11 @@
 //! `qa::submit` validates the request, allocates a `qa-NNNNNN` id, writes
 //! the queued record, and wakes the factory with exactly one inbox event.
 
+use fabricate_core::config::Config;
+use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{submit, QaMode, QaRecord, QaRequest, QaState};
+use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
 
 /// A valid branch request in `Land` mode: `submit` allocates a
@@ -209,4 +212,100 @@ fn sequential_submissions_allocate_distinct_request_ids() {
         assert!(record_path.is_file(), "{} missing", record_path.display());
     }
     assert_eq!(Inbox::attach(&state_root).history().unwrap().len(), 3);
+}
+
+/// The qa scheduler (specs/qa-scheduler.md, GH-91): when background-class
+/// runs hold every non-reserved slot, a `Land` request still lands on the
+/// reserved slot and is not held behind the background runs.
+#[test]
+fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    let toml = format!(
+        r#"
+[factory]
+name = "qa-scheduler"
+state_root = "{root}/state"
+
+[qa]
+enabled = true
+slots = 3
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 3
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+"#,
+        root = dir.path().display(),
+    );
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Schedule background-class runs until every non-reserved slot is held:
+    // two `Check` requests whose jobs are all in `[qa] background` take the
+    // two non-reserved slots (0 and 1).
+    for i in 0..2 {
+        let request = QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some(format!("bg-{i}")),
+            patch: None,
+            jobs: vec!["fuzz".to_owned()],
+            targets: vec![],
+            project: "qa-scheduler".to_owned(),
+        };
+        submit(&state_root, &request).unwrap();
+    }
+    settle(&cfg, &disp);
+
+    // Submit a `Land` request: every non-reserved slot is held, so it must
+    // land on the reserved slot (2), not be held behind the background runs.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("land-1".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-scheduler".to_owned(),
+    };
+    let land_request_id = submit(&state_root, &request).unwrap();
+    let reports = settle(&cfg, &disp);
+
+    let land = reports
+        .iter()
+        .find(|r| r.result == "land.queued")
+        .unwrap_or_else(|| panic!("no `land.queued` announcement: {reports:?}"));
+    assert_eq!(land.detail["request_id"], json!(land_request_id));
+    // The land run is running on the reserved slot, not held.
+    let slot = land.detail.get("slot").and_then(|v| v.as_u64());
+    assert_eq!(
+        slot,
+        Some(2),
+        "the land run should hold the reserved slot (2), got {slot:?}: {}",
+        serde_json::to_string_pretty(&land.detail).unwrap()
+    );
+}
+
+/// Drain the dispatcher and the `qa` worker until no more work is done,
+/// returning the workers' reports in order.
+fn settle(cfg: &Config, disp: &Dispatcher) -> Vec<WorkReport> {
+    let mut reports = Vec::new();
+    loop {
+        disp.drain().unwrap();
+        let ran = worker::drain(cfg, "qa").unwrap();
+        let n = ran.len();
+        reports.extend(ran);
+        if n == 0 {
+            return reports;
+        }
+    }
 }

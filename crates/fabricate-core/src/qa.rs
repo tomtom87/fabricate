@@ -199,6 +199,279 @@ pub fn read_record(state_root: &Path, request_id: &str) -> Result<QaRecord, Stri
     })
 }
 
+// ----------------------------------------------------------------------
+// The qa-stage scheduler (specs/qa-scheduler.md, GH-91): classify the
+// queued records into priority classes, deduplicate identical runs, and
+// schedule them over the `[qa] slots` budget with `[qa] reserve_land_slots`
+// held for land. The schedule is recorded durably under
+// `<state_root>/state/qa/` so it is observable and survives a restart.
+// No timers, no polling (docs/RULES.md §1).
+
+/// The priority class of a queued QA record: merge-blocking land requests
+/// first, agent checks next, background last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QaClass {
+    /// A `Land` mode record: it gates a land, so it is scheduled first and
+    /// may take a reserved slot.
+    Land,
+    /// A `Check` mode record with a job outside `[qa] background`: an agent
+    /// check, scheduled next, on a non-reserved slot.
+    Agent,
+    /// A `Check` mode record whose jobs are all in `[qa] background`:
+    /// scheduled last, and held (out of the lane queue) while no
+    /// non-reserved slot is free.
+    Background,
+}
+
+impl QaClass {
+    /// The scheduling priority: lower runs first.
+    fn priority(self) -> u8 {
+        match self {
+            QaClass::Land => 0,
+            QaClass::Agent => 1,
+            QaClass::Background => 2,
+        }
+    }
+}
+
+/// The durable qa-stage schedule at `<state_root>/state/qa/schedule.json`:
+/// which run holds which slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+struct QaSchedule {
+    runs: Vec<QaScheduleRun>,
+}
+
+/// One scheduled run: its identity `(ref, patch, jobs)` and the slot it
+/// holds, if any (`None` when held, out of the lane queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct QaScheduleRun {
+    #[serde(rename = "ref")]
+    r#ref: Option<String>,
+    patch: Option<String>,
+    jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<u32>,
+}
+
+impl QaScheduleRun {
+    fn matches(&self, key: &(Option<String>, Option<String>, Vec<String>)) -> bool {
+        self.r#ref == key.0 && self.patch == key.1 && self.jobs == key.2
+    }
+}
+
+/// A deduplicated run: its identity `(ref, patch, jobs)`, its priority
+/// class, and the slot it holds once scheduled.
+struct Run {
+    key: (Option<String>, Option<String>, Vec<String>),
+    class: QaClass,
+    slot: Option<u32>,
+}
+
+/// The qa directory under `state_root`.
+fn qa_dir(state_root: &Path) -> PathBuf {
+    state_root.join("state").join("qa")
+}
+
+/// The schedule file: `<state_root>/state/qa/schedule.json`.
+fn schedule_path(state_root: &Path) -> PathBuf {
+    qa_dir(state_root).join("schedule.json")
+}
+
+/// Every queued QA record on disk, in `request_id` order. Files that are
+/// not `qa-NNNNNN` records (the schedule, ...) are skipped, and an
+/// unreadable or malformed record is skipped rather than fatal: the
+/// scheduler schedules what it can read.
+fn read_all_records(state_root: &Path) -> Result<Vec<QaRecord>, QaError> {
+    let dir = qa_dir(state_root);
+    let mut records = Vec::new();
+    if !dir.is_dir() {
+        return Ok(records);
+    }
+    let read_dir = std::fs::read_dir(&dir).map_err(|e| QaError::Io {
+        path: dir.clone(),
+        source: e,
+    })?;
+    for entry in read_dir {
+        let entry = entry.map_err(|e| QaError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        // `qa-NNNNNN`, exactly six digits: the record name rule.
+        let Some(digits) = stem.strip_prefix("qa-") else {
+            continue;
+        };
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(record) = serde_json::from_str::<QaRecord>(&text) {
+            records.push(record);
+        }
+    }
+    records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+    Ok(records)
+}
+
+/// The last recorded schedule, or an empty one when none is recorded.
+fn load_schedule(state_root: &Path) -> QaSchedule {
+    match std::fs::read_to_string(schedule_path(state_root)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => QaSchedule::default(),
+    }
+}
+
+/// Record `schedule` durably under `<state_root>/state/qa/`.
+fn save_schedule(state_root: &Path, schedule: &QaSchedule) -> Result<(), QaError> {
+    let dir = qa_dir(state_root);
+    std::fs::create_dir_all(&dir).map_err(|e| QaError::Io {
+        path: dir.clone(),
+        source: e,
+    })?;
+    crate::atomic::write_json_atomic(&schedule_path(state_root), schedule).map_err(|e| {
+        QaError::Io {
+            path: schedule_path(state_root),
+            source: e,
+        }
+    })
+}
+
+/// The priority class of `record`: `Land` mode is the land class, a
+/// `Check` mode whose jobs are all in `background` is the background
+/// class, any other `Check` is an agent check.
+fn classify(record: &QaRecord, background: &[String]) -> QaClass {
+    match record.request.mode {
+        QaMode::Land => QaClass::Land,
+        QaMode::Check => {
+            let jobs = &record.request.jobs;
+            if !jobs.is_empty() && jobs.iter().all(|j| background.contains(j)) {
+                QaClass::Background
+            } else {
+                QaClass::Agent
+            }
+        }
+    }
+}
+
+/// The lowest free slot in `[start, end)`, or `None` when all are taken.
+fn lowest_free(start: u32, end: u32, taken: &std::collections::HashSet<u32>) -> Option<u32> {
+    (start..end).find(|s| !taken.contains(s))
+}
+
+/// Run the qa-stage scheduler over every queued record on disk: classify
+/// each into a priority class, deduplicate identical `(ref, patch, jobs)`
+/// runs (they share one run and one slot), and schedule the runs over the
+/// `[qa] slots` budget with `[qa] reserve_land_slots` held for land —
+/// land first on the lowest free slot (a non-reserved slot when one is
+/// free, otherwise a reserved slot), agent checks next on the
+/// non-reserved slots, background last and only while a non-reserved slot
+/// is free (held, out of the lane queue, otherwise). A slot a run already
+/// holds is kept as long as the run still has records; a run whose records
+/// are all gone frees its slot. The resulting schedule is recorded
+/// durably under `<state_root>/state/qa/`. Returns the slot `record`'s run
+/// holds, if it is running.
+pub fn schedule_qa(
+    state_root: &Path,
+    qa: &QaConfig,
+    lane_slots: u32,
+    record: &QaRecord,
+) -> Result<Option<u32>, QaError> {
+    let records = read_all_records(state_root)?;
+
+    // The slot budget: the fixed `[qa] slots`, or the qa lane's slots when
+    // `auto` (no machine tier is consulted in this slice).
+    let slots = match &qa.slots {
+        QaSlots::Fixed(n) => *n,
+        QaSlots::Auto => lane_slots.max(1),
+    };
+    let reserved = qa.reserve_land_slots().min(slots);
+    let reserved_start = slots - reserved;
+
+    // Group the records into deduplicated runs by `(ref, patch, jobs)`:
+    // identical requests share one run (and one slot).
+    let mut runs: Vec<Run> = Vec::new();
+    for rec in &records {
+        let key = (
+            rec.request.r#ref.clone(),
+            rec.request.patch.clone(),
+            rec.request.jobs.clone(),
+        );
+        if !runs.iter().any(|r| r.key == key) {
+            runs.push(Run {
+                class: classify(rec, &qa.background),
+                key,
+                slot: None,
+            });
+        }
+    }
+
+    // Keep the slots the runs already hold (a run whose records are all
+    // gone is not in `runs`, so it frees its slot).
+    let existing = load_schedule(state_root);
+    for run in &mut runs {
+        if let Some(er) = existing.runs.iter().find(|er| er.matches(&run.key)) {
+            run.slot = er.slot;
+        }
+    }
+
+    let mut taken: std::collections::HashSet<u32> = runs.iter().filter_map(|r| r.slot).collect();
+
+    // Schedule in priority order: land, agent checks, background.
+    runs.sort_by(|a, b| {
+        a.class
+            .priority()
+            .cmp(&b.class.priority())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    for run in &mut runs {
+        if run.slot.is_some() {
+            continue;
+        }
+        let slot = match run.class {
+            QaClass::Land => lowest_free(0, reserved_start, &taken)
+                .or_else(|| lowest_free(reserved_start, slots, &taken)),
+            QaClass::Agent | QaClass::Background => lowest_free(0, reserved_start, &taken),
+        };
+        if let Some(slot) = slot {
+            taken.insert(slot);
+            run.slot = Some(slot);
+        }
+    }
+
+    let schedule = QaSchedule {
+        runs: runs
+            .iter()
+            .map(|r| QaScheduleRun {
+                r#ref: r.key.0.clone(),
+                patch: r.key.1.clone(),
+                jobs: r.key.2.clone(),
+                slot: r.slot,
+            })
+            .collect(),
+    };
+    save_schedule(state_root, &schedule)?;
+
+    // The slot the triggering record's run holds, if it is running.
+    let key = (
+        record.request.r#ref.clone(),
+        record.request.patch.clone(),
+        record.request.jobs.clone(),
+    );
+    Ok(schedule
+        .runs
+        .iter()
+        .find(|r| r.matches(&key))
+        .and_then(|r| r.slot))
+}
+
 /// Validate `request` and return its normalized jobs (`["ci"]` when none
 /// were named).
 fn validate(request: &QaRequest) -> Result<Vec<String>, QaError> {

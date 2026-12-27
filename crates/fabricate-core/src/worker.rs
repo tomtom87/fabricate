@@ -761,18 +761,26 @@ fn run_backlog(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::V
     }
 }
 
-/// The `qa` stage (docs/workers.md): on a `land.requested` it reads the
-/// queued record named by the event's `request_id` from
-/// `<state_root>/state/qa/<request_id>.json` and announces `land.queued`
-/// for it. It reads the state root, not the repo checkout. It does not
-/// rewrite the record and does not run CI in this slice (the scheduler is
-/// L5b). Any other kind fails the job, and a missing or non-string
-/// `request_id`, or a missing, invalid or path-traversal record, fails
-/// the job with that error. No timers, no polling (RULES.md §1, §5).
+/// The `qa` stage (docs/workers.md): on a `land.requested` or a
+/// `qa.requested` it reads the queued record named by the event's
+/// `request_id` from `<state_root>/state/qa/<request_id>.json`, re-runs
+/// the scheduler over every queued record (starting any queued record —
+/// including a held background record — whose slot is free, and recording
+/// the schedule durably), then announces: for `land.requested`,
+/// `land.queued` with at least `request_id` (plus `slot` when that record
+/// is running); for `qa.requested`, `qa.started` with `request_id` and
+/// `slot` when that record (or the run it shares) is running, otherwise
+/// `qa.deferred` with `request_id`, so the job succeeds and the record
+/// stays queued. `job.finished` is a scheduler kind that is never routed
+/// to a lane, so a freed QA slot is picked up on the next qa-stage claim.
+/// It reads the state root, not the repo checkout. Any other kind fails
+/// the job, and a missing or non-string `request_id`, or a missing,
+/// invalid or path-traversal record, fails the job with that error. No
+/// timers, no polling (RULES.md §1, §5).
 fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value), String> {
-    if job.kind != crate::qa::LAND_REQUESTED {
+    if job.kind != crate::qa::LAND_REQUESTED && job.kind != crate::qa::QA_REQUESTED {
         return Err(format!(
-            "the qa stage runs on `land.requested`, not `{}`",
+            "the qa stage runs on `land.requested` or `qa.requested`, not `{}`",
             job.kind
         ));
     }
@@ -785,7 +793,35 @@ fn run_qa(cfg: &Config, job: &Event) -> Result<(&'static str, serde_json::Value)
     let record = crate::qa::read_record(&cfg.factory.state_root, &request_id)?;
     match record.state {
         crate::qa::QaState::Queued => {
-            Ok(("land.queued", json!({ "request_id": record.request_id })))
+            // The qa lane's slots: the budget when `[qa] slots` is `auto`.
+            let lane_slots = cfg
+                .lanes
+                .iter()
+                .find(|l| l.stage == Some(Stage::Qa))
+                .map(|l| l.slots)
+                .unwrap_or(1);
+            // Re-run the scheduler over every queued record: it starts any
+            // queued record (including a held background record) whose
+            // slot is free, and records the schedule durably. No timers,
+            // no polling (RULES.md §1, §5).
+            let slot =
+                crate::qa::schedule_qa(&cfg.factory.state_root, &cfg.qa, lane_slots, &record)
+                    .map_err(|e| e.to_string())?;
+            if job.kind == crate::qa::LAND_REQUESTED {
+                let mut payload = json!({ "request_id": record.request_id });
+                if let Some(slot) = slot {
+                    payload["slot"] = json!(slot);
+                }
+                Ok(("land.queued", payload))
+            } else {
+                match slot {
+                    Some(slot) => Ok((
+                        "qa.started",
+                        json!({ "request_id": record.request_id, "slot": slot }),
+                    )),
+                    None => Ok(("qa.deferred", json!({ "request_id": record.request_id }))),
+                }
+            }
         }
     }
 }

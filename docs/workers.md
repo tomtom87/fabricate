@@ -50,18 +50,58 @@ fabricated --config fabricate.toml work coder
 
 ## The `qa` stage
 
-The `qa` stage announces a queued QA record. On a `land.requested`
-claimed on a lane with `stage = "qa"`, it reads the record named by the
-event's `request_id` from `<state_root>/state/qa/<request_id>.json` and
-announces `land.queued` for it. It reads the state root, not the repo
-checkout; in this slice it only announces — it does not rewrite the
-record and does not run CI (the scheduler is L5b). The operator routes
-the wake events to the lane:
+The `qa` stage runs the QA scheduler. On a `land.requested` or a
+`qa.requested` claimed on a lane with `stage = "qa"`, it reads the record
+named by the event's `request_id` from
+`<state_root>/state/qa/<request_id>.json`, re-runs the scheduler over
+every queued record, and announces the result. It reads the state root,
+not the repo checkout; in this slice it schedules — it does not run CI.
+
+**Priority classes.** Each queued record is classified into one of three
+classes, scheduled in this order:
+
+1. **Land** — a `Land` mode record. It gates a land, so it is scheduled
+   first and may take a reserved slot.
+2. **Agent check** — a `Check` mode record with a job outside `[qa]
+   background`. It is scheduled next, on a non-reserved slot.
+3. **Background** — a `Check` mode record whose jobs are all in `[qa]
+   background`. It is scheduled last, and stays out of the lane queue
+   (held) while no non-reserved slot is free.
+
+**Slot budget and the reserved land slot.** The runs are scheduled over
+the `[qa] slots` budget (the qa lane's `slots` when `[qa] slots` is
+`"auto"`), with `[qa] reserve_land_slots` (default 1) held for land. Land
+takes the lowest free slot — a non-reserved slot when one is free,
+otherwise a reserved slot. Agent checks and background runs take
+non-reserved slots only.
+
+**Dedup.** Identical `(ref, patch, jobs)` requests share one run (and one
+slot).
+
+The schedule (which run holds which slot) is recorded durably under
+`<state_root>/state/qa/` so it is observable and survives a restart. A
+freed slot is picked up on the next qa-stage claim: every `land.requested`
+/ `qa.requested` claim re-runs the scheduler over all records on disk,
+which starts any queued record (including a held background record) whose
+slot is now free. No timers, no polling (docs/RULES.md §1, §5).
+
+The announcements: for `land.requested`, `land.queued` with at least
+`request_id` (plus `slot` when that record is running); for `qa.requested`,
+`qa.started` with `request_id` and `slot` when that record (or the run it
+shares) is running, otherwise `qa.deferred` with `request_id`, so the job
+succeeds and the record stays queued. The operator routes the wake events
+to the lane:
 
 ```toml
+[qa]
+enabled = true
+slots = 3
+background = ["fuzz"]
+reserve_land_slots = 1
+
 [[lanes]]
 name = "qa"
-slots = 1
+slots = 3
 stage = "qa"
 
 [[routes]]
@@ -73,6 +113,8 @@ kind = "qa.requested"
 lane = "qa"
 ```
 
-Tests: `crates/fabricate-core/tests/worker.rs` (handoff, exclusive claims,
+Tests: `crates/fabricate-core/tests/qa.rs` (the qa-stage scheduler: the
+reserved land slot, and the request path),
+`crates/fabricate-core/tests/worker.rs` (handoff, exclusive claims,
 replays, a slow reviewer does not block routing), the flow scenarios
 [F6](flow/F6-spec-plan-grill.md) and [F7](flow/F7-coder-hooks.md).
