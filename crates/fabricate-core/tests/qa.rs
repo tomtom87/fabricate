@@ -1863,30 +1863,40 @@ fn impact_job_stores_blast_radius_and_untested_on_the_record() {
 
 /// Deps job (specs/qa-deps-job.md, GH-108): a `mode=check` record whose
 /// jobs are `["deps"]` is run by the qa runner: `[qa] deps_cmd` runs in
-/// the scratch worktree, and each non-empty line of its output is
-/// stored on the record as a `deps` finding with `status` `"advisory"`
-/// and the line as `reason`, in output order; the record ends `passed`
-/// with verdict `pass` (a deps-only run runs no checks), its slot
-/// cleared and the scratch worktree removed. A `ci`-only run's record
-/// carries no `deps` field. When the tool cannot start, the record
-/// still ends `passed` with verdict `pass` (the run is not failed) and
-/// carries one `deps` finding `{"status": "skipped", "reason": ...}`
-/// with a non-empty reason naming that the command could not start.
+/// the scratch worktree, and each line of its scrubbed output whose
+/// trimmed text contains `advisory` (case-insensitive) or a
+/// `RUSTSEC-YYYY-NNNN` id is stored on the record as a `deps` finding
+/// `{"status": "finding", "message": <the trimmed line>}`, in output
+/// order, duplicates kept once; noise lines are absent and the exit
+/// code does not matter. The record ends `passed` with verdict `pass`
+/// (a deps-only run runs no checks), its slot cleared and the scratch
+/// worktree removed. A `ci`-only run's record carries no `deps` field.
+/// When the tool cannot start, the record still ends `passed` with
+/// verdict `pass` (the run is not failed) and carries one `deps`
+/// finding `{"status": "skipped", "reason": "missing tool:
+/// <program>"}`; an empty `deps_cmd` stores
+/// `{"status": "skipped", "reason": "no deps_cmd configured"}`.
 #[test]
 fn deps_job_records_advisory_finding_and_skips_missing_tool() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
-    // A git checkout holding the fake audit tool (exactly two advisory
-    // lines) and the passing check script the config's check runs.
+    // A git checkout holding the fake audit tool (a noise header, an
+    // advisory line, an advisory line without the word "advisory" but
+    // with a RUSTSEC id, an upper-case `ADVISORY` line, a duplicated
+    // advisory line, a noise summary, and a non-zero exit) and the
+    // passing check script the config's check runs.
     let checkout = root.join("checkout");
     std::fs::create_dir(&checkout).unwrap();
     git_run(&checkout, &["init", "-q", "-b", "main"]);
     let advisory_foo = "advisory: crate foo 1.0.0 has a known vulnerability (RUSTSEC-2026-0001)";
-    let advisory_bar = "advisory: crate bar 2.0.0 is unmaintained";
+    let advisory_bar = "RUSTSEC-2026-0002: crate bar 2.0.0 is unmaintained";
+    let advisory_baz = "ADVISORY: crate baz 3.0.0 is yanked";
     std::fs::write(
         checkout.join("deps_audit.sh"),
-        format!("#!/bin/sh\necho '{advisory_foo}'\necho '{advisory_bar}'\n"),
+        format!(
+            "#!/bin/sh\necho '    Checking foo v1.0.0'\necho '{advisory_foo}'\necho '{advisory_bar}'\necho '{advisory_baz}'\necho '{advisory_foo}'\necho 'Audited 3 packages in 0.5s'\nexit 1\n"
+        ),
     )
     .unwrap();
     std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
@@ -1894,47 +1904,43 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
     git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
     git_run(&checkout, &["branch", "deps-branch"]);
 
-    // Scenario A: `[qa] deps_cmd` runs and its two advisory lines are
-    // stored on the deps-only record, in output order.
+    // Submit a deps-only or `ci`-only request against `deps-branch` on
+    // `state_root` and return its request id. The deps-only request is
+    // a background-class request under `submit`'s default background
+    // list, so it emits no wake event and must be started by the
+    // scheduler; under the config's background list (`fuzz` only) it is
+    // an agent check, as is the `ci`-only request.
+    let submit_job = |state_root: &std::path::Path, job: &str| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Check,
+                r#ref: Some("deps-branch".to_owned()),
+                patch: None,
+                jobs: vec![job.to_owned()],
+                targets: vec![],
+                project: "qa-deps".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Scenario A: `[qa] deps_cmd` runs and its advisory lines — the
+    // word match, the RUSTSEC-id match, the upper-case match, and the
+    // duplicate kept once — are stored on the deps-only record, in
+    // output order, with the noise lines absent, although the tool
+    // exits non-zero.
     let state_root = root.join("state");
     let cfg = deps_job_config(&checkout, &state_root, r#"["sh", "deps_audit.sh"]"#);
-
-    // The deps-only request is a background-class request under
-    // `submit`'s default background list, so it emits no wake event and
-    // must be started by the scheduler; under the config's background
-    // list (`fuzz` only) it is an agent check, as is the `ci`-only
-    // request.
-    let deps_id = submit(
-        &state_root,
-        &QaRequest {
-            mode: QaMode::Check,
-            r#ref: Some("deps-branch".to_owned()),
-            patch: None,
-            jobs: vec!["deps".to_owned()],
-            targets: vec![],
-            project: "qa-deps".to_owned(),
-        },
-    )
-    .unwrap();
-    let ci_id = submit(
-        &state_root,
-        &QaRequest {
-            mode: QaMode::Check,
-            r#ref: Some("deps-branch".to_owned()),
-            patch: None,
-            jobs: vec!["ci".to_owned()],
-            targets: vec![],
-            project: "qa-deps".to_owned(),
-        },
-    )
-    .unwrap();
+    let deps_id = submit_job(&state_root, "deps");
+    let ci_id = submit_job(&state_root, "ci");
 
     // Start the queued records and run every started run to completion:
     // both runs finish in the one drain, as in the impact test.
     schedule_qa(&state_root, &cfg.qa, 2).unwrap();
     run_started(&cfg).unwrap();
 
-    // The deps record ends passed with the two advisory findings, in
+    // The deps record ends passed with the three advisory findings, in
     // output order. Read it as raw JSON: the runner's result fields are
     // asserted against the on-disk contract.
     let record_path = state_root
@@ -1955,14 +1961,9 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
     assert_eq!(
         *deps,
         json!([
-            {
-                "status": "advisory",
-                "reason": advisory_foo
-            },
-            {
-                "status": "advisory",
-                "reason": advisory_bar
-            }
+            { "status": "finding", "message": advisory_foo },
+            { "status": "finding", "message": advisory_bar },
+            { "status": "finding", "message": advisory_baz }
         ]),
         "the `deps` findings differ: {record:?}"
     );
@@ -1992,27 +1993,16 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
     );
 
     // Scenario B: a tool that cannot start stores one `skipped` finding
-    // with a non-empty reason, and the run is not failed. A second state
-    // root beside the first, the same checkout, the same config shape.
+    // naming the missing program, and the run is not failed. A second
+    // state root beside the first, the same checkout, the same config
+    // shape.
     let state_root_b = root.join("state-b");
     let cfg_b = deps_job_config(
         &checkout,
         &state_root_b,
         r#"["fabricate-no-such-deps-tool"]"#,
     );
-
-    let deps_b_id = submit(
-        &state_root_b,
-        &QaRequest {
-            mode: QaMode::Check,
-            r#ref: Some("deps-branch".to_owned()),
-            patch: None,
-            jobs: vec!["deps".to_owned()],
-            targets: vec![],
-            project: "qa-deps".to_owned(),
-        },
-    )
-    .unwrap();
+    let deps_b_id = submit_job(&state_root_b, "deps");
 
     schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
     run_started(&cfg_b).unwrap();
@@ -2029,23 +2019,15 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
         "a tool that cannot start must not fail the run: {record_b:?}"
     );
     assert_eq!(record_b["verdict"], json!("pass"));
-    let deps_b = record_b
-        .get("deps")
-        .unwrap_or_else(|| panic!("no `deps` on the record: {record_b:?}"));
     assert_eq!(
-        deps_b.as_array().map(Vec::len),
-        Some(1),
-        "exactly one `deps` finding: {record_b:?}"
-    );
-    assert_eq!(deps_b[0]["status"], json!("skipped"));
-    let reason = deps_b[0]["reason"].as_str().unwrap_or_default();
-    assert!(
-        !reason.is_empty(),
-        "the skipped finding carries no reason: {record_b:?}"
-    );
-    assert!(
-        reason.contains("cannot start"),
-        "the skipped reason does not name that the command could not start: {reason:?}"
+        record_b["deps"],
+        json!([
+            {
+                "status": "skipped",
+                "reason": "missing tool: fabricate-no-such-deps-tool"
+            }
+        ]),
+        "the `deps` findings differ: {record_b:?}"
     );
     // The slot is cleared and the scratch worktree removed.
     assert!(
@@ -2057,6 +2039,40 @@ fn deps_job_records_advisory_finding_and_skips_missing_tool() {
         !wt_b.exists(),
         "the scratch worktree was not removed: {}",
         wt_b.display()
+    );
+
+    // Scenario C: an empty `deps_cmd` stores one `skipped` finding
+    // naming that no command is configured, and the run is not failed.
+    // A third state root beside the first two, the same checkout, the
+    // same config shape.
+    let state_root_c = root.join("state-c");
+    let cfg_c = deps_job_config(&checkout, &state_root_c, "[]");
+    let deps_c_id = submit_job(&state_root_c, "deps");
+
+    schedule_qa(&state_root_c, &cfg_c.qa, 2).unwrap();
+    run_started(&cfg_c).unwrap();
+
+    let record_c_path = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{deps_c_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_c_path).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("passed"),
+        "an empty deps_cmd must not fail the run: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("pass"));
+    assert_eq!(
+        record_c["deps"],
+        json!([
+            {
+                "status": "skipped",
+                "reason": "no deps_cmd configured"
+            }
+        ]),
+        "the `deps` findings differ: {record_c:?}"
     );
 }
 

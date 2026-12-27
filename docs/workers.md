@@ -184,16 +184,23 @@ verdict of a run that also runs `ci`, and records whose jobs include
 neither job are unchanged.
 
 **Deps job (L10).** When a started record's `jobs` include `deps`,
-the runner runs `[qa] deps_cmd` in the scratch worktree under the
-deploy hook's watchdog process (stdin closed), and stores each
-non-empty line of its scrubbed output on the record as a `deps`
-finding with `status` `advisory` and the line as `reason`, in output
-order (an empty output stores an empty list). An empty `deps_cmd`, or
-a tool that cannot start, stores `deps: [{"status": "skipped",
-"reason": ...}]` and does not fail the run. A deps-only record (no
-`ci` job) runs no checks and ends `passed` with verdict `pass`; deps
-never changes the verdict of a run that also runs `ci`, and records
-whose jobs do not include `deps` are unchanged.
+the runner runs `[qa] deps_cmd` in the scratch worktree, reusing the
+check runner (the deploy hook's watchdog process, stdin closed,
+output scrubbed of every secret), and stores each line of the
+scrubbed output whose trimmed text contains `advisory`
+(case-insensitive) or an advisory id of the form `RUSTSEC-YYYY-NNNN`
+on the record as a `deps` finding `{"status": "finding",
+"message": <the trimmed line>}`, in output order, duplicates kept
+once (an output with no such lines stores an empty list). The
+command's exit code does not matter. An empty `deps_cmd` stores
+`deps: [{"status": "skipped", "reason": "no deps_cmd configured"}]`
+and a tool that cannot start stores
+`deps: [{"status": "skipped", "reason": "missing tool:
+<program>"}]` (the program is `deps_cmd[0]`); neither fails the
+run. A deps-only record (no `ci` job) runs no checks and ends
+`passed` with verdict `pass`; deps never changes the verdict of a
+run that also runs `ci`, and records whose jobs do not include
+`deps` are unchanged.
 
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
