@@ -6,8 +6,8 @@ use fabricate_core::config::{Config, ConfigError};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{
-    probe_onboarding, propose_checks, propose_onboarding, submit, QaConfigMode, QaMode, QaRecord,
-    QaRequest, QaResultFormat, QaState,
+    probe_onboarding, propose_checks, propose_onboarding, run_started, schedule_qa, submit,
+    QaConfigMode, QaMode, QaRecord, QaRequest, QaResultFormat, QaState,
 };
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
@@ -249,6 +249,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         commit: None,
         checks: None,
         excerpt: None,
+        impact: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -1715,6 +1716,148 @@ fn freed_slot_starts_the_second_queued_run_in_one_drain() {
             wt.display()
         );
     }
+}
+
+/// Impact job (specs/qa-impact-job.md, GH-106): a `mode=check` record
+/// whose jobs are `["impact"]` is run by the qa runner: the blast
+/// radius of the branch's changed file is computed from the module
+/// graph of the checked-out commit and stored on the record as
+/// `impact`, with the untested direct dependant flagged; the record
+/// ends `passed` with verdict `pass`, its slot cleared and the scratch
+/// worktree removed. A `ci`-only run's record carries no `impact`.
+#[test]
+fn impact_job_stores_blast_radius_and_untested_on_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout like the code_graph acceptance fixture: the crate
+    // root, the modules `x`, `tested_user` (with tests) and `bare_user`
+    // (without), plus the passing check script `runner_config` runs.
+    let checkout = root.join("checkout");
+    std::fs::create_dir_all(checkout.join("src")).unwrap();
+    std::fs::write(
+        checkout.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        checkout.join("src/lib.rs"),
+        "pub mod x;\npub mod tested_user;\npub mod bare_user;\n",
+    )
+    .unwrap();
+    std::fs::write(checkout.join("src/x.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(
+        checkout.join("src/tested_user.rs"),
+        "use crate::x::f;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_runs() {\n        crate::x::f();\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(checkout.join("src/bare_user.rs"), "use crate::x::f;\n").unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+
+    // The branch changes the fixture module x's file.
+    git_run(&checkout, &["checkout", "-q", "-b", "impact-branch"]);
+    std::fs::write(checkout.join("src/x.rs"), "pub fn f() {}\npub fn g() {}\n").unwrap();
+    git_run(&checkout, &["add", "src/x.rs"]);
+    git_run(&checkout, &["commit", "-q", "-m", "change x"]);
+    git_run(&checkout, &["checkout", "-q", "main"]);
+    let sha = git_run(&checkout, &["rev-parse", "impact-branch"]);
+
+    let state_root = root.join("state");
+    let cfg = runner_config(root, &checkout, 2);
+
+    // The impact-only request is a background-class request under
+    // `submit`'s default background list, so it emits no wake event
+    // and must be started by the scheduler; the `ci`-only request is an
+    // agent check.
+    let impact_id = submit(
+        &state_root,
+        &QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("impact-branch".to_owned()),
+            patch: None,
+            jobs: vec!["impact".to_owned()],
+            targets: vec![],
+            project: "qa-impact".to_owned(),
+        },
+    )
+    .unwrap();
+    let ci_id = submit(
+        &state_root,
+        &QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("impact-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-impact".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Start the queued records and run every started run to completion.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The impact record ends passed with the stored impact: the blast
+    // radius carries the files of the changed module and both of its
+    // importers, and `untested` is exactly the importer without tests.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{impact_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the impact record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+    assert_eq!(record["commit"], json!(sha));
+    let impact = record
+        .get("impact")
+        .unwrap_or_else(|| panic!("no `impact` on the record: {record:?}"));
+    let blast = impact["blast_radius"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `blast_radius`: {impact:?}"));
+    for file in ["src/x.rs", "src/tested_user.rs", "src/bare_user.rs"] {
+        assert!(
+            blast.iter().any(|f| f == file),
+            "the blast radius does not carry `{file}`: {impact:?}"
+        );
+    }
+    assert_eq!(
+        impact["untested"],
+        json!(["src/bare_user.rs"]),
+        "`untested` is not exactly the untested importer: {impact:?}"
+    );
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    let wt = cfg.worktrees_root().join(format!("qa-{impact_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+
+    // The `ci`-only run's record carries no `impact` field.
+    let ci_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_id}.json"));
+    let ci_record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ci_path).unwrap()).unwrap();
+    assert_eq!(ci_record["state"], json!("passed"), "{ci_record:?}");
+    assert!(
+        ci_record.get("impact").is_none(),
+        "the `ci`-only record carries an `impact` field: {ci_record:?}"
+    );
 }
 
 /// Run git in `dir` with a throwaway identity; return trimmed stdout.

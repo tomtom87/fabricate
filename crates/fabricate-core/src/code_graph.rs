@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::Config;
@@ -861,6 +862,218 @@ pub fn code_graph_modules(cfg: &Config) -> Value {
     }
     sort_edges(&mut edges);
     view(cfg, true, None, &languages, &nodes, &edges)
+}
+
+/// The blast radius of the changed files (specs/qa-impact-job.md,
+/// GH-106): the changed modules plus their direct dependants, and the
+/// direct dependants that have no tests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Impact {
+    /// The changed modules plus their direct dependants, as
+    /// repo-relative node paths, sorted and deduplicated.
+    pub blast_radius: Vec<String>,
+    /// The direct dependants (never the changed modules themselves)
+    /// that have no tests, as repo-relative node paths, sorted and
+    /// deduplicated.
+    pub untested: Vec<String>,
+}
+
+/// The edge kinds that are dependencies: `"uses"` (Rust), `"imports"`
+/// (Python/JavaScript/Go) and `"normal"` (a crate dependency).
+/// `"contains"` edges are not dependencies.
+const DEP_KINDS: &[&str] = &["uses", "imports", "normal"];
+
+/// The blast radius of the files `changed` in the checkout at `root`
+/// (specs/qa-impact-job.md, GH-106). The module-level graph of the
+/// checkout is assembled exactly as [`code_graph_modules`] does. The
+/// changed modules are every node (crate, module or package) whose
+/// `path` equals a changed file, or whose `path` is a directory prefix
+/// of a changed file when the node is a package (changed paths are
+/// repo-relative with `/` separators); a changed file that matches no
+/// node contributes nothing. The direct dependants are every `from` of
+/// a dependency edge into a changed module. `blast_radius` is the
+/// changed modules plus their direct dependants; `untested` is the
+/// direct dependants (never the changed modules themselves) that are
+/// not tested — a dependant is tested when its own file (read from
+/// `root`) carries a test marker for its language (Rust: `#[test]`,
+/// `#[cfg(test)]` or `#[tokio::test]`; Python: `def test_` or
+/// `class Test`; JavaScript/TypeScript: `test(`, `it(` or `describe(`;
+/// Go: `func Test`), when it is itself a test file (a path under a
+/// `tests/` or `test/` dir, or named `*_test.go`, `test_*.py`,
+/// `*.test.*` or `*.spec.*`), or when one of its own direct dependants
+/// (the same dependency edge kinds) is a test file; a file that cannot
+/// be read counts as untested. When the graph cannot be built (a
+/// `cargo metadata` failure, or no sources) the result is empty. Only
+/// files under `root` are read; the function never panics.
+pub fn impact(root: &Path, changed: &[String]) -> Impact {
+    let empty = Impact {
+        blast_radius: Vec::new(),
+        untested: Vec::new(),
+    };
+    let (rust, py, js, go, languages) = match graph_parts(root) {
+        Ok(p) => p,
+        Err(_) => return empty,
+    };
+    if languages.is_empty() {
+        return empty;
+    }
+    // The module-level graph, assembled exactly as `code_graph_modules`.
+    let mut nodes = rust.crate_nodes;
+    nodes.extend(rust.module_nodes);
+    let mut edges = rust.crate_edges;
+    edges.extend(rust.module_edges);
+    for g in [&py, &js, &go] {
+        if g.modules.is_empty() {
+            continue;
+        }
+        let (lang_nodes, lang_edges) = lang_graph::module_level(g);
+        nodes.extend(lang_nodes);
+        edges.extend(lang_edges);
+    }
+    let by_id: BTreeMap<&str, &Value> = nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(|id| (id, n)))
+        .collect();
+
+    // The changed modules: every node whose `path` equals a changed
+    // file, or whose `path` is a directory prefix of one when the node
+    // is a package.
+    let mut changed_ids: BTreeSet<String> = BTreeSet::new();
+    for n in &nodes {
+        let Some(path) = n.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let is_package = n.get("kind").and_then(Value::as_str) == Some("package");
+        let hit = changed.iter().any(|c| {
+            c.as_str() == path
+                || (is_package && (path == "." || c.starts_with(&format!("{path}/"))))
+        });
+        if hit {
+            if let Some(id) = n.get("id").and_then(Value::as_str) {
+                changed_ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    // The direct dependants: every `from` of a dependency edge into a
+    // changed module.
+    let dependants: BTreeSet<String> = edges
+        .iter()
+        .filter(|e| DEP_KINDS.contains(&e.get("kind").and_then(Value::as_str).unwrap_or("")))
+        .filter(|e| {
+            e.get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|to| changed_ids.contains(to))
+        })
+        .filter_map(|e| e.get("from").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+
+    // The direct dependants of every node (dependency edges only), for
+    // the "a direct dependant is a test file" test: a dependency edge
+    // runs from the dependant to the dependency, so key the map by
+    // `to` and store `from`.
+    let dependants_of: BTreeMap<&str, Vec<&str>> = edges
+        .iter()
+        .filter(|e| DEP_KINDS.contains(&e.get("kind").and_then(Value::as_str).unwrap_or("")))
+        .fold(BTreeMap::new(), |mut m, e| {
+            if let (Some(from), Some(to)) = (
+                e.get("from").and_then(Value::as_str),
+                e.get("to").and_then(Value::as_str),
+            ) {
+                m.entry(to).or_default().push(from);
+            }
+            m
+        });
+
+    // A node's repo-relative path, falling back to its id.
+    let node_path = |n: &Value| -> String {
+        n.get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| n.get("id").and_then(Value::as_str).unwrap_or(""))
+            .to_owned()
+    };
+
+    let mut blast: BTreeSet<String> = BTreeSet::new();
+    for id in changed_ids.iter().chain(dependants.iter()) {
+        if let Some(n) = by_id.get(id.as_str()) {
+            blast.insert(node_path(n));
+        }
+    }
+
+    // A test file: a path under a `tests/` or `test/` dir, or named
+    // `*_test.go`, `test_*.py`, `*.test.*` or `*.spec.*`.
+    let is_test_file = |path: &str| {
+        let mut parts = path.split('/');
+        let name = parts.next_back().unwrap_or("");
+        parts.any(|p| p == "tests" || p == "test")
+            || name.ends_with("_test.go")
+            || (name.starts_with("test_") && name.ends_with(".py"))
+            || name.contains(".test.")
+            || name.contains(".spec.")
+    };
+
+    // The test markers of a node's file, by its language (the node's
+    // `language` field, else the file extension).
+    let markers = |n: &Value, path: &str| -> &'static [&'static str] {
+        match n.get("language").and_then(Value::as_str) {
+            Some("python") => &["def test_", "class Test"],
+            Some("javascript") => &["test(", "it(", "describe("],
+            Some("go") => &["func Test"],
+            Some(_) => &[],
+            None => {
+                if path.ends_with(".rs") {
+                    &["#[test]", "#[cfg(test)]", "#[tokio::test]"]
+                } else if path.ends_with(".py") {
+                    &["def test_", "class Test"]
+                } else if path.ends_with(".go") {
+                    &["func Test"]
+                } else {
+                    &[]
+                }
+            }
+        }
+    };
+
+    let tested = |id: &str| -> bool {
+        let Some(n) = by_id.get(id) else {
+            return false;
+        };
+        let path = n.get("path").and_then(Value::as_str).unwrap_or("");
+        if is_test_file(path) {
+            return true;
+        }
+        // Its own file's test marker; a file that cannot be read counts
+        // as untested.
+        if let Ok(src) = std::fs::read_to_string(root.join(path)) {
+            if markers(n, path).iter().any(|m| src.contains(m)) {
+                return true;
+            }
+        }
+        // A direct dependant of its own that is a test file.
+        dependants_of.get(id).is_some_and(|ds| {
+            ds.iter().any(|d| {
+                by_id
+                    .get(d)
+                    .and_then(|dn| dn.get("path").and_then(Value::as_str))
+                    .is_some_and(is_test_file)
+            })
+        })
+    };
+
+    let mut untested: BTreeSet<String> = BTreeSet::new();
+    for id in &dependants {
+        if changed_ids.contains(id) || tested(id) {
+            continue;
+        }
+        if let Some(n) = by_id.get(id.as_str()) {
+            untested.insert(node_path(n));
+        }
+    }
+    Impact {
+        blast_radius: blast.into_iter().collect(),
+        untested: untested.into_iter().collect(),
+    }
 }
 
 /// The Rust part of the graph of one checkout (s44): the crate nodes

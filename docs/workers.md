@@ -167,6 +167,22 @@ starts and finishes in the same qa-stage claim. The stage's announcement
 is chosen from the record and slot captured before the runner ran, so
 `land.queued`, `qa.started` and `qa.deferred` keep their payload rules.
 
+**Impact job (L9).** When a started record's `jobs` include `impact`,
+the runner also computes the blast radius of the files the record
+changes (`code_graph::impact` over the module graph of the checked-out
+commit) and stores it on the record as `impact` with `blast_radius`
+(the changed modules plus their direct dependants) and `untested`
+(the direct dependants with no tests). The changed files are the
+patch's touched files when the record carries a patch (the `git apply`
+diff plus the untracked files the patch added), else the branch's
+files against the merge-base of the checked-out SHA and `[merge] base`
+(resolved in the checkout, falling back to `origin/<base>`), with the
+files changed against the first parent when no merge-base exists or the
+SHA is the base itself. An impact-only record (no `ci` job) runs no
+checks and ends `passed` with verdict `pass`; impact never changes the
+verdict of a run that also runs `ci`, and records whose jobs include
+neither job are unchanged.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,
