@@ -242,6 +242,10 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         },
         slot: Some(0),
         shared_with: None,
+        verdict: None,
+        commit: None,
+        checks: None,
+        excerpt: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -552,4 +556,572 @@ fn settle(cfg: &Config, disp: &Dispatcher) -> Vec<WorkReport> {
             return reports;
         }
     }
+}
+
+/// Local CI runner (specs/qa-local-ci-runner.md, GH-95): a `ci` run for a
+/// ref whose check fails is run to completion by the qa stage. The record
+/// ends `failed` with `verdict = "fail"`, the full `commit` SHA, one
+/// failing `checks` entry whose `excerpt` carries the test's error line,
+/// the record `excerpt`, its `slot` cleared, exactly one `qa.finished`
+/// inbox event carrying `request_id`, `verdict`, `commit`, `mode` and
+/// `excerpt`, and the scratch worktree removed.
+#[test]
+fn failing_commit_stores_fail_verdict_with_the_test_error_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A real git checkout holding a tiny project whose check fails and
+    // prints its own error line.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    let error_line = "failing-test: expected 1, got 2";
+    std::fs::write(
+        checkout.join("run_test.sh"),
+        format!("#!/bin/sh\necho '{error_line}'\nexit 1\n"),
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "failing test"]);
+    git_run(&checkout, &["branch", "failing-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run for the failing ref and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("failing-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends failed with the stored result. Read it as raw JSON:
+    // the runner's result fields are asserted against the on-disk contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the record is not `failed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("fail"));
+    assert_eq!(record["commit"], json!(sha));
+    // One failing check whose excerpt carries the test's error line.
+    let checks = record["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+    assert_eq!(checks.len(), 1, "expected one check, got {checks:?}");
+    assert_eq!(checks[0]["name"], json!("test"));
+    assert_eq!(checks[0]["status"], json!("fail"));
+    assert!(
+        checks[0]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(error_line),
+        "the check excerpt does not carry the error line: {:?}",
+        checks[0]["excerpt"]
+    );
+    // The record excerpt carries the error line too.
+    assert!(
+        record["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(error_line),
+        "the record excerpt does not carry the error line: {:?}",
+        record["excerpt"]
+    );
+    // The slot is cleared.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+
+    // Exactly one `qa.finished` inbox event, found by scanning the inbox
+    // directories (it is unrouted in the fixture, so the dispatcher moved
+    // it to `rejected/`).
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(
+        finished.len(),
+        1,
+        "expected exactly one `qa.finished` event, got {finished:?}"
+    );
+    let ev = &finished[0];
+    assert_eq!(ev["payload"]["request_id"], json!(request_id));
+    assert_eq!(ev["payload"]["verdict"], json!("fail"));
+    assert_eq!(ev["payload"]["commit"], json!(sha));
+    assert_eq!(ev["payload"]["mode"], json!("land"));
+    assert!(
+        ev["payload"]["excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(error_line),
+        "the `qa.finished` excerpt does not carry the error line: {:?}",
+        ev["payload"]["excerpt"]
+    );
+
+    // The scratch worktree is gone.
+    let wt = cfg.worktrees_root().join(format!("qa-{request_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+}
+
+/// A factory config for the local CI runner tests: a git `checkout`, a
+/// `qa` lane with the given fixed slots, `fuzz` as the only background
+/// job, one reserved land slot, and one `[[qa.checks]]` entry running
+/// `sh run_test.sh` in the worktree.
+fn runner_config(root: &std::path::Path, checkout: &std::path::Path, slots: u32) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = {slots}
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = {slots}
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap()
+}
+
+/// Local CI runner (specs/qa-local-ci-runner.md, GH-95): a `ci` run for a
+/// ref whose check passes ends the record `passed` with `verdict =
+/// "pass"`, the full `commit` SHA, one passing `checks` entry, no record
+/// `excerpt`, its `slot` cleared, exactly one `qa.finished` inbox event
+/// carrying `request_id`, `verdict`, `commit` and `mode` with no
+/// `excerpt`, and the scratch worktree removed.
+#[test]
+fn passing_commit_stores_pass_verdict_and_removes_the_scratch_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A real git checkout holding a tiny project whose check passes.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "passing test"]);
+    git_run(&checkout, &["branch", "passing-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = runner_config(root, &checkout, 2);
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run for the passing ref and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("passing-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends passed with the stored result. Read it as raw JSON:
+    // the runner's result fields are asserted against the on-disk contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+    assert_eq!(record["commit"], json!(sha));
+    // One passing check.
+    let checks = record["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+    assert_eq!(checks.len(), 1, "expected one check, got {checks:?}");
+    assert_eq!(checks[0]["name"], json!("test"));
+    assert_eq!(checks[0]["status"], json!("pass"));
+    assert_eq!(checks[0]["exit_code"], json!(0));
+    // A pass carries no record excerpt, and the slot is cleared.
+    assert!(
+        record["excerpt"].is_null(),
+        "a pass carries no record excerpt: {record:?}"
+    );
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+
+    // Exactly one `qa.finished` inbox event, with no `excerpt` on pass.
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(
+        finished.len(),
+        1,
+        "expected exactly one `qa.finished` event, got {finished:?}"
+    );
+    let ev = &finished[0];
+    assert_eq!(ev["payload"]["request_id"], json!(request_id));
+    assert_eq!(ev["payload"]["verdict"], json!("pass"));
+    assert_eq!(ev["payload"]["commit"], json!(sha));
+    assert_eq!(ev["payload"]["mode"], json!("land"));
+    assert!(
+        ev["payload"].get("excerpt").is_none(),
+        "a pass carries no `qa.finished` excerpt: {ev:?}"
+    );
+
+    // The scratch worktree is gone.
+    let wt = cfg.worktrees_root().join(format!("qa-{request_id}"));
+    assert!(
+        !wt.exists(),
+        "the scratch worktree was not removed: {}",
+        wt.display()
+    );
+}
+
+/// Local CI runner (specs/qa-local-ci-runner.md, GH-95): a check's output
+/// is scrubbed of every `[secrets.*]` value before it is stored — the
+/// check `excerpt`, the record `excerpt` and the `qa.finished` payload
+/// `excerpt` all carry `[redacted]`, and none carries the raw secret.
+#[test]
+fn check_output_is_scrubbed_of_configured_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A real git checkout whose check prints the secret's value and
+    // fails; the secret lives in a file referenced by `[secrets.token]`.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    let secret = "s3cr3t-value-123";
+    std::fs::write(root.join("secret.txt"), format!("{secret}\n")).unwrap();
+    std::fs::write(
+        checkout.join("run_test.sh"),
+        format!("#!/bin/sh\necho 'token={secret}'\nexit 1\n"),
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "leaky test"]);
+    git_run(&checkout, &["branch", "leaky-branch"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[secrets.token]
+file = "{sec}"
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        root = root.display(),
+        co = checkout.display(),
+        sec = root.join("secret.txt").display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run for the leaky ref and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("leaky-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends failed, and every stored excerpt is scrubbed.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the record is not `failed`: {record:?}"
+    );
+    let check_excerpt = record["checks"][0]["excerpt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let record_excerpt = record["excerpt"].as_str().unwrap_or_default().to_owned();
+    for excerpt in [&check_excerpt, &record_excerpt] {
+        assert!(
+            excerpt.contains("[redacted]"),
+            "the excerpt does not carry `[redacted]`: {excerpt:?}"
+        );
+        assert!(
+            !excerpt.contains(secret),
+            "the excerpt carries the raw secret: {excerpt:?}"
+        );
+    }
+
+    // The `qa.finished` payload excerpt is scrubbed too.
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(finished.len(), 1);
+    let ev_excerpt = finished[0]["payload"]["excerpt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        ev_excerpt.contains("[redacted]"),
+        "the `qa.finished` excerpt does not carry `[redacted]`: {ev_excerpt:?}"
+    );
+    assert!(
+        !ev_excerpt.contains(secret),
+        "the `qa.finished` excerpt carries the raw secret: {ev_excerpt:?}"
+    );
+}
+
+/// Local CI runner (specs/qa-local-ci-runner.md, GH-95): with one slot,
+/// the first `ci` run frees its slot as it finishes, and the same drain
+/// starts and completes the second queued run — both records end
+/// `passed` with their slots cleared, two `qa.finished` events are
+/// emitted, and both scratch worktrees are removed.
+#[test]
+fn freed_slot_starts_the_second_queued_run_in_one_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A real git checkout with two branches, both passing.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "one"]);
+    git_run(&checkout, &["branch", "first-branch"]);
+    git_run(&checkout, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    git_run(&checkout, &["branch", "second-branch"]);
+
+    let state_root = root.join("state");
+    let cfg = runner_config(root, &checkout, 1);
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Two `ci` runs for two different refs, submitted before one settle.
+    let first = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("first-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let second = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("second-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-ci-runner".to_owned(),
+    };
+    let first_id = submit(&state_root, &first).unwrap();
+    let second_id = submit(&state_root, &second).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // Both records end passed with their slots cleared.
+    for id in [&first_id, &second_id] {
+        let record = read_record(&state_root, id);
+        assert_eq!(
+            record.state,
+            QaState::Passed,
+            "the record is not `passed`: {record:?}"
+        );
+        assert_eq!(record.verdict.as_deref(), Some("pass"));
+        assert!(record.slot.is_none(), "the slot is not cleared: {record:?}");
+    }
+
+    // Two `qa.finished` events, one per run.
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(
+        finished.len(),
+        2,
+        "expected two `qa.finished` events, got {finished:?}"
+    );
+    let ids: Vec<&str> = finished
+        .iter()
+        .map(|ev| ev["payload"]["request_id"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        ids.contains(&first_id.as_str()),
+        "no `qa.finished` for the first run: {finished:?}"
+    );
+    assert!(
+        ids.contains(&second_id.as_str()),
+        "no `qa.finished` for the second run: {finished:?}"
+    );
+
+    // Both scratch worktrees are gone.
+    for id in [&first_id, &second_id] {
+        let wt = cfg.worktrees_root().join(format!("qa-{id}"));
+        assert!(
+            !wt.exists(),
+            "the scratch worktree was not removed: {}",
+            wt.display()
+        );
+    }
+}
+
+/// Run git in `dir` with a throwaway identity; return trimmed stdout.
+fn git_run(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Every inbox event of `kind`, scanning `events/`, `processed/` and
+/// `rejected/` (not only `Inbox::history()`, which reads the first two).
+fn find_inbox_events(state_root: &std::path::Path, kind: &str) -> Vec<serde_json::Value> {
+    let inbox = state_root.join("inbox");
+    let mut out = Vec::new();
+    for sub in ["events", "processed", "rejected"] {
+        let dir = inbox.join(sub);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.filter_map(Result::ok) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("event-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(ev) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if ev["kind"] == json!(kind) {
+                out.push(ev);
+            }
+        }
+    }
+    out
 }

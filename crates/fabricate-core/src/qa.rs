@@ -31,6 +31,9 @@ use crate::inbox::Inbox;
 pub const LAND_REQUESTED: &str = "land.requested";
 /// The wake event for `QaMode::Check`: the QA run only checks.
 pub const QA_REQUESTED: &str = "qa.requested";
+/// The run-finished event the local CI runner emits directly to the
+/// inbox, once per finished run.
+pub const QA_FINISHED: &str = "qa.finished";
 
 /// The jobs a QA run may request.
 pub const KNOWN_JOBS: &[&str] = &[
@@ -63,6 +66,10 @@ pub enum QaState {
     Queued,
     /// Scheduled onto a slot; the run is going.
     Running,
+    /// The run finished and every check passed.
+    Passed,
+    /// The run finished and a check failed, or the run could not start.
+    Failed,
 }
 
 /// A QA request as submitted.
@@ -105,6 +112,34 @@ pub struct QaRecord {
     /// deduplicated against a running or an earlier queued record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with: Option<String>,
+    /// The run's verdict: `"pass"` or `"fail"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The full SHA of the commit the run checked out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// One entry per check that ran, in run order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<QaCheckResult>>,
+    /// The failing check's scrubbed excerpt; absent on pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+/// The result of one check that ran in a local CI run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaCheckResult {
+    /// The check's name.
+    pub name: String,
+    /// `"pass"` or `"fail"`.
+    pub status: String,
+    /// The check's exit code; `null` when it was killed or could not
+    /// start.
+    pub exit_code: Option<i32>,
+    /// The check's combined stdout+stderr, scrubbed of every secret, at
+    /// most the last 3 KB.
+    pub excerpt: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -164,6 +199,10 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         },
         slot: None,
         shared_with: None,
+        verdict: None,
+        commit: None,
+        checks: None,
+        excerpt: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -1101,4 +1140,388 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
         _ => {}
     }
     out
+}
+
+// ----------------------------------------------------------------------
+// The local CI runner (specs/qa-local-ci-runner.md, GH-95): when the
+// `[repo] checkout` is a git repository, the qa stage runs every started
+// `ci` run to completion. Each run checks the record's `ref` out into a
+// detached scratch worktree, applies the record's patch, runs the checks
+// under the deploy hook's watchdog process, stores the result on the
+// record and its sharers, emits `qa.finished` directly to the inbox, and
+// removes the scratch worktree. No timers, no polling (docs/RULES.md
+// §1, §5).
+
+/// Run every started `ci` run to completion. No-op when `cfg.repo` has no
+/// `checkout` or `<checkout>/.git` is missing (today's behaviour);
+/// otherwise a progress-bounded loop (no timers) that finds every record
+/// with `state = running`, no `shared_with`, and `"ci"` in `jobs`
+/// (background jobs such as `fuzz` are later slices and are left
+/// running), runs each, then re-runs [`schedule_qa`] with the same
+/// lane-slot budget the qa stage uses so freed slots start waiting
+/// records, repeating until no runnable record is left.
+///
+/// Per run: the record's `ref` is resolved in the checkout
+/// (`git rev-parse --verify "<ref>^{commit}"`; a record with no `ref`,
+/// patch-only, uses `HEAD`) and checked out into a detached scratch
+/// worktree at `<worktrees root>/qa-<request_id>`; the record's patch is
+/// applied with `git apply` when present; the checks run in order — the
+/// `[[qa.checks]]` list (else [`propose_checks`] for the scratch
+/// worktree), then the `command`-kind checks from `[[gates.checks]]`
+/// when that section is configured (the built-in default gate checks
+/// need a ticket spec and are not run; other gate kinds are skipped) —
+/// each as argv in the scratch worktree with stdin closed and
+/// stdout+stderr captured, under the deploy hook's watchdog process,
+/// stopping at the first failing check (a non-zero exit or a command
+/// that cannot start fails; exit 0 passes; a check killed by a signal
+/// fails with an excerpt saying it was killed after the timeout). With
+/// no checks at all the run fails with an excerpt saying no checks are
+/// configured or detected. The result is stored atomically on the record
+/// — `state` `passed`/`failed`, `verdict`, `commit`, `checks`,
+/// `excerpt` (absent on pass), `slot` cleared — and on every record
+/// whose `shared_with` is the run's `request_id`, so duplicates share one
+/// result. [`QA_FINISHED`] is emitted directly to the inbox once per
+/// finished run (shared records get none) with `request_id`, `verdict`,
+/// `commit`, `mode`, and `excerpt` on failure, and the scratch worktree
+/// is removed (also on failure), never touching the checkout's own
+/// working tree or current branch. A run-level git failure (an
+/// unresolvable `ref`, a `worktree add` failure, or a `git apply`
+/// failure) is a `failed` run with an excerpt naming the reason, so the
+/// loop always makes progress; only an unexpected I/O error writing a
+/// record returns `Err`.
+pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
+    let checkout = match cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()) {
+        Some(checkout) if checkout.join(".git").exists() => checkout.to_path_buf(),
+        _ => return Ok(()),
+    };
+    let state_root = &cfg.factory.state_root;
+    // The same lane-slot budget the qa stage uses, kept DRY.
+    let lane_slots = crate::worker::qa_lane_slots(cfg, state_root);
+    loop {
+        let records = read_all_records(state_root).map_err(|e| e.to_string())?;
+        let runnable: Vec<QaRecord> = records
+            .iter()
+            .filter(|r| {
+                r.state == QaState::Running
+                    && r.shared_with.is_none()
+                    && r.request.jobs.iter().any(|j| j == "ci")
+            })
+            .cloned()
+            .collect();
+        if runnable.is_empty() {
+            return Ok(());
+        }
+        for rec in &runnable {
+            run_one(cfg, &checkout, rec)?;
+        }
+        // The runs freed their slots: re-run the scheduler so waiting
+        // records start now.
+        schedule_qa(state_root, &cfg.qa, lane_slots).map_err(|e| e.to_string())?;
+    }
+}
+
+/// Run one started `ci` record to completion and store the result. The
+/// record always ends `passed` or `failed` with its `slot` cleared and
+/// one `qa.finished` emitted, so [`run_started`] always makes progress;
+/// only an unexpected I/O error writing a record returns `Err`.
+fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
+    let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
+
+    // The record's ref resolved in the checkout; a patch-only record
+    // uses HEAD.
+    let ref_name = rec.request.r#ref.as_deref().unwrap_or("HEAD").to_owned();
+    let refspec = match rec.request.r#ref.as_deref() {
+        Some(r) => format!("{r}^{{commit}}"),
+        None => "HEAD".to_owned(),
+    };
+    let (ok, out) = crate::worker::git_in(cfg, checkout, &["rev-parse", "--verify", &refspec]);
+    if !ok {
+        return fail_run(
+            cfg,
+            checkout,
+            rec,
+            &scratch,
+            None,
+            format!(
+                "cannot resolve ref `{ref_name}` in the checkout: {}",
+                out.trim()
+            ),
+        );
+    }
+    let sha = out.trim().to_owned();
+
+    // Create the worktrees root: nothing on the qa path creates it, and
+    // `git worktree add` does not create missing parents.
+    if let Err(e) = std::fs::create_dir_all(cfg.worktrees_root()) {
+        return fail_run(
+            cfg,
+            checkout,
+            rec,
+            &scratch,
+            Some(sha),
+            format!("cannot create {}: {e}", cfg.worktrees_root().display()),
+        );
+    }
+
+    // The detached scratch worktree.
+    let scratch_path = scratch.display().to_string();
+    let add = [
+        "worktree",
+        "add",
+        "--detach",
+        scratch_path.as_str(),
+        sha.as_str(),
+    ];
+    let (ok, out) = crate::worker::git_in(cfg, checkout, &add);
+    if !ok {
+        return fail_run(
+            cfg,
+            checkout,
+            rec,
+            &scratch,
+            Some(sha),
+            format!("worktree add failed: {}", out.trim()),
+        );
+    }
+
+    // The record's patch, when present: `git apply` with the patch text
+    // on stdin.
+    if let Some(patch) = rec
+        .request
+        .patch
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        let (ok, out) = git_apply(cfg, &scratch, patch);
+        if !ok {
+            return fail_run(
+                cfg,
+                checkout,
+                rec,
+                &scratch,
+                Some(sha),
+                format!("git apply failed: {}", out.trim()),
+            );
+        }
+    }
+
+    // The checks, in order: the `[[qa.checks]]` list (else the proposed
+    // checks for the scratch worktree), then the `command`-kind gate
+    // checks when `[[gates.checks]]` is configured (the built-in default
+    // gate checks need a ticket spec and are not run; other gate kinds
+    // are skipped).
+    let mut checks: Vec<(String, Vec<String>)> = if cfg.qa.checks.is_empty() {
+        propose_checks(&scratch, cfg)
+            .into_iter()
+            .map(|c| (c.name, c.command))
+            .collect()
+    } else {
+        cfg.qa
+            .checks
+            .iter()
+            .map(|c| (c.name.clone(), c.command.clone()))
+            .collect()
+    };
+    if !cfg.gates.checks.is_empty() {
+        for g in &cfg.gates.checks {
+            if g.kind == crate::config::GateKind::Command {
+                checks.push((g.name(), g.command.clone()));
+            }
+        }
+    }
+
+    // Each check as argv in the scratch worktree, stopping at the first
+    // failing check; with no checks at all the run fails with an excerpt
+    // saying no checks are configured or detected.
+    let mut results: Vec<QaCheckResult> = Vec::new();
+    let mut failing: Option<String> = None;
+    if checks.is_empty() {
+        failing = Some("no checks are configured or detected".to_owned());
+    }
+    for (name, command) in checks {
+        let (passed, exit_code, text) =
+            match crate::worker::run_watched(&command, &scratch, cfg.deploy.timeout_secs()) {
+                crate::worker::WatchedOutcome::Done { exit_code, output } => (
+                    true,
+                    Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
+                    output,
+                ),
+                crate::worker::WatchedOutcome::Failed { exit_code, output } => (
+                    false,
+                    Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
+                    output,
+                ),
+                crate::worker::WatchedOutcome::TimedOut { output } => {
+                    (false, None, format!("{output}killed after the timeout"))
+                }
+                crate::worker::WatchedOutcome::CannotStart { reason } => {
+                    (false, None, format!("cannot start: {reason}"))
+                }
+            };
+        // The check's excerpt: the combined stdout+stderr scrubbed of
+        // every secret, cut to at most the last 3 KB on a char boundary.
+        let excerpt = crate::worker::tail_3kb(&crate::worker::scrub_secrets(cfg, &text)).to_owned();
+        results.push(QaCheckResult {
+            name,
+            status: if passed { "pass" } else { "fail" }.to_owned(),
+            exit_code,
+            excerpt: excerpt.clone(),
+        });
+        if !passed {
+            failing = Some(excerpt);
+            break;
+        }
+    }
+
+    let state = match &failing {
+        None => QaState::Passed,
+        Some(_) => QaState::Failed,
+    };
+    finish_run(
+        cfg,
+        checkout,
+        rec,
+        &scratch,
+        &RunOutcome {
+            state,
+            commit: Some(sha),
+            checks: results,
+            excerpt: failing,
+        },
+    )
+}
+
+/// A run-level git failure (an unresolvable `ref`, a `worktree add`
+/// failure, or a `git apply` failure): the run ends `failed` with verdict
+/// `"fail"` and an excerpt naming the reason, the slot is cleared,
+/// `qa.finished` is emitted, and any scratch worktree is removed — so
+/// [`run_started`] always makes progress.
+fn fail_run(
+    cfg: &crate::config::Config,
+    checkout: &Path,
+    rec: &QaRecord,
+    scratch: &Path,
+    sha: Option<String>,
+    reason: String,
+) -> Result<(), String> {
+    finish_run(
+        cfg,
+        checkout,
+        rec,
+        scratch,
+        &RunOutcome {
+            state: QaState::Failed,
+            commit: sha,
+            checks: Vec::new(),
+            excerpt: Some(reason),
+        },
+    )
+}
+
+/// The finished run's result: what [`finish_run`] stores on the record
+/// and its sharers and carries in the `qa.finished` payload.
+struct RunOutcome {
+    /// The record's final state: `passed` or `failed`.
+    state: QaState,
+    /// The full SHA of the commit the run checked out; absent when the
+    /// run failed before a ref could be resolved.
+    commit: Option<String>,
+    /// One entry per check that ran, in run order.
+    checks: Vec<QaCheckResult>,
+    /// The failing check's scrubbed excerpt; absent on pass.
+    excerpt: Option<String>,
+}
+
+/// Store the finished run's result on `rec` and on every record whose
+/// `shared_with` is `rec`'s `request_id` (the same fields, so duplicates
+/// share one result), emit [`QA_FINISHED`] directly to the inbox once
+/// (shared records get none), and remove the scratch worktree (also on
+/// failure), never touching the checkout's own working tree or current
+/// branch.
+fn finish_run(
+    cfg: &crate::config::Config,
+    checkout: &Path,
+    rec: &QaRecord,
+    scratch: &Path,
+    outcome: &RunOutcome,
+) -> Result<(), String> {
+    let state_root = &cfg.factory.state_root;
+    let verdict = if outcome.state == QaState::Passed {
+        "pass"
+    } else {
+        "fail"
+    }
+    .to_owned();
+    // The result, stored atomically: `state`, `verdict`, `commit`,
+    // `checks`, `excerpt` (absent on pass), and the slot cleared, so a
+    // finished record no longer occupies its slot.
+    let store = |record: &QaRecord| -> Result<(), String> {
+        let mut done = record.clone();
+        done.state = outcome.state;
+        done.verdict = Some(verdict.clone());
+        done.commit = outcome.commit.clone();
+        done.checks = Some(outcome.checks.clone());
+        done.excerpt = outcome.excerpt.clone();
+        done.slot = None;
+        write_record(state_root, &done).map_err(|e| e.to_string())
+    };
+    store(rec)?;
+    // Every record that shares this run gets the same result.
+    let records = read_all_records(state_root).map_err(|e| e.to_string())?;
+    for record in &records {
+        if record.shared_with.as_deref() == Some(rec.request_id.as_str()) {
+            store(record)?;
+        }
+    }
+    // `qa.finished`, once per finished run, written to the inbox
+    // directly.
+    let mut payload = json!({
+        "request_id": rec.request_id,
+        "verdict": verdict,
+        "commit": outcome.commit.as_ref(),
+        "mode": rec.request.mode,
+    });
+    if let Some(excerpt) = &outcome.excerpt {
+        payload["excerpt"] = json!(excerpt);
+    }
+    let inbox = Inbox::open(state_root).map_err(|e| e.to_string())?;
+    let ev = Event::new(QA_FINISHED, "worker", payload).map_err(|e| e.to_string())?;
+    inbox.emit(&ev).map_err(|e| e.to_string())?;
+    // Remove the scratch worktree (also on failure); the checkout's own
+    // working tree and current branch are never touched.
+    let scratch_path = scratch.display().to_string();
+    let remove = ["worktree", "remove", "--force", scratch_path.as_str()];
+    crate::worker::git_in(cfg, checkout, &remove);
+    crate::worker::git_in(cfg, checkout, &["worktree", "prune"]);
+    Ok(())
+}
+
+/// `git apply` in `dir` with `patch` on stdin; (ok, combined output).
+fn git_apply(cfg: &crate::config::Config, dir: &Path, patch: &str) -> (bool, String) {
+    use std::io::Write;
+    let mut child = match std::process::Command::new(cfg.tools.git())
+        .arg("-C")
+        .arg(dir)
+        .arg("apply")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return (false, format!("cannot run git: {e}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(patch.as_bytes()) {
+            return (false, format!("cannot write the patch to git apply: {e}"));
+        }
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), s)
+        }
+        Err(e) => (false, format!("cannot run git: {e}")),
+    }
 }

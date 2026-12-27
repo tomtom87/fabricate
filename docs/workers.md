@@ -54,8 +54,9 @@ The `qa` stage runs the QA scheduler. On a `land.requested` or a
 `qa.requested` claimed on a lane with `stage = "qa"`, it reads the record
 named by the event's `request_id` from
 `<state_root>/state/qa/<request_id>.json`, re-runs the scheduler over
-every queued record, and announces the result. It reads the state root,
-not the repo checkout; in this slice it schedules — it does not run CI.
+every queued record, runs the local CI of every started `ci` run (below),
+and announces the result. It reads the state root, and — when the
+`[repo] checkout` is a git repository — the repo checkout.
 
 **Priority classes.** Each queued record is classified into one of three
 classes, scheduled in this order:
@@ -121,6 +122,45 @@ Go, Node and Python get `test` with the detected test command, plus
 Makefile-only repo) gets none. Each proposed check carries only `name`
 and `command` (`results` and `format` unset), and the function is pure:
 it reads the repo and writes nothing.
+
+**Local CI runner.** When the `[repo] checkout` is a git repository, the
+qa stage runs every started `ci` run to completion (`qa::run_started`);
+with no checkout, or a checkout that is not a git repository, it is a
+no-op and the stage only schedules. Each run resolves the record's `ref`
+in the checkout (`git rev-parse --verify "<ref>^{commit}"`; a patch-only
+record uses `HEAD`) and checks it out into a detached scratch worktree at
+`<worktrees root>/qa-<request_id>`, applies the record's patch with
+`git apply` when present, and runs the checks in order — the
+`[[qa.checks]]` list (else the auto-detected checks for the scratch
+worktree), then the `command`-kind checks from `[[gates.checks]]` when
+that section is configured (the built-in default gate checks need a
+ticket spec and are not run; other gate kinds are skipped) — each as argv
+in the scratch worktree with stdin closed and stdout+stderr captured,
+under the deploy hook's watchdog process, killed after `[deploy]
+timeout_secs` (default 600). The run stops at the first failing check (a
+non-zero exit or a command that cannot start fails; exit 0 passes; a
+check killed by a signal fails with an excerpt saying it was killed after
+the timeout); with no checks at all the run fails with an excerpt saying
+no checks are configured or detected. The result is stored atomically on
+the record — `state` `passed`/`failed`, `verdict` `pass`/`fail`, the
+full `commit` SHA, one `checks` entry per check that ran (`name`,
+`status`, `exit_code`, the scrubbed `excerpt`), the failing check's
+`excerpt` (absent on pass), and the `slot` cleared — and on every record
+whose `shared_with` is the run's `request_id`, so duplicates share one
+result. `qa.finished` is written to the inbox directly, once per finished
+run (shared records get none), with `request_id`, `verdict`, `commit`,
+`mode`, and `excerpt` on failure. The scratch worktree is removed (also
+on failure) with `git worktree remove --force` and `git worktree prune`,
+never touching the checkout's own working tree or current branch; a
+run-level git failure (an unresolvable `ref`, a `worktree add` failure,
+or a `git apply` failure) is a `failed` run with an excerpt naming the
+reason, so the runner always makes progress. The freed slot starts the
+next waiting record in the same drain: the runner re-runs the scheduler
+over all records after its runs, so with one slot the second queued run
+starts and finishes in the same qa-stage claim. The stage's announcement
+is chosen from the record and slot captured before the runner ran, so
+`land.queued`, `qa.started` and `qa.deferred` keep their payload rules.
+The merge-train handoff of a passed run is L8.
 
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
