@@ -60,33 +60,57 @@ not the repo checkout; in this slice it schedules — it does not run CI.
 **Priority classes.** Each queued record is classified into one of three
 classes, scheduled in this order:
 
-1. **Land** — a `Land` mode record. It gates a land, so it is scheduled
-   first and may take a reserved slot.
-2. **Agent check** — a `Check` mode record with a job outside `[qa]
-   background`. It is scheduled next, on a non-reserved slot.
-3. **Background** — a `Check` mode record whose jobs are all in `[qa]
-   background`. It is scheduled last, and stays out of the lane queue
-   (held) while no non-reserved slot is free.
+1. **Land** (merge-blocking) — a `Land` mode record. It gates a land, so
+   it is scheduled first, oldest `request_id` first, on the lowest free
+   slot — a non-reserved slot when one is free, otherwise a reserved
+   slot.
+2. **Agent check** — a `Check` mode record with a job outside the
+   background list. It is scheduled next, oldest first, on a free
+   non-reserved slot, only while no land record is still waiting.
+3. **Background** — a `Check` mode record whose jobs are all in the
+   background list. It is scheduled last, oldest first, on a free
+   non-reserved slot, only while no land and no agent-check record is
+   still waiting.
 
-**Slot budget and the reserved land slot.** The runs are scheduled over
-the `[qa] slots` budget (the qa lane's `slots` when `[qa] slots` is
-`"auto"`), with `[qa] reserve_land_slots` (default 1) held for land. Land
-takes the lowest free slot — a non-reserved slot when one is free,
-otherwise a reserved slot. Agent checks and background runs take
+The background list is `[qa] background` when non-empty, else
+`impact, testgen, fuzz, deps, eval, browser, grinder`. A request whose
+jobs include `ci` is never background.
+
+**Background stays out of the lane queue.** `qa::submit` classifies a
+request against the default background list (it has no config) and writes
+the queued record of a background-class request without emitting an inbox
+event, so it never enters the lane queue; the scheduler starts it when a
+non-reserved slot is free.
+
+**Slot budget and the reserved land slot.** The records are scheduled
+over the `[qa] slots` budget: a fixed `slots = N`, or `slots = "auto"`,
+which takes the machine tier's `coder_slots` from
+`<state_root>/state/machine.json` when the wizard recorded a tier, else
+the qa lane's `slots` (from `<state_root>/state/lanes/<lane>.json` when
+the lane file is recorded, else the configured lane), else 1. The budget
+is capped by the qa lane's slots and never below 1. `[qa]
+reserve_land_slots` (default 1) slots are held for land: the highest slot
+indices (`budget - reserved .. budget`); the rest are non-reserved
+(`0 .. budget - reserved`). Agent checks and background runs take
 non-reserved slots only.
 
-**Dedup.** Identical `(ref, patch, jobs)` requests share one run (and one
-slot).
+**Dedup.** A queued record whose key — `(ref, patch, jobs sorted)` —
+equals that of a running record, or of an earlier queued record (lowest
+`request_id`), gets `shared_with` set to that record's `request_id` and
+is never started separately: the duplicates share one run and one slot.
 
-The schedule (which run holds which slot) is recorded durably under
-`<state_root>/state/qa/` so it is observable and survives a restart. A
-freed slot is picked up on the next qa-stage claim: every `land.requested`
-/ `qa.requested` claim re-runs the scheduler over all records on disk,
+**The records are the schedule.** There is no separate schedule file: a
+started record is written with `state = "running"` and its `slot`, and a
+running record occupies that slot. The scheduler runs under the
+`state/qa` edit lock, so the records are always consistent. A freed slot
+is picked up on the next qa-stage claim: every `land.requested` /
+`qa.requested` claim re-runs the scheduler over all records on disk,
 which starts any queued record (including a held background record) whose
 slot is now free. No timers, no polling (docs/RULES.md §1, §5).
 
 The announcements: for `land.requested`, `land.queued` with at least
-`request_id` (plus `slot` when that record is running); for `qa.requested`,
+`request_id` (plus `slot` when that record is running, and
+`shared_with` when it was deduplicated); for `qa.requested`,
 `qa.started` with `request_id` and `slot` when that record (or the run it
 shares) is running, otherwise `qa.deferred` with `request_id`, so the job
 succeeds and the record stays queued. The operator routes the wake events
