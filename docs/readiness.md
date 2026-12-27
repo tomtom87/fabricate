@@ -181,6 +181,51 @@ Onboarding PR (never mutating main) are L18c.
   every one `not probed` until the L18b dry-run probe — and the
   recommended profile with its one-line reason).
 
+## Repo onboarding probe (L18b)
+
+`qa::probe_onboarding` is the live dry-run probe. It takes the L18a
+onboarding proposal for the git repo, checks the repo's HEAD out into a
+detached scratch worktree (`<worktrees root>/onboard-probe`, a stale
+worktree of that name removed first), and runs every proposed check
+there — each with its `path` honoured (a `path` other than `.` runs in
+`<scratch>/<path>`; a path missing from the worktree is a `failed`
+check with an excerpt naming the missing path) — running all of them
+rather than stopping at the first failure. Each check runs under the
+deploy hook's watchdog process, so the factory keeps no timer
+(RULES.md §1).
+
+Each check is marked:
+
+- **`verified`** — it exited 0.
+- **`unverified`** — it failed and is env/secret-bound: the command
+  could not start because the program was not found, or its scrubbed
+  output (lower-cased) carries any of the markers `environment
+  variable`, `env var`, `not set`, `missing env`, `missing secret`,
+  `secret`, `credential`, `unauthorized`, `authentication`, `api key`,
+  `api_key`, `token`, `econnrefused`, `connection refused`, `could not
+  resolve host`, `network is unreachable`, `command not found`, `no
+  such file or directory`, `cannot find module`, `modulenotfounderror`,
+  `is not recognized`. The matched reason is stored on the check.
+- **`failed`** — any other failure (a non-zero exit, or killed after
+  the timeout).
+
+The **Day-0 baseline** is written atomically to
+`<state_root>/onboarding/baseline.json`: the probed commit, the
+recommended profile, and one entry per check with name, path, command,
+status, exit_code and the scrubbed excerpt. The Onboarding Report is
+rendered with each check's probe status in place of `not probed`, and
+after the proposed-checks table a `Day-0 baseline: <path>` line naming
+the baseline file (the L18a proposal report keeps `not probed` and
+carries no such line). The scratch worktree is removed afterwards
+(`git worktree remove --force` + `git worktree prune`, also on
+failure), so the repo's working tree, branch and HEAD are left
+unchanged. A git-level failure (an unresolvable HEAD, a `worktree add`
+failure, or a directory that is not a git repository) is an error
+naming the reason, and writes no baseline.
+
+The probe is a library function; the `fabricated onboard` CLI and the
+Onboarding PR (never mutating main) are L18c.
+
 ## Not built yet
 
 - Languages beyond python and rust for scaffolding; a Node or Go scaffold.

@@ -1198,8 +1198,8 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
 // the deterministic scan into path-scoped proposed `[[qa.checks]]`, a
 // recommended profile, the proposed `fabricate.toml` text and the
 // Onboarding Report markdown. Pure: it reads the repo and writes
-// nothing; the dry-run probe and the Day-0 baseline are L18b, and the
-// `fabricated onboard` CLI and the Onboarding PR are L18c.
+// nothing; the dry-run probe and the Day-0 baseline are L18b (below),
+// and the `fabricated onboard` CLI and the Onboarding PR are L18c.
 
 /// The onboarding proposal: the scan, the proposed checks, the
 /// recommended profile, the proposed `fabricate.toml` text and the
@@ -1489,13 +1489,17 @@ fn propose_onboarding_toml(profile: &str, checks: &[QaCheck]) -> String {
 
 /// The Onboarding Report markdown: the title, the detected stacks by
 /// project directory, the existing CI and compose files, the proposed
-/// checks (name, path, command — every one `not probed` in L18a; the
-/// dry-run probe is L18b), and the recommended profile with its
+/// checks (name, path, command, and each check's probe status —
+/// `not probed` until the L18b dry-run probe runs it), the Day-0
+/// baseline line (only when `baseline_path` is set, directly after the
+/// proposed-checks table), and the recommended profile with its
 /// one-line reason. Stable output.
 fn onboarding_report(
     scan: &crate::readiness::OnboardingScan,
     checks: &[QaCheck],
     profile: &str,
+    statuses: &[&str],
+    baseline_path: Option<&Path>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Onboarding Report\n\n");
@@ -1529,14 +1533,17 @@ fn onboarding_report(
     } else {
         out.push_str("| name | path | command | status |\n");
         out.push_str("|---|---|---|---|\n");
-        for c in checks {
+        for (c, status) in checks.iter().zip(statuses) {
             out.push_str(&format!(
-                "| {} | {} | {} | not probed |\n",
+                "| {} | {} | {} | {status} |\n",
                 c.name,
                 c.path.as_deref().unwrap_or("."),
                 c.command.join(" ")
             ));
         }
+    }
+    if let Some(baseline) = baseline_path {
+        out.push_str(&format!("\nDay-0 baseline: {}\n", baseline.display()));
     }
     out.push_str("\n## Recommended profile\n\n");
     out.push_str(&format!("`{profile}`: {}\n", profile_reason(scan, checks)));
@@ -1557,7 +1564,13 @@ pub fn propose_onboarding(root: &Path, cfg: &crate::config::Config) -> Onboardin
     };
     let profile = recommend_profile(&scan, &checks);
     let toml_text = propose_onboarding_toml(profile, &checks);
-    let report = onboarding_report(&scan, &checks, profile);
+    let report = onboarding_report(
+        &scan,
+        &checks,
+        profile,
+        &vec!["not probed"; checks.len()],
+        None,
+    );
     OnboardingProposal {
         scan,
         checks,
@@ -1565,6 +1578,371 @@ pub fn propose_onboarding(root: &Path, cfg: &crate::config::Config) -> Onboardin
         toml_text,
         report,
     }
+}
+
+// ----------------------------------------------------------------------
+// The repo onboarding probe (specs/repo-onboarding-probe.md, GH-102,
+// L18b): the live dry-run probe. Take the L18a onboarding proposal for
+// the git repo at `root`, check its HEAD out into a detached scratch
+// worktree, run every proposed check there (honouring each check's
+// `path`, running all of them rather than stopping at the first
+// failure), mark each check `verified`, `unverified` or `failed`, write
+// the Day-0 baseline snapshot atomically to
+// `<state_root>/onboarding/baseline.json`, render the Onboarding Report
+// with each check's probe status, and remove the scratch worktree,
+// leaving the repo's working tree, branch and HEAD unchanged. The
+// `fabricated onboard` CLI and the Onboarding PR are L18c. No timers
+// (docs/RULES.md §1): the check timeout lives in `run_watched`'s
+// separate watchdog process.
+
+/// The probe status of a proposed check that exited 0.
+pub const PROBE_VERIFIED: &str = "verified";
+/// The probe status of a proposed check that failed and is
+/// env/secret-bound.
+pub const PROBE_UNVERIFIED: &str = "unverified";
+/// The probe status of any other failed proposed check.
+pub const PROBE_FAILED: &str = "failed";
+
+/// One proposed check as probed by [`probe_onboarding`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeCheck {
+    /// The check's name.
+    pub name: String,
+    /// The check's `path`, when scoped; `None` for the repo root.
+    pub path: Option<String>,
+    /// The check's command and its arguments.
+    pub command: Vec<String>,
+    /// `verified`, `unverified` or `failed`.
+    pub status: String,
+    /// The check's exit code; `None` when it was killed after the
+    /// timeout, could not start, or its `path` was missing.
+    pub exit_code: Option<i32>,
+    /// The check's combined stdout+stderr, scrubbed of every secret, at
+    /// most the last 3 KB.
+    pub excerpt: String,
+    /// The matched env/secret reason, when the status is `unverified`.
+    pub reason: Option<String>,
+}
+
+/// The onboarding probe result: the probed commit, the probed checks in
+/// proposal order, and the Onboarding Report with each check's probe
+/// status in place of `not probed` and the Day-0 baseline line after
+/// the proposed-checks table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnboardingProbe {
+    /// The full SHA of the commit the probe checked out (the repo's
+    /// HEAD).
+    pub commit: String,
+    /// One entry per proposed check, in proposal order.
+    pub checks: Vec<ProbeCheck>,
+    /// The Onboarding Report markdown with each check's probe status.
+    pub report: String,
+}
+
+/// The env/secret markers that mark a failed check as `unverified`
+/// rather than `failed`: the lower-cased scrubbed output carrying any of
+/// them means the failure is the environment's (a missing variable,
+/// secret, credential or network), not the code's.
+const ENV_BOUND_MARKERS: &[&str] = &[
+    "environment variable",
+    "env var",
+    "not set",
+    "missing env",
+    "missing secret",
+    "secret",
+    "credential",
+    "unauthorized",
+    "authentication",
+    "api key",
+    "api_key",
+    "token",
+    "econnrefused",
+    "connection refused",
+    "could not resolve host",
+    "network is unreachable",
+    "command not found",
+    "no such file or directory",
+    "cannot find module",
+    "modulenotfounderror",
+    "is not recognized",
+];
+
+/// The reason a failed check is env/secret-bound (`unverified`):
+/// `Some` when `cannot_start` carries the reason of a command that could
+/// not start because the program was not found (the reason text carries
+/// `No such file or directory` or `os error 2`, case-insensitive), or
+/// the lower-cased `output` contains one of [`ENV_BOUND_MARKERS`] (the
+/// first match, in marker order); `None` otherwise (a plain `failed`,
+/// including a command that could not start for any other reason).
+fn env_bound_reason(output: &str, cannot_start: Option<&str>) -> Option<String> {
+    if let Some(reason) = cannot_start {
+        let lower = reason.to_lowercase();
+        return (lower.contains("no such file or directory") || lower.contains("os error 2"))
+            .then(|| "the command could not start: the program was not found".to_owned());
+    }
+    let lower = output.to_lowercase();
+    ENV_BOUND_MARKERS
+        .iter()
+        .copied()
+        .find(|m| lower.contains(*m))
+        .map(|m| m.to_owned())
+}
+
+/// Run one check in `scratch`, honouring its `path`: a `path` other
+/// than `"."` runs in `<scratch>/<path>`, and a path missing from the
+/// worktree is reported with `ran = false` and an excerpt naming the
+/// missing path. Otherwise the command runs via
+/// [`crate::worker::run_watched`] (stdin closed, under the deploy
+/// hook's watchdog process) with `cfg.deploy.timeout_secs()`. Returns
+/// `(ran, exit_code, scrubbed, cannot_start)`: `exit_code` is the
+/// command's exit code (`None` when it was killed after the timeout or
+/// could not start), `scrubbed` is the combined stdout+stderr scrubbed
+/// of every secret (the generated missing-path excerpt when `ran` is
+/// false), and `cannot_start` carries the spawn error's reason when the
+/// command could not start.
+fn run_check(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    name: &str,
+    path: &Option<String>,
+    command: &[String],
+) -> (bool, Option<i32>, String, Option<String>) {
+    // The check's working directory: its `path` under the scratch
+    // worktree, or the worktree itself. A path missing from the
+    // worktree fails the check, naming the missing path.
+    let check_dir = match path.as_deref() {
+        Some(p) if !p.is_empty() && p != "." => scratch.join(p),
+        _ => scratch.to_path_buf(),
+    };
+    if !check_dir.is_dir() {
+        let excerpt = format!(
+            "check `{name}`: path `{}` does not exist in the worktree",
+            path.as_deref().unwrap_or(".")
+        );
+        return (false, None, excerpt, None);
+    }
+    let (exit_code, text, cannot_start) =
+        match crate::worker::run_watched(command, &check_dir, cfg.deploy.timeout_secs()) {
+            crate::worker::WatchedOutcome::Done { exit_code, output }
+            | crate::worker::WatchedOutcome::Failed { exit_code, output } => (
+                Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
+                output,
+                None,
+            ),
+            crate::worker::WatchedOutcome::TimedOut { output } => {
+                (None, format!("{output}killed after the timeout"), None)
+            }
+            crate::worker::WatchedOutcome::CannotStart { reason } => {
+                (None, format!("cannot start: {reason}"), Some(reason))
+            }
+        };
+    (
+        true,
+        exit_code,
+        crate::worker::scrub_secrets(cfg, &text),
+        cannot_start,
+    )
+}
+
+/// The Day-0 baseline snapshot at `<state_root>/onboarding/baseline.json`:
+/// the probed commit, the recommended profile and one entry per probed
+/// check.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Day0Baseline {
+    /// The full SHA of the commit the probe checked out.
+    commit: String,
+    /// The recommended profile.
+    profile: String,
+    /// One entry per probed check, in proposal order.
+    checks: Vec<BaselineCheck>,
+}
+
+/// One probed check in the Day-0 baseline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BaselineCheck {
+    name: String,
+    path: Option<String>,
+    command: Vec<String>,
+    status: String,
+    exit_code: Option<i32>,
+    excerpt: String,
+}
+
+/// Remove the probe's scratch worktree when dropped: `git worktree
+/// remove --force` + `git worktree prune`, so the probe never leaves the
+/// scratch worktree behind, on success or on failure.
+struct ScratchGuard<'a> {
+    cfg: &'a crate::config::Config,
+    root: &'a Path,
+    scratch: String,
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        crate::worker::git_in(
+            self.cfg,
+            self.root,
+            &["worktree", "remove", "--force", &self.scratch],
+        );
+        crate::worker::git_in(self.cfg, self.root, &["worktree", "prune"]);
+    }
+}
+
+/// Probe the onboarding for the git repo at `root`: take the L18a
+/// proposal ([`propose_onboarding`]), resolve the repo's HEAD
+/// (`git rev-parse --verify HEAD^{commit}`) and check it out detached
+/// into the scratch worktree `<worktrees root>/onboard-probe` (a stale
+/// worktree of that name is removed first), run every proposed check in
+/// proposal order in the scratch worktree — each with its `path`
+/// honoured, all of them rather than stopping at the first failure —
+/// and classify each: `verified` (exit 0), `unverified` (failed and
+/// env/secret-bound, per [`env_bound_reason`], with the matched reason
+/// stored), `failed` (any other failure). The Day-0 baseline — the
+/// probed commit, the recommended profile and one entry per check with
+/// name, path, command, status, exit_code and the scrubbed excerpt — is
+/// written atomically to `<state_root>/onboarding/baseline.json`, the
+/// Onboarding Report is rendered with each check's probe status in
+/// place of `not probed` and the Day-0 baseline line after the
+/// proposed-checks table, and the scratch worktree is removed (also on
+/// failure), so the repo's working tree, branch and HEAD are unchanged.
+///
+/// A git-level failure (an unresolvable HEAD, a `worktree add` failure)
+/// returns `Err` naming the reason and writes no baseline.
+pub fn probe_onboarding(
+    cfg: &crate::config::Config,
+    root: &Path,
+) -> Result<OnboardingProbe, String> {
+    let proposal = propose_onboarding(root, cfg);
+
+    // The repo's HEAD, resolved in the repo.
+    let (ok, out) = crate::worker::git_in(cfg, root, &["rev-parse", "--verify", "HEAD^{commit}"]);
+    if !ok {
+        return Err(format!(
+            "cannot resolve HEAD in {}: {}",
+            root.display(),
+            out.trim()
+        ));
+    }
+    let sha = out.trim().to_owned();
+
+    // The detached scratch worktree: create the worktrees root (nothing
+    // on this path creates it, and `git worktree add` does not create
+    // missing parents), remove a stale worktree of that name first, and
+    // add the probe worktree.
+    let scratch = cfg.worktrees_root().join("onboard-probe");
+    if let Err(e) = std::fs::create_dir_all(cfg.worktrees_root()) {
+        return Err(format!(
+            "cannot create {}: {e}",
+            cfg.worktrees_root().display()
+        ));
+    }
+    if scratch.exists() {
+        let stale = scratch.display().to_string();
+        crate::worker::git_in(cfg, root, &["worktree", "remove", "--force", &stale]);
+        crate::worker::git_in(cfg, root, &["worktree", "prune"]);
+        if scratch.exists() {
+            // A leftover directory no longer registered as a worktree.
+            if let Err(e) = std::fs::remove_dir_all(&scratch) {
+                return Err(format!("cannot remove the stale worktree {stale}: {e}"));
+            }
+        }
+    }
+    let scratch_path = scratch.display().to_string();
+    let add = [
+        "worktree",
+        "add",
+        "--detach",
+        scratch_path.as_str(),
+        sha.as_str(),
+    ];
+    let (ok, out) = crate::worker::git_in(cfg, root, &add);
+    if !ok {
+        return Err(format!("worktree add failed: {}", out.trim()));
+    }
+    // The scratch worktree is removed when the guard drops, on success
+    // or on failure: the repo's working tree, branch and HEAD stay
+    // unchanged.
+    let _guard = ScratchGuard {
+        cfg,
+        root,
+        scratch: scratch_path,
+    };
+
+    // Every proposed check, in proposal order, in the scratch worktree —
+    // each with its `path` honoured, all of them rather than stopping at
+    // the first failure.
+    let mut checks = Vec::new();
+    for check in &proposal.checks {
+        let (ran, exit_code, scrubbed, cannot_start) =
+            run_check(cfg, &scratch, &check.name, &check.path, &check.command);
+        let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
+        let (status, reason) = if !ran {
+            (PROBE_FAILED, None)
+        } else if exit_code == Some(0) {
+            (PROBE_VERIFIED, None)
+        } else {
+            match env_bound_reason(&scrubbed, cannot_start.as_deref()) {
+                Some(reason) => (PROBE_UNVERIFIED, Some(reason)),
+                None => (PROBE_FAILED, None),
+            }
+        };
+        checks.push(ProbeCheck {
+            name: check.name.clone(),
+            path: check.path.clone(),
+            command: check.command.clone(),
+            status: status.to_owned(),
+            exit_code,
+            excerpt,
+            reason,
+        });
+    }
+
+    // The Day-0 baseline, written atomically.
+    let baseline_dir = cfg.factory.state_root.join("onboarding");
+    std::fs::create_dir_all(&baseline_dir)
+        .map_err(|e| format!("cannot create {}: {e}", baseline_dir.display()))?;
+    let baseline = Day0Baseline {
+        commit: sha.clone(),
+        profile: proposal.profile.clone(),
+        checks: checks
+            .iter()
+            .map(|c| BaselineCheck {
+                name: c.name.clone(),
+                path: c.path.clone(),
+                command: c.command.clone(),
+                status: c.status.clone(),
+                exit_code: c.exit_code,
+                excerpt: c.excerpt.clone(),
+            })
+            .collect(),
+    };
+    let baseline_path = baseline_dir.join("baseline.json");
+    atomic::write_json_atomic(&baseline_path, &baseline).map_err(|e| {
+        format!(
+            "cannot write the Day-0 baseline {}: {e}",
+            baseline_path.display()
+        )
+    })?;
+
+    // The Onboarding Report with each check's probe status in place of
+    // `not probed`, and the Day-0 baseline line after the
+    // proposed-checks table.
+    let statuses: Vec<&str> = checks.iter().map(|c| c.status.as_str()).collect();
+    let report = onboarding_report(
+        &proposal.scan,
+        &proposal.checks,
+        &proposal.profile,
+        &statuses,
+        Some(&baseline_path),
+    );
+
+    Ok(OnboardingProbe {
+        commit: sha,
+        checks,
+        report,
+    })
 }
 
 // ----------------------------------------------------------------------
@@ -1771,49 +2149,12 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         failing = Some("no checks are configured or detected".to_owned());
     }
     for (name, path, command) in checks {
-        // The check's working directory: its `path` under the scratch
-        // worktree, or the worktree itself. A path missing from the
-        // worktree fails the check, naming the missing path.
-        let check_dir = match path.as_deref() {
-            Some(p) if !p.is_empty() && p != "." => scratch.join(p),
-            _ => scratch.clone(),
-        };
-        if !check_dir.is_dir() {
-            let excerpt = format!(
-                "check `{name}`: path `{}` does not exist in the worktree",
-                path.as_deref().unwrap_or(".")
-            );
-            results.push(QaCheckResult {
-                name,
-                status: "fail".to_owned(),
-                exit_code: None,
-                excerpt: excerpt.clone(),
-            });
-            failing = Some(excerpt);
-            break;
-        }
-        let (passed, exit_code, text) =
-            match crate::worker::run_watched(&command, &check_dir, cfg.deploy.timeout_secs()) {
-                crate::worker::WatchedOutcome::Done { exit_code, output } => (
-                    true,
-                    Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
-                    output,
-                ),
-                crate::worker::WatchedOutcome::Failed { exit_code, output } => (
-                    false,
-                    Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
-                    output,
-                ),
-                crate::worker::WatchedOutcome::TimedOut { output } => {
-                    (false, None, format!("{output}killed after the timeout"))
-                }
-                crate::worker::WatchedOutcome::CannotStart { reason } => {
-                    (false, None, format!("cannot start: {reason}"))
-                }
-            };
+        let (ran, exit_code, scrubbed, _cannot_start) =
+            run_check(cfg, &scratch, &name, &path, &command);
         // The check's excerpt: the combined stdout+stderr scrubbed of
         // every secret, cut to at most the last 3 KB on a char boundary.
-        let excerpt = crate::worker::tail_3kb(&crate::worker::scrub_secrets(cfg, &text)).to_owned();
+        let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
+        let passed = ran && exit_code == Some(0);
         results.push(QaCheckResult {
             name,
             status: if passed { "pass" } else { "fail" }.to_owned(),
