@@ -46,6 +46,7 @@
 //! fabricated --config fabricate.toml land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]...
 //! fabricated --config fabricate.toml onboard [<path>] [--pr] [--branch <name>]
 //! fabricated --config fabricate.toml qa status <request_id>
+//! fabricated qa init [<path>]
 //! ```
 //!
 //! Only one process writes lane state: `run` and `drain` take the
@@ -149,6 +150,14 @@
 //! `{"request_id": "<id>"}`. `qa status <request_id>` prints the stored
 //! record as JSON. Neither takes the writer lock.
 //!
+//! `qa init [<path>]` is the zero-factory drop-in: it writes
+//! `qa::init_config(root)` to `<root>/fabricate.toml` (`root` is
+//! `<path>` when given, else the current directory) without loading or
+//! requiring an existing factory config, refuses to overwrite an existing
+//! config (a non-zero exit naming the file, left unchanged), refuses a
+//! `<path>` that is not an existing directory, writes the file atomically,
+//! and prints `{"config": "<path written>", "mode": "qa-only"}`.
+//!
 //! `onboard` runs the onboarding probe on the git repo at `<path>`
 //! (the `[repo] checkout` when set, else the current directory): it
 //! writes the Onboarding Report to `<state_root>/onboarding/report.md`
@@ -238,7 +247,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa init [<path>] | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -360,6 +369,12 @@ fn real_main(args: &[String]) -> Res<()> {
     if cmd == "recipe" {
         // A recipe needs no factory config of your own: handled first.
         return recipe(tail, config.as_deref());
+    }
+    if cmd == "qa" && tail.first().map(String::as_str) == Some("init") {
+        // The zero-factory drop-in: it must work with no `--config` and no
+        // existing `fabricate.toml`, so it is handled before the config is
+        // chosen or loaded.
+        return qa_init(&tail[1..]);
     }
     let config = choose_config_path(config, project.as_deref())?;
     let cfg = load_config(&config)?;
@@ -1665,6 +1680,49 @@ fn onboard(cfg: &Config, args: &[String]) -> Res<()> {
         "report": report.display().to_string(),
         "proposed_config": proposed.display().to_string(),
         "pr": pr,
+    }))
+}
+
+/// `qa init [<path>]` (specs/qa-init-cli.md, GH-121, L13b): the
+/// zero-factory drop-in. It writes `qa::init_config(root)` to
+/// `<root>/fabricate.toml` — `root` is `<path>` when given, else the
+/// current directory — without loading or requiring an existing factory
+/// config, and without `--config`. A `<path>` that is not an existing
+/// directory is a non-zero exit that writes nothing; an existing
+/// `<root>/fabricate.toml` is a non-zero exit naming that file (it is
+/// never overwritten). On success it writes the file atomically and
+/// prints one JSON line `{"config": "<path written>", "mode":
+/// "qa-only"}`. It writes nothing else, does not commit, and does not
+/// open a pull request.
+fn qa_init(args: &[String]) -> Res<()> {
+    let usage = "usage: fabricated qa init [<path>]";
+    let mut path: Option<PathBuf> = None;
+    for a in args {
+        if a.starts_with('-') || path.is_some() {
+            return Err(usage.into());
+        }
+        path = Some(PathBuf::from(a));
+    }
+    let root = match path {
+        Some(p) if !p.is_dir() => {
+            return Err(format!("qa init: {} is not an existing directory", p.display()).into());
+        }
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    let config_path = root.join("fabricate.toml");
+    if config_path.exists() {
+        return Err(format!(
+            "qa init: {} already exists (it is never overwritten)",
+            config_path.display()
+        )
+        .into());
+    }
+    let text = fabricate_core::qa::init_config(&root);
+    fabricate_core::atomic::write_bytes_atomic(&config_path, text.as_bytes())?;
+    print(&json!({
+        "config": config_path.display().to_string(),
+        "mode": "qa-only",
     }))
 }
 
