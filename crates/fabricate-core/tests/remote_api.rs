@@ -14,7 +14,7 @@ use std::time::Duration;
 use fabricate_core::config::Config;
 use fabricate_core::event::Event;
 use fabricate_core::qa::{
-    format_atom_feed, format_cloudevents_feed, QaMode, QaRecord, QaRequest, QaState,
+    format_atom_feed, format_cloudevents_feed, QaDepsFinding, QaMode, QaRecord, QaRequest, QaState,
 };
 use fabricate_core::{gui_api, inbox::Inbox, projects, remote_api};
 use serde_json::{json, Value};
@@ -1981,4 +1981,445 @@ fn a_scoped_principal_stream_without_a_selection_covers_every_registered_project
     assert_eq!(body_of(&resp)["error"], "forbidden");
 
     broadcaster.close();
+}
+
+/// The acceptance test (GH-149, specs/health-observability.md):
+/// `GET /healthz` and `GET /metrics` serve the selected project's state
+/// behind the same bearer check as the feeds: `/healthz` answers 200
+/// with scrubbed JSON (daemon `ok` and `version`, `system` with
+/// cpu/ram/disk, `runners`, and the recent error-class inbox events),
+/// `/metrics` answers 200 with the Prometheus text exposition (`# HELP`
+/// and `# TYPE` lines, `fabricate_up 1`), neither body carries the
+/// project's `[secrets]` value, and both answer 401 without a token.
+#[test]
+fn healthz_and_metrics_serve_scrubbed_state() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    // A `[secrets]` entry in the selected project's config, backed by a
+    // secret file: the server re-reads the config per request, so the
+    // rewrite is picked up without a restart.
+    let secret = "s3cr3t-health-value";
+    let secret_file = dir.join("health-secret.txt");
+    std::fs::write(&secret_file, format!("{secret}\n")).unwrap();
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n[secrets.health_secret]\nfile = \"{sec}\"\n",
+            sec = secret_file.display()
+        ),
+    )
+    .unwrap();
+
+    // Seed the selected project's inbox: one error-class event whose
+    // payload carries the raw secret, and one non-error event.
+    let state_root = dir.join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+    inbox
+        .emit(
+            &Event::new(
+                "deploy.failed",
+                "deploy",
+                json!({
+                    "ticket": "GH-149",
+                    "reason": format!("boom: token={secret} deploy-failed-marker"),
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    inbox
+        .emit(&Event::new("spec.saved", "cli", json!({ "n": 1 })).unwrap())
+        .unwrap();
+
+    // GET /healthz: 200 scrubbed JSON.
+    let resp = get_request(r.addr, "/healthz", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(
+        header_of(&resp, "content-type"),
+        "application/json",
+        "{resp}"
+    );
+    let v = body_of(&resp);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["version"].is_string(), "{v}");
+    let system = &v["system"];
+    assert!(system.is_object(), "{v}");
+    assert!(system["cpu"].is_object(), "{v}");
+    assert!(system["ram"].is_object(), "{v}");
+    assert!(system["disk"].is_object(), "{v}");
+    assert!(v["runners"].is_array(), "{v}");
+    let recent = v["recent_errors"]
+        .as_array()
+        .expect("a recent_errors array");
+    assert!(!recent.is_empty(), "the seeded error event: {v}");
+    let health = body_text(&resp);
+    assert!(
+        health.contains("deploy-failed-marker"),
+        "the seeded error-class event is reported:\n{health}"
+    );
+    assert!(
+        !health.contains("spec.saved"),
+        "a non-error event is not a recent error:\n{health}"
+    );
+    assert!(
+        health.contains("[redacted]"),
+        "the secret is scrubbed:\n{health}"
+    );
+    assert!(
+        !health.contains(secret),
+        "the healthz body carries the raw secret:\n{health}"
+    );
+
+    // GET /metrics: 200 Prometheus text exposition.
+    let resp = get_request(r.addr, "/metrics", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert!(
+        header_of(&resp, "content-type").starts_with("text/plain"),
+        "a text content type: {resp}"
+    );
+    let metrics = body_text(&resp);
+    assert!(metrics.contains("# HELP"), "{metrics}");
+    assert!(metrics.contains("# TYPE"), "{metrics}");
+    assert!(metrics.contains("fabricate_up 1"), "{metrics}");
+    assert!(
+        !metrics.contains(secret),
+        "the metrics body carries the raw secret:\n{metrics}"
+    );
+
+    // Both endpoints sit behind the same bearer check: no token is 401.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, None);
+        assert_eq!(status_of(&resp), 401, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "unauthorized");
+    }
+}
+
+/// The `/metrics` factory telemetry derives only from recorded state
+/// (GH-149, specs/health-observability.md): the per-lane cycle times
+/// carry the lane labels with the seeded claimed-to-finished durations,
+/// the grill counters count the `plan.revise` and `plan.escalated`
+/// rounds as rejected and the `plan.approved` rounds as approved with
+/// the rejection rate over the decided rounds, the deploy counters
+/// count the `deploy.done` and `deploy.failed` events and the rollbacks
+/// count the merge-train deploy records' non-null `rollback_exit`, and
+/// the advisories series classifies the QA records' deps findings by
+/// keyword severity.
+#[test]
+fn metrics_expose_factory_telemetry_from_seeded_events() {
+    let r = Rig::new();
+    let dir = r.dir();
+    let state_root = dir.join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+
+    // One claimed-to-finished job per lane, with fixed stamps: the code
+    // lane cycles 1000 ms, the ci lane 2000 ms. The ids sort the claim
+    // before its finish on every lane.
+    let seeded = |id: &str, kind: &str, at_ms: u64, payload: Value| {
+        inbox
+            .emit(&Event {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                source: "test".to_owned(),
+                payload,
+                emitted_at_ms: at_ms,
+            })
+            .unwrap()
+    };
+    seeded(
+        "ci-claim",
+        "job.claimed",
+        1_000,
+        json!({ "lane": "ci", "event_id": "job-2", "slot": 0 }),
+    );
+    seeded(
+        "ci-finish",
+        "job.finished",
+        3_000,
+        json!({ "lane": "ci", "event_id": "job-2", "status": "ok" }),
+    );
+    seeded(
+        "code-claim",
+        "job.claimed",
+        1_000,
+        json!({ "lane": "code", "event_id": "job-1", "slot": 0 }),
+    );
+    seeded(
+        "code-finish",
+        "job.finished",
+        2_000,
+        json!({ "lane": "code", "event_id": "job-1", "status": "ok" }),
+    );
+    // The grill rounds: one approval, one revise, one escalation.
+    seeded(
+        "plan-approved",
+        "plan.approved",
+        4_000,
+        json!({ "ticket": "GH-149" }),
+    );
+    seeded(
+        "plan-revise",
+        "plan.revise",
+        4_001,
+        json!({ "ticket": "GH-149" }),
+    );
+    seeded(
+        "plan-escalated",
+        "plan.escalated",
+        4_002,
+        json!({ "ticket": "GH-149" }),
+    );
+    // The deploy outcomes.
+    seeded(
+        "deploy-done",
+        "deploy.done",
+        4_003,
+        json!({ "ticket": "GH-149" }),
+    );
+    seeded(
+        "deploy-failed",
+        "deploy.failed",
+        4_004,
+        json!({ "ticket": "GH-149" }),
+    );
+
+    // One merge-train deploy record whose target ran a rollback.
+    let deploy_dir = state_root.join("state").join("merge-train").join("deploy");
+    std::fs::create_dir_all(&deploy_dir).unwrap();
+    let record = json!({
+        "ticket": "GH-149",
+        "number": 1,
+        "commit": null,
+        "ok": false,
+        "exit_code": 1,
+        "timed_out": false,
+        "output": "the deploy failed",
+        "targets": [{ "name": "prod", "ok": false, "reason": "boom", "rollback_exit": 0 }],
+        "promotion_waiting": null,
+    });
+    std::fs::write(
+        deploy_dir.join("1.json"),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+
+    // One QA record with the mixed-severity deps findings.
+    let qa_dir = state_root.join("state").join("qa");
+    std::fs::create_dir_all(&qa_dir).unwrap();
+    let rec = QaRecord {
+        request_id: "qa-000001".to_owned(),
+        state: QaState::Passed,
+        request: QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("metrics-seed".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned(), "deps".to_owned()],
+            targets: vec![],
+            project: "a".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("pass".to_owned()),
+        commit: Some("ccc333".to_owned()),
+        checks: None,
+        excerpt: None,
+        failures: None,
+        impact: None,
+        deps: Some(vec![
+            QaDepsFinding {
+                status: "finding".to_owned(),
+                message: Some("RUSTSEC-2024-0001 critical: untrusted input".to_owned()),
+                reason: None,
+            },
+            QaDepsFinding {
+                status: "finding".to_owned(),
+                message: Some("RUSTSEC-2024-0002 high: path traversal".to_owned()),
+                reason: None,
+            },
+            QaDepsFinding {
+                status: "finding".to_owned(),
+                message: Some("RUSTSEC-2024-0003 medium: denial of service".to_owned()),
+                reason: None,
+            },
+            QaDepsFinding {
+                status: "finding".to_owned(),
+                message: Some("RUSTSEC-2024-0004: unclassified advisory".to_owned()),
+                reason: None,
+            },
+        ]),
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+        grinder: None,
+    };
+    std::fs::write(
+        qa_dir.join("qa-000001.json"),
+        serde_json::to_string(&rec).unwrap(),
+    )
+    .unwrap();
+
+    let resp = get_request(r.addr, "/metrics", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let metrics = body_text(&resp);
+
+    // The per-lane cycle times carry the lane labels with the seeded
+    // durations.
+    for line in [
+        "fabricate_lane_cycle_time_ms{lane=\"ci\",stat=\"count\"} 1",
+        "fabricate_lane_cycle_time_ms{lane=\"ci\",stat=\"total_ms\"} 2000",
+        "fabricate_lane_cycle_time_ms{lane=\"ci\",stat=\"min_ms\"} 2000",
+        "fabricate_lane_cycle_time_ms{lane=\"ci\",stat=\"max_ms\"} 2000",
+        "fabricate_lane_cycle_time_ms{lane=\"ci\",stat=\"mean_ms\"} 2000",
+        "fabricate_lane_cycle_time_ms{lane=\"code\",stat=\"count\"} 1",
+        "fabricate_lane_cycle_time_ms{lane=\"code\",stat=\"total_ms\"} 1000",
+        "fabricate_lane_cycle_time_ms{lane=\"code\",stat=\"min_ms\"} 1000",
+        "fabricate_lane_cycle_time_ms{lane=\"code\",stat=\"max_ms\"} 1000",
+        "fabricate_lane_cycle_time_ms{lane=\"code\",stat=\"mean_ms\"} 1000",
+    ] {
+        assert!(metrics.contains(line), "missing {line}:\n{metrics}");
+    }
+
+    // The grill rounds: the revise and the escalation are rejected, the
+    // approval approved, the rate 2/3 over the decided rounds.
+    assert!(
+        metrics.contains("fabricate_grill_rounds_total{result=\"rejected\"} 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("fabricate_grill_rounds_total{result=\"approved\"} 1"),
+        "{metrics}"
+    );
+    let rate_line = metrics
+        .lines()
+        .find(|l| l.starts_with("fabricate_grill_rejection_rate "))
+        .expect("the rejection rate line");
+    let rate: f64 = rate_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (rate - 2.0 / 3.0).abs() < 1e-9,
+        "the rejection rate over the decided rounds: {rate}"
+    );
+
+    // The deploy outcomes and the rollback.
+    assert!(
+        metrics.contains("fabricate_deploys_total{result=\"pass\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("fabricate_deploys_total{result=\"fail\"} 1"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("fabricate_rollbacks_total 1"), "{metrics}");
+
+    // The advisories by severity, keyword-classified.
+    for line in [
+        "fabricate_advisories_total{severity=\"critical\"} 1",
+        "fabricate_advisories_total{severity=\"high\"} 1",
+        "fabricate_advisories_total{severity=\"medium\"} 1",
+        "fabricate_advisories_total{severity=\"unknown\"} 1",
+    ] {
+        assert!(metrics.contains(line), "missing {line}:\n{metrics}");
+    }
+}
+
+/// Every line of the `remote-telemetry.jsonl` log beside the audit log
+/// parses as JSON, carries ts, endpoint and principal, and no secret
+/// value (GH-149, specs/health-observability.md); a directory standing
+/// in for the log file never fails the request.
+#[test]
+fn jsonl_telemetry_log_lines_parse_without_secrets() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    // A `[secrets]` entry in the selected project's config, backed by a
+    // secret file: the server re-reads the config per request, so the
+    // rewrite is picked up without a restart.
+    let secret = "s3cr3t-telemetry-value";
+    let secret_file = dir.join("telemetry-secret.txt");
+    std::fs::write(&secret_file, format!("{secret}\n")).unwrap();
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n[secrets.telemetry_secret]\nfile = \"{sec}\"\n",
+            sec = secret_file.display()
+        ),
+    )
+    .unwrap();
+
+    // One hit on each endpoint: one telemetry line per request.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some(TOKEN));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+    }
+
+    // The log beside the registry: every line parses as JSON, carries
+    // ts, endpoint and principal, and no secret value.
+    let log_path = dir.join("remote-telemetry.jsonl");
+    let log = std::fs::read_to_string(&log_path).expect("the telemetry log is written");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per request:\n{log}");
+    for (i, line) in lines.iter().enumerate() {
+        let v: Value = serde_json::from_str(line).expect("a telemetry line parses: {line}");
+        assert!(v["ts"].is_u64(), "line {i} carries ts: {line}");
+        assert!(
+            v["endpoint"].is_string(),
+            "line {i} carries the endpoint: {line}"
+        );
+        assert!(
+            v["principal"].is_string(),
+            "line {i} carries the principal: {line}"
+        );
+    }
+    assert!(
+        !log.contains(secret),
+        "the telemetry log carries the raw secret:\n{log}"
+    );
+
+    // A directory standing in for the log file: the write fails and is
+    // ignored, the requests still answer 200.
+    std::fs::remove_file(&log_path).unwrap();
+    std::fs::create_dir(&log_path).unwrap();
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some(TOKEN));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+    }
+}
+
+/// `healthz_enabled = false` and `metrics_enabled = false` in the
+/// selected project's `[remote]` section disable both probes to the
+/// uniform 404 while the rest of the API keeps serving
+/// (GH-149, specs/health-observability.md).
+#[test]
+fn healthz_and_metrics_disabled_by_config_return_404() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!("{cfg_text}\n[remote]\nhealthz_enabled = false\nmetrics_enabled = false\n"),
+    )
+    .unwrap();
+
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some(TOKEN));
+        assert_eq!(status_of(&resp), 404, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "not found");
+    }
+
+    // The rest of the API keeps serving.
+    let resp = post_call(r.addr, Some(TOKEN), r#"{"method":"ping","params":{}}"#);
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp)["ok"], true);
 }
