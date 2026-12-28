@@ -178,6 +178,23 @@ fn header_of(response: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// [`raw_request`] with a read timeout: a response that never finishes
+/// (an open stream that should have been refused) fails the test
+/// instead of hanging it.
+fn raw_request_bounded(addr: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut out = String::new();
+    stream
+        .read_to_string(&mut out)
+        .expect("the response finishes (a refusal, not an open stream)");
+    out
+}
+
 /// One `GET path`; `auth` is the bearer token, or `None` for no
 /// Authorization header at all.
 fn get_request(addr: SocketAddr, path: &str, auth: Option<&str>) -> String {
@@ -1295,5 +1312,673 @@ fn stream_refuses_the_thirty_third_concurrent_client_with_503() {
     // Drop the clients and close the broadcaster so the server threads
     // exit cleanly.
     drop(readers);
+    broadcaster.close();
+}
+
+/// The acceptance test (GH-147): `[[remote.principals]]` entries in a
+/// project's `[remote]` section authenticate beside the legacy token:
+/// an inline `token` and a `token_env` (the env var's value) both get
+/// 200, the legacy token still works, and an unknown token gets a
+/// uniform 401 whose response carries no `Server:` header.
+#[test]
+fn principal_bearer_token_authenticates() {
+    const VAR: &str = "FABRICATE_TEST_REMOTE_PRINCIPALS_TOK";
+    let r = Rig::new();
+    std::env::set_var(VAR, "viewer-token-456");
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"agent-bot\"\n\
+             token = \"agent-token-123\"\n\
+             role = \"agent\"\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"viewer-1\"\n\
+             token_env = \"{VAR}\"\n\
+             role = \"viewer\"\n\
+             projects = [\"a\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // The inline token authenticates.
+    let resp = post_call(
+        r.addr,
+        Some("agent-token-123"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // The token_env token (the env var's value) authenticates.
+    let resp = post_call(
+        r.addr,
+        Some("viewer-token-456"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // The legacy token still works.
+    let resp = post_call(r.addr, Some(TOKEN), r#"{"method":"ping","params":{}}"#);
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // An unknown token: a uniform 401 with no Server: header.
+    let resp = post_call(
+        r.addr,
+        Some("no-such-token"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 401, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+    assert_eq!(header_of(&resp, "server"), "", "{resp}");
+    std::env::remove_var(VAR);
+}
+
+/// Each role may call only its methods: viewer and agent are refused 403
+/// on an operator method, operator may open tickets, super-admin may set
+/// config (dry-run: validated without writing), and operator is refused
+/// on that admin action.
+#[test]
+fn each_role_may_call_only_its_methods() {
+    const VAR: &str = "FABRICATE_TEST_REMOTE_ROLES_TOK";
+    let r = Rig::new();
+    std::env::set_var(VAR, "operator-token-789");
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"viewer-role\"\n\
+             token = \"viewer-role-tok\"\n\
+             role = \"viewer\"\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"agent-role\"\n\
+             token = \"agent-role-tok\"\n\
+             role = \"agent\"\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"operator-role\"\n\
+             token_env = \"{VAR}\"\n\
+             role = \"operator\"\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"root-role\"\n\
+             token = \"superadmin-role-tok\"\n\
+             role = \"super-admin\"\n"
+        ),
+    )
+    .unwrap();
+
+    // viewer: read-only; open_ticket is an operator method.
+    let resp = post_call(
+        r.addr,
+        Some("viewer-role-tok"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let resp = post_call(
+        r.addr,
+        Some("viewer-role-tok"),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+
+    // agent: read-only plus worker actions; no operator methods.
+    let resp = post_call(
+        r.addr,
+        Some("agent-role-tok"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let resp = post_call(
+        r.addr,
+        Some("agent-role-tok"),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+
+    // operator: control mutations on allowed projects.
+    let resp = post_call(
+        r.addr,
+        Some("operator-token-789"),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // super-admin: admin actions (dry-run: validated without writing).
+    let resp = post_call(
+        r.addr,
+        Some("superadmin-role-tok"),
+        r#"{"method":"set_config","params":{"project":"a","key":"factory.name","value":"root","dry_run":true}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // operator may not call an admin action.
+    let resp = post_call(
+        r.addr,
+        Some("operator-token-789"),
+        r#"{"method":"set_config","params":{"project":"a","key":"factory.name","value":"root","dry_run":true}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+
+    // The legacy token is a super-admin with all projects.
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"list_projects","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    std::env::remove_var(VAR);
+}
+
+/// A scoped principal outside its projects is refused 403 with a uniform
+/// body that does not reveal whether the project exists: an existing but
+/// forbidden project, an unknown project and `*` all get the same answer
+/// on a call and on the stream.
+#[test]
+fn a_scoped_principal_outside_its_projects_is_403() {
+    let r = Rig::new();
+    // A second registered project, so "b" exists but is not in the scope.
+    let b = project(r.dir(), "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-1\"\n\
+             token = \"scoped-token-111\"\n\
+             role = \"operator\"\n\
+             projects = [\"a\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // A call for an existing but forbidden project: 403 forbidden.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-token-111"),
+        r#"{"method":"open_ticket","params":{"project":"b","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+    let body_b = body_text(&resp);
+
+    // A call for a project that does not exist: the same status and
+    // byte-identical body (no existence leak).
+    let resp = post_call(
+        r.addr,
+        Some("scoped-token-111"),
+        r#"{"method":"open_ticket","params":{"project":"nope","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_text(&resp), body_b, "no existence leak");
+
+    // A call for its own project: 200.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-token-111"),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // The stream: the same uniform 403 for a forbidden project...
+    let resp = raw_request(
+        r.addr,
+        "GET /api/v1/events/stream?project=b HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-token-111\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+    let stream_b = body_text(&resp);
+
+    // ...an unknown project (the same byte-identical body)...
+    let resp = raw_request(
+        r.addr,
+        "GET /api/v1/events/stream?project=nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-token-111\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_text(&resp), stream_b, "no existence leak");
+
+    // ...and `*`.
+    let resp = raw_request(
+        r.addr,
+        "GET /api/v1/events/stream?project=* HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-token-111\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+}
+
+/// The fail-closed bind check: a non-loopback bind is refused unless
+/// auth is configured; loopback (IPv4, localhost, bracketed IPv6) is
+/// always allowed.
+#[test]
+fn check_bind_refuses_non_loopback_without_auth() {
+    assert!(remote_api::check_bind("127.0.0.1:8080", false).is_ok());
+    assert!(remote_api::check_bind("localhost:8080", false).is_ok());
+    assert!(remote_api::check_bind("[::1]:8080", false).is_ok());
+    assert!(remote_api::check_bind("0.0.0.0:8080", false).is_err());
+    assert!(remote_api::check_bind("192.168.1.5:8080", false).is_err());
+    assert!(remote_api::check_bind("0.0.0.0:8080", true).is_ok());
+}
+
+/// Per-client-IP auth-failure rate limiting: five failed authentications
+/// in a window are answered 401, the sixth 429.
+#[test]
+fn repeated_auth_failures_are_rate_limited_with_429() {
+    let r = Rig::new();
+    for _ in 0..5 {
+        let resp = post_call(
+            r.addr,
+            Some("wrong-rl-token"),
+            r#"{"method":"ping","params":{}}"#,
+        );
+        assert_eq!(status_of(&resp), 401, "{resp}");
+    }
+    let resp = post_call(
+        r.addr,
+        Some("wrong-rl-token"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 429, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "too many requests");
+}
+
+/// Auth failures, denials and mutating calls are audit-logged as JSONL
+/// lines beside the registry, scrubbed of secrets, and never carrying a
+/// token.
+#[test]
+fn auth_failures_and_denials_are_audit_logged_without_tokens() {
+    let r = Rig::new();
+    let audit_path = r.dir().join("remote-audit.jsonl");
+
+    // An auth failure.
+    let resp = post_call(
+        r.addr,
+        Some("wrong-audit-token"),
+        r#"{"method":"ping","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 401, "{resp}");
+
+    // A denial: a viewer may not open tickets.
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             name = \"audit-viewer\"\n\
+             token = \"audit-viewer-token\"\n\
+             role = \"viewer\"\n"
+        ),
+    )
+    .unwrap();
+    let resp = post_call(
+        r.addr,
+        Some("audit-viewer-token"),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+
+    // A mutating call.
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t2"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+
+    // The audit log has at least one line per kind, and no token.
+    let text = std::fs::read_to_string(&audit_path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines.len() >= 3,
+        "expected at least three audit lines: {text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"kind\":\"auth_failure\"")),
+        "no auth_failure line: {text}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("\"kind\":\"denied\"")),
+        "no denied line: {text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"kind\":\"mutating_call\"")),
+        "no mutating_call line: {text}"
+    );
+    for tok in ["wrong-audit-token", "audit-viewer-token", TOKEN] {
+        assert!(!text.contains(tok), "the audit log carries a token: {text}");
+    }
+}
+
+/// The legacy single token keeps full super-admin access with all
+/// projects (regression guard).
+#[test]
+fn the_legacy_token_still_authenticates_as_super_admin() {
+    let r = Rig::new();
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"list_projects","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"open_ticket","params":{"project":"a","ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+}
+
+/// A `[remote]` section with a valid role loads; an unknown role is a
+/// config error.
+#[test]
+fn a_remote_config_with_an_unknown_role_is_an_error() {
+    let base = "[factory]\nname = \"a\"\nstate_root = \"state\"\n";
+    let valid = format!(
+        "{base}\n\
+         [remote]\n\
+         \n\
+         [[remote.principals]]\n\
+         name = \"x\"\n\
+         token = \"t\"\n\
+         role = \"viewer\"\n"
+    );
+    let cfg = Config::from_toml_str(&valid).expect("a valid role loads");
+    assert_eq!(cfg.remote.principals.len(), 1);
+
+    let bogus = format!(
+        "{base}\n\
+         [remote]\n\
+         \n\
+         [[remote.principals]]\n\
+         name = \"x\"\n\
+         token = \"t\"\n\
+         role = \"bogus\"\n"
+    );
+    assert!(
+        Config::from_toml_str(&bogus).is_err(),
+        "an unknown role is a config error"
+    );
+}
+
+/// A config without a `[remote]` section loads as before, with an empty
+/// principal list.
+#[test]
+fn a_config_without_a_remote_section_still_loads() {
+    let cfg = Config::from_toml_str("[factory]\nname = \"a\"\nstate_root = \"state\"\n").unwrap();
+    assert!(cfg.remote.principals.is_empty());
+}
+
+/// GH-147 review: the documented `[remote]` server table
+/// (docs/plans/v0.3-land-and-qa.md) loads: `bind`, `sse_enabled`,
+/// `max_stream_clients`, `healthz_enabled` and `metrics_enabled` are
+/// accepted and stored beside `principals`; a truly unknown key is
+/// still rejected.
+#[test]
+fn a_remote_section_with_the_documented_server_keys_loads() {
+    let cfg = Config::from_toml_str(
+        "[factory]\nname = \"a\"\nstate_root = \"state\"\n\n\
+         [remote]\n\
+         bind = \"127.0.0.1:7420\"\n\
+         sse_enabled = true\n\
+         max_stream_clients = 32\n\
+         healthz_enabled = true\n\
+         metrics_enabled = false\n",
+    )
+    .expect("the documented [remote] keys load");
+    assert_eq!(cfg.remote.bind.as_deref(), Some("127.0.0.1:7420"));
+    assert_eq!(cfg.remote.sse_enabled, Some(true));
+    assert_eq!(cfg.remote.max_stream_clients, Some(32));
+    assert_eq!(cfg.remote.healthz_enabled, Some(true));
+    assert_eq!(cfg.remote.metrics_enabled, Some(false));
+    assert!(cfg.remote.principals.is_empty());
+
+    // A truly unknown key is still rejected.
+    let bogus = "[factory]\nname = \"a\"\nstate_root = \"state\"\n\n[remote]\nnope = 1\n";
+    assert!(
+        Config::from_toml_str(bogus).is_err(),
+        "a truly unknown key stays a config error"
+    );
+}
+
+/// GH-147 review: a principal scoped to "a" cannot reach the selected
+/// project "b" by omitting the project: a call with `params.project`
+/// omitted, the stream without `?project=` and both feeds (which serve
+/// the selected project) are all refused with the same uniform 403
+/// body, while the scoped project stays reachable and `list_projects`
+/// lists only the scoped projects. Unscoped principals and the legacy
+/// token keep today's behaviour.
+#[test]
+fn a_scoped_principal_cannot_reach_the_selected_project_by_omitting_it() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+    // Register "b" and select it: "a" is the only project in the
+    // principal's scope, "b" the selected one.
+    let b = project(r.dir(), "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+    projects::use_project(&r.registry, "b", false).unwrap();
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-sel\"\n\
+             token = \"scoped-sel-token\"\n\
+             role = \"operator\"\n\
+             projects = [\"a\"]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-both\"\n\
+             token = \"scoped-both-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"a\", \"b\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // A call with `params.project` omitted resolves the selected
+    // project "b": a uniform 403.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-sel-token"),
+        r#"{"method":"project_status","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+    let forbidden = body_text(&resp);
+
+    // A mutating call with the project omitted is refused too, and
+    // writes nothing to "b"'s inbox.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-sel-token"),
+        r#"{"method":"open_ticket","params":{"ticket":"t1"}}"#,
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_text(&resp), forbidden, "the uniform 403 body");
+    let events = Inbox::attach(&r.dir().join("b").join("state"))
+        .history()
+        .unwrap();
+    let opened: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "ticket.opened")
+        .collect();
+    assert!(
+        opened.is_empty(),
+        "no ticket may be opened in b: {events:?}"
+    );
+
+    // The stream without `?project=` streams the selected project: the
+    // same uniform 403.
+    let resp = raw_request_bounded(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-sel-token\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_text(&resp), forbidden, "the uniform 403 body");
+
+    // Both feeds serve the selected project: the same uniform 403.
+    for path in ["/api/v1/feed.atom", "/api/v1/notifications"] {
+        let resp = get_request(r.addr, path, Some("scoped-sel-token"));
+        assert_eq!(status_of(&resp), 403, "{resp}");
+        assert_eq!(body_text(&resp), forbidden, "the uniform 403 body");
+    }
+
+    // The refusals are audit-logged as denied/scope.
+    let audit = std::fs::read_to_string(r.dir().join("remote-audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"kind\":\"denied\"") && audit.contains("\"reason\":\"scope\""),
+        "no denied/scope audit line: {audit}"
+    );
+
+    // The scoped project stays reachable: the named call and the named
+    // stream.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-sel-token"),
+        r#"{"method":"project_status","params":{"project":"a"}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp)["project"], "a");
+    let (head, reader) = open_stream(
+        r.addr,
+        "GET /api/v1/events/stream?project=a HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-sel-token\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    drop(reader);
+
+    // A scope that covers the selected project may stream without
+    // `?project=`.
+    let (head, reader) = open_stream(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-both-token\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    drop(reader);
+
+    // list_projects lists only the scoped projects, and reveals
+    // nothing about "b" — not even as the selected one.
+    let resp = post_call(
+        r.addr,
+        Some("scoped-sel-token"),
+        r#"{"method":"list_projects","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let v = body_of(&resp);
+    let listed = v["projects"].as_array().expect("a projects array");
+    let names: Vec<&str> = listed.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, vec!["a"], "{v}");
+    assert_eq!(v["counts"]["total"], 1, "{v}");
+    assert!(
+        v["selected"].is_null(),
+        "the selected b must not be revealed: {v}"
+    );
+
+    // The legacy token keeps today's behaviour: every project, and the
+    // omitted project resolves the selected one.
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"list_projects","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let v = body_of(&resp);
+    let listed = v["projects"].as_array().expect("a projects array");
+    assert_eq!(listed.len(), 2, "{v}");
+    let resp = post_call(
+        r.addr,
+        Some(TOKEN),
+        r#"{"method":"project_status","params":{}}"#,
+    );
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp)["project"], "b");
+
+    broadcaster.close();
+}
+
+/// GH-147 review: with no project selected, the stream without
+/// `?project=` streams every registered project, so a scoped principal
+/// is refused 403 when any registered project is outside its scope —
+/// and allowed when its scope covers every registered project.
+#[test]
+fn a_scoped_principal_stream_without_a_selection_covers_every_registered_project() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+    // Register "b", select it, then remove it: "a" stays registered
+    // and nothing is selected.
+    let b = project(r.dir(), "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+    projects::use_project(&r.registry, "b", false).unwrap();
+    projects::remove_project(&r.registry, "b", false).unwrap();
+    let cfg_path = r.dir().join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-all\"\n\
+             token = \"scoped-all-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"a\"]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-none\"\n\
+             token = \"scoped-none-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"c\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // The scope covers every registered project: the stream without
+    // `?project=` is allowed.
+    let (head, reader) = open_stream(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-all-token\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    drop(reader);
+
+    // The scope names no registered project: the registered "a" is
+    // outside it, so the stream is refused with the uniform 403.
+    let resp = raw_request_bounded(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer scoped-none-token\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 403, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "forbidden");
+
     broadcaster.close();
 }
