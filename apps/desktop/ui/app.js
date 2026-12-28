@@ -37,6 +37,11 @@ import {
   remoteEnvVarNameErrors,
   remoteTestErrorHint,
   networkProbeModel,
+  parseSseFrames,
+  reduceSseEvent,
+  reconnectState,
+  streamTarget,
+  SSE_RECONNECT_CAP_MS,
 } from "./lib.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -576,8 +581,15 @@ function renderHostBar() {
     select.append(el("option", { value: o.value }, o.label));
   }
   select.value = m.active;
-  status.textContent = m.statusLabel;
-  status.className = `pill host-status host-${m.statusKind}`;
+  if (stream.error !== null) {
+    status.textContent = `${m.statusLabel} · stream error`;
+    status.title = stream.error;
+    status.className = "pill host-status host-err";
+  } else {
+    status.textContent = m.statusLabel;
+    status.title = "";
+    status.className = `pill host-status host-${m.statusKind}`;
+  }
   testBtn.disabled = !m.isRemote;
 }
 
@@ -587,6 +599,7 @@ async function selectHost(name) {
   state.activeProject = null;
   resetProjectScopedState(state);
   renderHostBar();
+  await subscribeStream();
   await loadProjects();
   await refreshView();
 }
@@ -597,6 +610,147 @@ async function testActiveHost() {
   if (res === null) return; // call() already marked the host unreachable
   state.remoteStatus = { ok: res.ok === true, version: res.version ?? null };
   renderHostBar();
+}
+
+// ---------------------------------------------------------------------------
+// live SSE stream (sse-desktop-live-updates)
+// ---------------------------------------------------------------------------
+
+// The stream is read on the Rust side (the webview CSP and the Bearer
+// token forbid a direct EventSource), so the UI only talks to the
+// gui_events_* bridge commands and the Tauri events they emit. This
+// state is kept outside `state`: it survives the project-scoped reset
+// and feeds no pure view model.
+const stream = {
+  rest: "", // trailing incomplete SSE frame, kept for the next chunk
+  sse: { latest: null, recent: [] }, // the reduceSseEvent state
+  reconnect: null, // the reconnectState backoff state
+  lastId: null, // last applied frame id, sent back as Last-Event-ID
+  current: null, // {remote, project} of the live subscription
+  error: null, // last stream error text, shown in the host bar
+};
+
+const tauriEvent = window.__TAURI__?.event;
+
+// The kinds that change what the floor and review views show: the QA
+// verdict, the land verdicts and the ticket pipeline events.
+const RELEVANT_PREFIXES = [
+  "ticket.",
+  "spec.",
+  "plan.",
+  "code.",
+  "pr.",
+  "gate.",
+  "pm.",
+  "ci.",
+  "land.",
+];
+
+function isRelevantKind(kind) {
+  if (typeof kind !== "string") return false;
+  return (
+    kind === "qa.finished" || RELEVANT_PREFIXES.some((p) => kind.startsWith(p))
+  );
+}
+
+// A bridge event belongs to the live subscription only when its
+// subscription matches the {remote, project} we subscribed with.
+function isCurrentSubscription(payload) {
+  const cur = stream.current;
+  const sub = payload && payload.subscription;
+  return (
+    cur !== null &&
+    sub !== null &&
+    typeof sub === "object" &&
+    sub.remote === cur.remote &&
+    sub.project === cur.project
+  );
+}
+
+/**
+ * Subscribe the live stream for the current host and project. The
+ * previous subscription is stopped first, and the last applied frame
+ * id is sent back so the daemon replays what was missed. The stream
+ * bridge commands are local-only and go straight to the invoke bridge,
+ * never through call(), which would rewrite them to gui_remote_call.
+ * A failed subscribe — including a not-yet-registered command — is
+ * recorded as a stream error in the host bar; it never crashes and
+ * never retries (the next host or project change subscribes again).
+ */
+async function subscribeStream() {
+  const remotes =
+    state.remotes && Array.isArray(state.remotes.remotes) ? state.remotes.remotes : [];
+  const target = streamTarget(state.activeRemote, remotes, state.activeProject);
+  if (stream.current !== null && invoke) {
+    try {
+      await invoke("gui_events_unsubscribe", { subscription: stream.current });
+    } catch {
+      // The old subscription is gone either way; the new one wins.
+    }
+  }
+  stream.current = target;
+  stream.error = null;
+  stream.rest = "";
+  renderHostBar();
+  if (!invoke) return;
+  try {
+    await invoke("gui_events_subscribe", {
+      subscription: target,
+      lastEventId: stream.lastId,
+    });
+  } catch (err) {
+    stream.error = err instanceof Error ? err.message : String(err);
+    renderHostBar();
+  }
+}
+
+function onSseConnected(payload) {
+  if (!isCurrentSubscription(payload)) return;
+  stream.error = null;
+  stream.reconnect = reconnectState(stream.reconnect, "connected");
+  renderHostBar();
+}
+
+function onSseFrame(payload) {
+  if (!isCurrentSubscription(payload)) return;
+  const text = payload && typeof payload.frame === "string" ? payload.frame : "";
+  if (text === "") return;
+  const parsed = parseSseFrames(stream.rest + text);
+  stream.rest = parsed.rest;
+  let relevant = false;
+  for (const frame of parsed.frames) {
+    const next = reduceSseEvent(stream.sse, frame);
+    if (next === stream.sse) continue; // a duplicate id: already applied
+    stream.sse = next;
+    if (frame.id !== null && frame.id !== undefined) stream.lastId = String(frame.id);
+    if (isRelevantKind(frame.event)) relevant = true;
+  }
+  if (relevant) refreshView();
+}
+
+function onSseClosed(payload) {
+  if (!isCurrentSubscription(payload)) return;
+  stream.error =
+    payload && typeof payload.error === "string" && payload.error !== ""
+      ? payload.error
+      : "the live stream closed";
+  const next = reconnectState(stream.reconnect, "error");
+  stream.reconnect = next;
+  renderHostBar();
+  // One resubscribe per closed event, until the backoff reaches the
+  // cap; then wait for the next host or project change.
+  if (next.delayMs >= SSE_RECONNECT_CAP_MS) return;
+  subscribeStream();
+}
+
+/** Listen to the three Tauri events the stream bridge emits. */
+async function wireSseListeners() {
+  if (!tauriEvent || typeof tauriEvent.listen !== "function") return;
+  await tauriEvent.listen("fabricate://sse-connected", (e) =>
+    onSseConnected(e.payload),
+  );
+  await tauriEvent.listen("fabricate://sse-frame", (e) => onSseFrame(e.payload));
+  await tauriEvent.listen("fabricate://sse-closed", (e) => onSseClosed(e.payload));
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +853,7 @@ async function selectProject(name) {
   resetProjectScopedState(state);
   await call("gui_use_project", { name });
   await loadProjects();
+  await subscribeStream();
   await refreshView();
 }
 
@@ -708,6 +863,7 @@ async function removeProject(name) {
   if (state.activeProject === name) state.activeProject = null;
   resetProjectScopedState(state);
   await loadProjects();
+  await subscribeStream();
   await refreshView();
 }
 
@@ -2060,6 +2216,8 @@ function init() {
     await loadRemotes();
     await loadProjects();
     await refreshView();
+    await wireSseListeners();
+    await subscribeStream();
   })();
 }
 
