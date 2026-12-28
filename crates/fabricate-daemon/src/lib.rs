@@ -629,8 +629,76 @@ fn control_http(args: &[String]) -> Res<()> {
         "mode": "http",
         "endpoint": "/api/v1/call",
     }))?;
-    remote_api::serve_http(listener, registry, token, remote_api::DEFAULT_READ_TIMEOUT);
+    let broadcaster = std::sync::Arc::new(remote_api::EventBroadcaster::new());
+    // Best-effort push (GH-137, pillar 2): a watcher on every registered
+    // project's inbox event directories wakes the SSE streams when a
+    // file lands. A failure only loses the push; the streams still
+    // replay the history on demand.
+    arm_stream_notifier(&registry, &broadcaster);
+    remote_api::serve_http_with_broadcaster(
+        listener,
+        registry,
+        token,
+        remote_api::DEFAULT_READ_TIMEOUT,
+        broadcaster,
+    );
     Ok(())
+}
+
+/// Arm the SSE stream notifier (GH-137, pillar 2): a `notify` watcher on
+/// every registered project's `inbox/events/` and `inbox/processed/`
+/// (created when missing), owned by a dedicated thread that blocks on
+/// the watcher's channel and bumps the broadcaster's generation on every
+/// event. A failure at any step logs to stderr and serving continues.
+fn arm_stream_notifier(
+    registry: &Path,
+    broadcaster: &std::sync::Arc<fabricate_core::remote_api::EventBroadcaster>,
+) {
+    let reg = match fabricate_core::projects::load(registry) {
+        Ok(reg) => reg,
+        Err(e) => {
+            eprintln!("fabricated: cannot arm the stream notifier: {e}");
+            return;
+        }
+    };
+    let mut dirs = Vec::new();
+    for p in &reg.projects {
+        let Ok(cfg) = fabricate_core::config::Config::load_resolved(&p.config) else {
+            continue;
+        };
+        for sub in ["events", "processed"] {
+            let dir = cfg.factory.state_root.join("inbox").join(sub);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                dirs.push(dir);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = match notify::recommended_watcher(tx) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("fabricated: cannot arm the stream notifier: {e}");
+            return;
+        }
+    };
+    for dir in &dirs {
+        if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+            eprintln!("fabricated: cannot watch {}: {e}", dir.display());
+        }
+    }
+    let broadcaster = broadcaster.clone();
+    std::thread::spawn(move || {
+        // The watcher must stay alive for as long as the channel is read.
+        let _watcher = watcher;
+        for res in rx {
+            if res.is_ok() {
+                broadcaster.notify();
+            }
+        }
+    });
 }
 
 /// `--remote <name> <cmd>` (s48a): the read-only commands against the

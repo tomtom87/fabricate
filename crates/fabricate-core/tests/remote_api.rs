@@ -5,12 +5,14 @@
 //! HTTP requests and the built-in `call_remote` client. The `gui_api`
 //! remote functions are exercised end to end against the same server.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fabricate_core::config::Config;
+use fabricate_core::event::Event;
 use fabricate_core::qa::{
     format_atom_feed, format_cloudevents_feed, QaMode, QaRecord, QaRequest, QaState,
 };
@@ -63,6 +65,33 @@ impl Rig {
                 registry_for_server,
                 TOKEN.to_owned(),
                 Duration::from_secs(10),
+            );
+        });
+        Rig {
+            _dir: dir,
+            registry,
+            addr,
+            _thread: thread,
+        }
+    }
+
+    /// A Rig that shares `broadcaster` with the test, so the test can
+    /// wake the stream handler after emitting an event.
+    fn with_broadcaster(broadcaster: Arc<remote_api::EventBroadcaster>) -> Self {
+        let dir = tempdir().unwrap();
+        let registry = dir.path().join("projects.toml");
+        let a = project(dir.path(), "a");
+        projects::add_project(&registry, "a", &a, false).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry_for_server = registry.clone();
+        let thread = std::thread::spawn(move || {
+            remote_api::serve_http_with_broadcaster(
+                listener,
+                registry_for_server,
+                TOKEN.to_owned(),
+                Duration::from_secs(10),
+                broadcaster,
             );
         });
         Rig {
@@ -904,4 +933,367 @@ fn gui_api_remotes_end_to_end() {
     assert_eq!(v["removed"]["name"], "alpha");
     assert!(v["remotes"].as_array().unwrap().is_empty());
     std::env::remove_var(VAR);
+}
+
+/// Open an SSE stream: send the GET without shutting the write side
+/// down, and return the response head (up to and including the blank
+/// line) plus a buffered reader over the still-open connection.
+fn open_stream(addr: SocketAddr, request: &str) -> (String, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        head.push_str(&line);
+        if line == "\r\n" {
+            return (head, reader);
+        }
+    }
+}
+
+/// Read one HTTP/1.1 chunked frame: `<hex>\r\n<bytes>\r\n`. The test
+/// socket carries a 10s read timeout, so a frame that never arrives
+/// fails the test instead of hanging it.
+fn read_chunked_frame(reader: &mut BufReader<TcpStream>) -> String {
+    reader
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut len_line = String::new();
+    reader.read_line(&mut len_line).unwrap();
+    let len = usize::from_str_radix(len_line.trim(), 16).expect("a chunk size");
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes).unwrap();
+    let mut terminator = [0u8; 2];
+    reader.read_exact(&mut terminator).unwrap();
+    assert_eq!(&terminator, b"\r\n");
+    String::from_utf8(bytes).expect("a utf-8 frame")
+}
+
+/// Read chunked frames until one carries `marker`; return that frame.
+fn read_frames_until(reader: &mut BufReader<TcpStream>, marker: &str) -> String {
+    for _ in 0..1000 {
+        let frame = read_chunked_frame(reader);
+        if frame.contains(marker) {
+            return frame;
+        }
+    }
+    panic!("no frame carrying {marker:?} arrived within 1000 frames")
+}
+
+/// The `id:` line of an SSE frame.
+fn id_of(frame: &str) -> String {
+    frame
+        .lines()
+        .find_map(|l| l.strip_prefix("id: "))
+        .expect("an id line in the frame")
+        .to_owned()
+}
+
+/// The `data:` line of an SSE frame, parsed as JSON.
+fn data_of(frame: &str) -> Value {
+    let data = frame
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("a data line in the frame");
+    serde_json::from_str(data).expect("the data line is json")
+}
+
+/// The SSE stream endpoint (GH-137, pillar 2): an authenticated
+/// `GET /api/v1/events/stream` answers 200 with the SSE head and pushes
+/// every emitted inbox event as one chunked frame, scrubbed of the
+/// project's `[secrets.*]` values; a `qa.finished` frame carries the
+/// payload's `request_id`.
+#[test]
+fn stream_pushes_emitted_event_as_scrubbed_sse_frame() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+    let dir = r.dir();
+
+    // A `[secrets.stream_secret]` entry in project a, backed by a file:
+    // the server re-reads the config per connection, so the rewrite is
+    // picked up without a restart.
+    let secret = "s3cr3t-stream-value";
+    let secret_file = dir.join("stream-secret.txt");
+    std::fs::write(&secret_file, format!("{secret}\n")).unwrap();
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n[secrets.stream_secret]\nfile = \"{sec}\"\n",
+            sec = secret_file.display()
+        ),
+    )
+    .unwrap();
+
+    let (head, mut reader) = open_stream(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(head.contains("Content-Type: text/event-stream"), "{head}");
+    assert!(head.contains("Cache-Control: no-cache"), "{head}");
+    assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+
+    // Emit a spec.saved event whose payload carries the raw secret.
+    let state_root = dir.join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+    let ev = Event::new(
+        "spec.saved",
+        "cli",
+        json!({ "spec": format!("the secret is {secret}") }),
+    )
+    .unwrap();
+    inbox.emit(&ev).unwrap();
+    broadcaster.notify();
+
+    // Skip the initial projects.changed audit frame until the spec.saved
+    // frame arrives.
+    let frame = read_frames_until(&mut reader, "event: spec.saved");
+    assert!(frame.contains(&format!("id: {}", ev.id)), "{frame}");
+    let data = data_of(&frame);
+    assert_eq!(data["project"], "a", "{frame}");
+    assert_eq!(data["kind"], "spec.saved", "{frame}");
+    assert_eq!(data["ticket"], "", "{frame}");
+    assert!(data["ts_ms"].is_number(), "{frame}");
+    let summary = data["summary"].as_str().expect("a summary string");
+    assert!(summary.contains("[redacted]"), "{summary}");
+    assert!(
+        !frame.contains(secret),
+        "the frame carries the raw secret: {frame}"
+    );
+
+    // A qa.finished event carries its request_id in the frame's data.
+    let ev2 = Event::new(
+        "qa.finished",
+        "qa",
+        json!({ "request_id": "req-42", "verdict": "pass" }),
+    )
+    .unwrap();
+    inbox.emit(&ev2).unwrap();
+    broadcaster.notify();
+    let frame = read_frames_until(&mut reader, "event: qa.finished");
+    assert!(frame.contains(&format!("id: {}", ev2.id)), "{frame}");
+    let data = data_of(&frame);
+    assert_eq!(data["kind"], "qa.finished", "{frame}");
+    assert_eq!(data["request_id"], "req-42", "{frame}");
+
+    broadcaster.close();
+}
+
+/// The SSE stream path sits behind the same bearer check as every other
+/// route: no header, a wrong token, or an empty server token answers 401
+/// before the path is consulted; a non-GET answers 405.
+#[test]
+fn stream_refuses_unauthenticated_requests() {
+    let r = Rig::new();
+
+    // No Authorization header at all.
+    let resp = raw_request(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 401, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+
+    // A wrong bearer token.
+    let resp = raw_request(
+        r.addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 401, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+
+    // A non-GET on the stream path is 405.
+    let resp = raw_request(
+        r.addr,
+        &format!(
+            "POST /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status_of(&resp), 405, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "method not allowed");
+
+    // A server started with an empty token refuses the stream path too.
+    let dir = tempdir().unwrap();
+    let registry = dir.path().join("projects.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        remote_api::serve_http(listener, registry, String::new(), Duration::from_secs(10));
+    });
+    let resp = raw_request(
+        addr,
+        "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer anything\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status_of(&resp), 401, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "unauthorized");
+}
+
+/// A reconnecting client that sends its `Last-Event-ID` gets exactly the
+/// events it missed, in order: the last-seen event itself is not
+/// re-sent.
+#[test]
+fn stream_replays_missed_events_after_last_event_id() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+    let state_root = r.dir().join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+    let e1 = Event::new("spec.saved", "cli", json!({ "n": 1 })).unwrap();
+    let e2 = Event::new("spec.saved", "cli", json!({ "n": 2 })).unwrap();
+    let e3 = Event::new("spec.saved", "cli", json!({ "n": 3 })).unwrap();
+    for e in [&e1, &e2, &e3] {
+        inbox.emit(e).unwrap();
+    }
+
+    let (head, mut reader) = open_stream(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nLast-Event-ID: {}\r\n\r\n",
+            e1.id
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+
+    // Frames 2 and 3 arrive, in order; the last-seen frame 1 does not.
+    let f2 = read_chunked_frame(&mut reader);
+    assert_eq!(id_of(&f2), e2.id, "{f2}");
+    let f3 = read_chunked_frame(&mut reader);
+    assert_eq!(id_of(&f3), e3.id, "{f3}");
+    assert!(!f2.contains(&format!("id: {}", e1.id)));
+    assert!(!f3.contains(&format!("id: {}", e1.id)));
+
+    broadcaster.close();
+}
+
+/// The replay is bounded to the most recent 200 matching events, and the
+/// `project` query filters the stream: `?project=a` sends only a's
+/// events, `?project=*` sends both projects', and an unregistered name
+/// answers 404.
+#[test]
+fn stream_replay_is_bounded_to_200_events_and_respects_project_filter() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+    let dir = r.dir();
+
+    // A second registered project.
+    let b = project(dir, "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+
+    let inbox_a = Inbox::open(&dir.join("a").join("state")).unwrap();
+    let inbox_b = Inbox::open(&dir.join("b").join("state")).unwrap();
+    let mut ids_a = Vec::new();
+    for i in 0..210u64 {
+        let e = Event::new("spec.saved", "cli", json!({ "n": i })).unwrap();
+        ids_a.push(e.id.clone());
+        inbox_a.emit(&e).unwrap();
+    }
+    for i in 0..2u64 {
+        inbox_b
+            .emit(&Event::new("spec.saved", "cli", json!({ "n": i })).unwrap())
+            .unwrap();
+    }
+
+    // ?project=a with a Last-Event-ID before all 210: exactly the most
+    // recent 200 of a, in order, none from b.
+    let (head, mut reader) = open_stream(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream?project=a HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nLast-Event-ID: 0000000000000-00000000-000000\r\n\r\n"
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let frame = read_chunked_frame(&mut reader);
+        assert_eq!(data_of(&frame)["project"], "a", "{frame}");
+        got.push(id_of(&frame));
+    }
+    assert_eq!(
+        got,
+        ids_a[10..].to_vec(),
+        "the most recent 200 of a, in order"
+    );
+
+    // ?project=* with no Last-Event-ID: the most recent 200 across both
+    // projects, so both names appear.
+    let (head, mut reader) = open_stream(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream?project=* HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let mut names = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let frame = read_chunked_frame(&mut reader);
+        names.insert(data_of(&frame)["project"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["a".to_owned(), "b".to_owned()]),
+        "the * stream carries both projects"
+    );
+
+    // ?project=unknown: 404.
+    let resp = raw_request(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream?project=unknown HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status_of(&resp), 404, "{resp}");
+    assert!(
+        body_of(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown project"),
+        "{resp}"
+    );
+
+    broadcaster.close();
+}
+
+/// The stream is bounded to 32 concurrent clients per server: the 33rd
+/// connection is refused 503 while 32 streams are open.
+#[test]
+fn stream_refuses_the_thirty_third_concurrent_client_with_503() {
+    let broadcaster = Arc::new(remote_api::EventBroadcaster::new());
+    let r = Rig::with_broadcaster(broadcaster.clone());
+
+    // 32 concurrent streams hold every slot.
+    let mut readers = Vec::new();
+    for _ in 0..32 {
+        let (head, reader) = open_stream(
+            r.addr,
+            &format!(
+                "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            ),
+        );
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        readers.push(reader);
+    }
+
+    // The 33rd is refused.
+    let resp = raw_request(
+        r.addr,
+        &format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(status_of(&resp), 503, "{resp}");
+    assert_eq!(body_of(&resp)["error"], "too many stream clients");
+
+    // Drop the clients and close the broadcaster so the server threads
+    // exit cleanly.
+    drop(readers);
+    broadcaster.close();
 }

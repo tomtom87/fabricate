@@ -16,14 +16,19 @@
 //! the `Authorization` header passed on stdin through `--config -` so
 //! the secret never appears in `argv`.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::event::Event;
 use crate::gui_api;
+use crate::inbox::Inbox;
 use crate::remotes;
 
 /// How long an accepted connection may stall before it is closed: the
@@ -63,10 +68,134 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Block on `accept()` and handle each connection on its own thread. Each
-/// accepted stream gets a read timeout of `read_timeout`, the one allowed
-/// exception at the listener boundary (docs/RULES.md §1).
-pub fn serve_http(listener: TcpListener, registry: PathBuf, token: String, read_timeout: Duration) {
+/// The maximum number of concurrent SSE stream clients per server
+/// instance: a connection that cannot claim a slot is refused 503.
+pub const MAX_STREAM_CLIENTS: usize = 32;
+
+/// The most recent events a reconnecting client gets replayed: older
+/// matching events are dropped, the live loop picks up from there.
+const MAX_REPLAY_EVENTS: usize = 200;
+
+/// The state behind the broadcaster's lock.
+struct BroadcasterState {
+    generation: u64,
+    closed: bool,
+}
+
+/// A pure-Rust event broadcaster: a generation counter and a closed flag
+/// behind one mutex, with a condvar so stream waiters block on a change
+/// instead of polling (docs/RULES.md §1). `notify` bumps the generation;
+/// `close` wakes every waiter with the closed flag set.
+pub struct EventBroadcaster {
+    state: Mutex<BroadcasterState>,
+    changed: Condvar,
+}
+
+impl EventBroadcaster {
+    /// A fresh broadcaster: generation 0, open.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(BroadcasterState {
+                generation: 0,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Bump the generation and wake every waiting stream.
+    pub fn notify(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.generation += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Close the broadcaster: every waiting stream wakes and exits.
+    pub fn close(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+        }
+        self.changed.notify_all();
+    }
+
+    /// The current generation.
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    /// Block until the generation passes `since` or the broadcaster is
+    /// closed; returns whether it is still open. A spurious wakeup or a
+    /// poisoned lock simply re-checks the state.
+    pub fn wait_for_change(&self, since: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        while st.generation == since && !st.closed {
+            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        !st.closed
+    }
+}
+
+impl Default for EventBroadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A claimed stream-client slot: the active count is bumped on claim and
+/// dropped on drop, so the slot is released whatever ends the stream.
+struct StreamSlot {
+    clients: Arc<AtomicUsize>,
+}
+
+impl StreamSlot {
+    /// Claim one of the `MAX_STREAM_CLIENTS` slots with a
+    /// compare-exchange loop; `None` when the server is full.
+    fn claim(clients: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = clients.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_STREAM_CLIENTS {
+                return None;
+            }
+            match clients.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(StreamSlot {
+                        clients: clients.clone(),
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Block on `accept()` and handle each connection on its own thread,
+/// waking the SSE streams through `broadcaster`. Each accepted stream
+/// gets a read timeout of `read_timeout`, the one allowed exception at
+/// the listener boundary (docs/RULES.md §1). The active stream client
+/// counter is per server instance, never a process-wide static, so
+/// parallel servers (and tests) never interfere with each other.
+pub fn serve_http_with_broadcaster(
+    listener: TcpListener,
+    registry: PathBuf,
+    token: String,
+    read_timeout: Duration,
+    broadcaster: Arc<EventBroadcaster>,
+) {
+    let clients = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         // A stalled client must not hold its handler thread forever: a
         // read that times out is an I/O error, the thread ends and drops
@@ -76,25 +205,79 @@ pub fn serve_http(listener: TcpListener, registry: PathBuf, token: String, read_
         }
         let registry = registry.clone();
         let token = token.clone();
+        let broadcaster = broadcaster.clone();
+        let clients = clients.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &registry, &token);
+            let _ = handle_connection_with(stream, &registry, &token, &broadcaster, &clients);
         });
     }
 }
 
-/// Handle one connection: read one request, write one response, and return
-/// the status that was sent.
+/// [`serve_http_with_broadcaster`] with a fresh, private broadcaster:
+/// the backwards-compatible entry point for servers that do not push.
+pub fn serve_http(listener: TcpListener, registry: PathBuf, token: String, read_timeout: Duration) {
+    serve_http_with_broadcaster(
+        listener,
+        registry,
+        token,
+        read_timeout,
+        Arc::new(EventBroadcaster::new()),
+    );
+}
+
+/// Handle one connection: read one request, write one response, and
+/// return the status that was sent. A private broadcaster and client
+/// counter stand in for the server's, so the stream endpoint behaves
+/// exactly as it does behind [`serve_http_with_broadcaster`].
 pub fn handle_connection(stream: TcpStream, registry: &Path, token: &str) -> std::io::Result<u16> {
+    let broadcaster = EventBroadcaster::new();
+    let clients = Arc::new(AtomicUsize::new(0));
+    handle_connection_with(stream, registry, token, &broadcaster, &clients)
+}
+
+/// The one connection pipeline with the server's broadcaster and client
+/// counter.
+fn handle_connection_with(
+    stream: TcpStream,
+    registry: &Path,
+    token: &str,
+    broadcaster: &EventBroadcaster,
+    clients: &Arc<AtomicUsize>,
+) -> std::io::Result<u16> {
     let mut conn = BufReader::new(stream);
     let outcome = match read_request(&mut conn) {
         Err(RequestError::Io(e)) => return Err(e),
-        Err(RequestError::Bad) => json_response(400, &json!({ "error": "bad request" })),
-        Err(RequestError::TooLarge) => json_response(413, &json!({ "error": "payload too large" })),
-        Ok(req) => handle_request(&req, registry, token),
+        Err(RequestError::Bad) => {
+            Outcome::Response(json_response(400, &json!({ "error": "bad request" })))
+        }
+        Err(RequestError::TooLarge) => {
+            Outcome::Response(json_response(413, &json!({ "error": "payload too large" })))
+        }
+        Ok(req) => handle_request(&req, registry, token, broadcaster, clients, conn.get_mut()),
     };
-    let mut stream = conn.into_inner();
-    write_response(&mut stream, &outcome)?;
-    Ok(outcome.status)
+    let status = outcome.status();
+    if let Outcome::Response(response) = &outcome {
+        let mut stream = conn.into_inner();
+        write_response(&mut stream, response)?;
+    }
+    Ok(status)
+}
+
+/// What one request produced: a fixed response to write after the
+/// handler returns, or an SSE stream that was served inline (the head
+/// and every chunk already written and flushed).
+enum Outcome {
+    Response(Response),
+    Streamed(u16),
+}
+
+impl Outcome {
+    fn status(&self) -> u16 {
+        match self {
+            Outcome::Response(r) => r.status,
+            Outcome::Streamed(s) => *s,
+        }
+    }
 }
 
 /// The request line, the headers (lower-cased names, trimmed values, in
@@ -238,7 +421,14 @@ fn json_response(status: u16, body: &Value) -> Response {
 /// checks, the JSON body, and the dispatch. The order is fixed: an
 /// unauthenticated request is answered 401 before the path is consulted,
 /// so an unknown path cannot be probed without the token.
-fn handle_request(req: &Request, registry: &Path, token: &str) -> Response {
+fn handle_request(
+    req: &Request,
+    registry: &Path,
+    token: &str,
+    broadcaster: &EventBroadcaster,
+    clients: &Arc<AtomicUsize>,
+    stream: &mut TcpStream,
+) -> Outcome {
     let provided = req
         .header("authorization")
         .strip_prefix("Bearer ")
@@ -246,36 +436,280 @@ fn handle_request(req: &Request, registry: &Path, token: &str) -> Response {
     // An empty server token refuses every request: a misconfigured
     // daemon must not open an unauthenticated control API.
     if token.is_empty() || !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
-        return json_response(401, &json!({ "error": "unauthorized" }));
+        return Outcome::Response(json_response(401, &json!({ "error": "unauthorized" })));
     }
     let path = req.target.split('?').next().unwrap_or("");
     match path {
         // The two L16b QA feeds, behind the same bearer check: GET only.
         "/api/v1/feed.atom" | "/api/v1/notifications" if req.method == "GET" => {
-            feed_response(path, registry)
+            Outcome::Response(feed_response(path, registry))
         }
-        "/api/v1/feed.atom" | "/api/v1/notifications" => {
-            json_response(405, &json!({ "error": "method not allowed" }))
+        "/api/v1/feed.atom" | "/api/v1/notifications" => Outcome::Response(json_response(
+            405,
+            &json!({ "error": "method not allowed" }),
+        )),
+        // The SSE stream of inbox events, behind the same bearer check:
+        // GET only.
+        "/api/v1/events/stream" if req.method == "GET" => {
+            handle_stream(req, registry, broadcaster, clients, stream)
         }
+        "/api/v1/events/stream" => Outcome::Response(json_response(
+            405,
+            &json!({ "error": "method not allowed" }),
+        )),
         "/api/v1/call" if req.method == "POST" => {
             let parsed: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
-                Err(e) => return json_response(400, &json!({ "error": format!("bad json: {e}") })),
+                Err(e) => {
+                    return Outcome::Response(json_response(
+                        400,
+                        &json!({ "error": format!("bad json: {e}") }),
+                    ))
+                }
             };
             let method = match parsed.get("method").and_then(Value::as_str) {
                 Some(m) => m,
-                None => return json_response(400, &json!({ "error": "missing method" })),
+                None => {
+                    return Outcome::Response(json_response(
+                        400,
+                        &json!({ "error": "missing method" }),
+                    ))
+                }
             };
             let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
             match dispatch_method(registry, method, &params) {
-                Ok(v) => json_response(200, &v),
-                Err(DispatchError::NotFound(m)) => json_response(404, &json!({ "error": m })),
-                Err(DispatchError::BadRequest(m)) => json_response(400, &json!({ "error": m })),
+                Ok(v) => Outcome::Response(json_response(200, &v)),
+                Err(DispatchError::NotFound(m)) => {
+                    Outcome::Response(json_response(404, &json!({ "error": m })))
+                }
+                Err(DispatchError::BadRequest(m)) => {
+                    Outcome::Response(json_response(400, &json!({ "error": m })))
+                }
             }
         }
-        "/api/v1/call" => json_response(405, &json!({ "error": "method not allowed" })),
-        _ => json_response(404, &json!({ "error": "not found" })),
+        "/api/v1/call" => Outcome::Response(json_response(
+            405,
+            &json!({ "error": "method not allowed" }),
+        )),
+        _ => Outcome::Response(json_response(404, &json!({ "error": "not found" }))),
     }
+}
+
+/// The SSE stream endpoint (GH-137, pillar 2): `GET /api/v1/events/stream`
+/// with an optional `?project=<name>` or `?project=*` filter. The bearer
+/// check ran before the path was consulted. The answer is chunked: the
+/// 200 head, one replay frame per missed event (filtered by
+/// `Last-Event-ID`, bounded to the most recent 200), then one frame per
+/// new inbox event — woken by the broadcaster, never by a timer.
+fn handle_stream(
+    req: &Request,
+    registry: &Path,
+    broadcaster: &EventBroadcaster,
+    clients: &Arc<AtomicUsize>,
+    stream: &mut TcpStream,
+) -> Outcome {
+    // Resolve the project filter against the registry: `*` streams every
+    // registered project, a name streams that one (404 when
+    // unregistered), and an absent filter streams the selected project —
+    // or every registered one when nothing is selected, answering an
+    // empty stream when the registry is missing or empty.
+    let reg = crate::projects::load(registry).unwrap_or_default();
+    let filter = query_param(req, "project");
+    let targets: Vec<crate::projects::ProjectEntry> = match filter.as_deref() {
+        Some("*") => reg.projects.clone(),
+        Some(name) => match reg.projects.iter().find(|p| p.name == name) {
+            Some(p) => vec![p.clone()],
+            None => {
+                return Outcome::Response(json_response(
+                    404,
+                    &json!({ "error": format!("unknown project {name}") }),
+                ))
+            }
+        },
+        None => match reg.selected.as_deref() {
+            Some(name) => reg
+                .projects
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+                .into_iter()
+                .collect(),
+            None => reg.projects.clone(),
+        },
+    };
+    // Claim a bounded stream-client slot; the guard releases it on drop,
+    // whatever ends the stream.
+    let Some(_slot) = StreamSlot::claim(clients) else {
+        return Outcome::Response(json_response(
+            503,
+            &json!({ "error": "too many stream clients" }),
+        ));
+    };
+    // Each target's state root and scrub config, re-read per connection:
+    // a project whose config does not load has no known state root and
+    // no events to stream.
+    let mut sources: Vec<StreamSource> = Vec::new();
+    for p in &targets {
+        if let Ok(cfg) = crate::config::Config::load_resolved(&p.config) {
+            sources.push(StreamSource {
+                name: p.name.clone(),
+                state_root: cfg.factory.state_root.clone(),
+                cfg,
+            });
+        }
+    }
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\n\
+                Transfer-Encoding: chunked\r\n\
+                \r\n";
+    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+        return Outcome::Streamed(200);
+    }
+    let last_id = req.header("last-event-id");
+    // Read the generation before scanning the history: a notify that
+    // lands between the scan and the wait then sees a stale generation
+    // and wakes the loop for one more scan, so no event is missed.
+    let mut gen = broadcaster.generation();
+    let mut all: Vec<(String, Event)> = Vec::new();
+    for s in &sources {
+        if let Ok(events) = Inbox::attach(&s.state_root).history() {
+            for e in events {
+                all.push((s.name.clone(), e));
+            }
+        }
+    }
+    all.sort_by(|a, b| a.1.id.cmp(&b.1.id).then_with(|| a.0.cmp(&b.0)));
+    // Every id this connection has seen, so the live loop never re-sends
+    // a replayed or older event.
+    let mut seen: HashSet<(String, String)> =
+        all.iter().map(|(n, e)| (n.clone(), e.id.clone())).collect();
+    let matching: Vec<&(String, Event)> = if last_id.is_empty() {
+        all.iter().collect()
+    } else {
+        all.iter()
+            .filter(|(_, e)| e.id.as_str() > last_id)
+            .collect()
+    };
+    let replay: Vec<&(String, Event)> = if matching.len() > MAX_REPLAY_EVENTS {
+        matching[matching.len() - MAX_REPLAY_EVENTS..].to_vec()
+    } else {
+        matching
+    };
+    let mut ok = true;
+    for (name, event) in replay {
+        if let Some(cfg) = sources.iter().find(|s| &s.name == name).map(|s| &s.cfg) {
+            if !write_sse_frame(stream, name, event, cfg) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if !ok {
+        return Outcome::Streamed(200);
+    }
+    loop {
+        // Scan for events that landed since the last scan.
+        let mut fresh: Vec<(String, Event)> = Vec::new();
+        for s in &sources {
+            if let Ok(events) = Inbox::attach(&s.state_root).history() {
+                for e in events {
+                    let name = s.name.clone();
+                    if !seen.contains(&(name.clone(), e.id.clone()))
+                        && (last_id.is_empty() || e.id.as_str() > last_id)
+                    {
+                        fresh.push((name, e));
+                    }
+                }
+            }
+        }
+        fresh.sort_by(|a, b| a.1.id.cmp(&b.1.id).then_with(|| a.0.cmp(&b.0)));
+        for (name, event) in fresh {
+            seen.insert((name.clone(), event.id.clone()));
+            if let Some(cfg) = sources.iter().find(|s| s.name == name).map(|s| &s.cfg) {
+                if !write_sse_frame(stream, &name, &event, cfg) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        if !broadcaster.wait_for_change(gen) {
+            break;
+        }
+        gen = broadcaster.generation();
+    }
+    Outcome::Streamed(200)
+}
+
+/// One streamed project: its name, the state root its inbox lives under,
+/// and the config whose `[secrets.*]` values the frames are scrubbed of.
+struct StreamSource {
+    name: String,
+    state_root: PathBuf,
+    cfg: crate::config::Config,
+}
+
+/// Write one SSE event as one HTTP/1.1 chunk and flush: the frame's
+/// `id:`, `event:` and `data:` lines, the data scrubbed of every
+/// `[secrets.*]` value of the project's config. `false` when the client
+/// is gone.
+fn write_sse_frame(
+    stream: &mut TcpStream,
+    name: &str,
+    event: &Event,
+    cfg: &crate::config::Config,
+) -> bool {
+    let frame = sse_frame(name, event, cfg);
+    let chunk = format!("{:x}\r\n{frame}\r\n", frame.len());
+    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+/// The SSE frame of one event: `id:`, `event:` and the scrubbed `data:`
+/// JSON, blank-line terminated. The `summary` is the compact JSON of the
+/// payload, so any payload field survives the round trip — and the scrub
+/// reaches it.
+fn sse_frame(name: &str, event: &Event, cfg: &crate::config::Config) -> String {
+    let mut data = json!({
+        "project": name,
+        "kind": event.kind,
+        "ticket": event
+            .payload
+            .get("ticket")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "ts_ms": event.emitted_at_ms,
+        "summary": event.payload.to_string(),
+    });
+    // The QA and land verdicts name their request, so the client can
+    // correlate the frame with a `land.status` answer.
+    if matches!(
+        event.kind.as_str(),
+        "qa.finished" | "land.passed" | "land.failed"
+    ) {
+        if let Some(request_id) = event.payload.get("request_id") {
+            data["request_id"] = request_id.clone();
+        }
+    }
+    let scrubbed = crate::worker::scrub_secrets(cfg, &data.to_string());
+    format!(
+        "id: {}\nevent: {}\ndata: {}\n\n",
+        event.id, event.kind, scrubbed
+    )
+}
+
+/// The value of the `name` query parameter of the request target, if
+/// present (the first occurrence wins; no percent-decoding — project
+/// names need none).
+fn query_param(req: &Request, name: &str) -> Option<String> {
+    let query = req.target.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        pair.split_once('=')
+            .and_then(|(k, v)| (k == name).then(|| v.to_owned()))
+    })
 }
 
 /// The two L16b QA feeds: the selected project's finished records as an
@@ -519,6 +953,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
