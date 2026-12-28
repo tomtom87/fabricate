@@ -504,6 +504,7 @@ fn feed_atom_and_notifications_serve_scrubbed_finished_records() {
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     let rec_fail = QaRecord {
         request_id: "qa-000002".to_owned(),
@@ -530,6 +531,7 @@ fn feed_atom_and_notifications_serve_scrubbed_finished_records() {
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     let rec_queued = QaRecord {
         request_id: "qa-000003".to_owned(),
@@ -556,6 +558,7 @@ fn feed_atom_and_notifications_serve_scrubbed_finished_records() {
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     for rec in [&rec_pass, &rec_fail, &rec_queued] {
         std::fs::write(

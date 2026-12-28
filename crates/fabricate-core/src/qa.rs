@@ -27,6 +27,8 @@ use crate::atomic;
 use crate::event::Event;
 use crate::inbox::Inbox;
 
+mod grinder;
+
 /// The wake event for `QaMode::Land`: the QA run gates a land.
 pub const LAND_REQUESTED: &str = "land.requested";
 /// The wake event for `QaMode::Check`: the QA run only checks.
@@ -191,6 +193,13 @@ pub struct QaRecord {
     /// reason); absent when the `browser` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<QaBrowserResult>,
+    /// The grinder job's result (specs/qa-grinder-job.md, GH-131, L17):
+    /// the static call-tree/DRY scan of the scratch worktree plus the
+    /// coverage, bench, and defensive security audit — `ran` (with the
+    /// detail fields) or `skipped` (with the reason); absent when the
+    /// `grinder` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grinder: Option<QaGrinderResult>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
@@ -379,6 +388,91 @@ struct VisualDiffEntry {
     artifact_url: String,
 }
 
+/// The result of the grinder job (specs/qa-grinder-job.md, GH-131, L17):
+/// the static call-tree/DRY scan of the scratch worktree plus the
+/// coverage, bench, and defensive security audit — `ran` (with the
+/// detail fields) or `skipped` (with the reason, every detail field
+/// absent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaGrinderResult {
+    /// `"ran"` or `"skipped"`.
+    pub status: String,
+    /// The coverage percentage parsed from the scratch worktree's
+    /// `grinder-coverage.json`; absent when `coverage` is false, the
+    /// file is missing or unreadable, or no number is found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_pct: Option<f64>,
+    /// The `deep_calls` functions plus the functions with fan-out >= 10,
+    /// sorted and deduplicated; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotspots: Option<Vec<String>>,
+    /// The functions whose static call-chain depth exceeds
+    /// `[qa.grinder] max_call_depth` and the recursive functions (direct
+    /// or mutual), sorted and deduplicated; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_calls: Option<Vec<String>>,
+    /// The duplicated token blocks of >= `[qa.grinder]
+    /// dry_min_tokens` tokens appearing in two or more places; absent
+    /// on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_dupes: Option<Vec<QaGrinderDryDupe>>,
+    /// The bench metrics that exceed the saved main baseline by more
+    /// than 10%; `[]` when the bench file or the baseline is absent;
+    /// absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_regressions: Option<Vec<QaGrinderBenchRegression>>,
+    /// The defensive local audit findings for the configured
+    /// `[qa.grinder] security_checks`, in check order; `[]` when no
+    /// checks are configured; absent on `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_findings: Option<Vec<QaGrinderSecurityFinding>>,
+    /// The skip reason, when `status` is `"skipped"`; absent on `ran`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One duplicated token block (specs/qa-grinder-job.md, GH-131, L17): a
+/// token sequence of exactly `tokens` tokens occurring at two or more
+/// distinct places in the scanned files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaGrinderDryDupe {
+    /// The window size in tokens.
+    pub tokens: u32,
+    /// The sorted, deduplicated `<relpath>:<line>` of every occurrence
+    /// (the line of the window's first token).
+    pub places: Vec<String>,
+}
+
+/// One bench regression (specs/qa-grinder-job.md, GH-131, L17): a metric
+/// of the scratch worktree's `grinder-bench.json` that exceeds the saved
+/// main baseline by more than 10%.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaGrinderBenchRegression {
+    /// The metric name (for example `p95_latency_ms`).
+    pub metric: String,
+    /// The baseline's value.
+    pub baseline: f64,
+    /// The bench's value.
+    pub actual: f64,
+    /// The regression, as a percentage over the baseline.
+    pub pct: f64,
+}
+
+/// One defensive security audit finding (specs/qa-grinder-job.md,
+/// GH-131, L17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaGrinderSecurityFinding {
+    /// The check that produced the finding (for example `headers`).
+    pub check: String,
+    /// The finding's message (a secret's value scrubbed to
+    /// `[redacted]`).
+    pub message: String,
+}
+
 /// The result of one check that ran in a local CI run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -492,6 +586,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -2521,14 +2616,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval`
-/// or `browser` run to completion.
+/// Run every started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval`,
+/// `browser` or `grinder` run to completion.
 /// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
 /// missing (today's behaviour); otherwise a progress-bounded loop (no
 /// timers) that finds every record with `state = running`, no
 /// `shared_with`, and `"ci"`, `"impact"`, `"testgen"`, `"deps"`,
-/// `"fuzz"`, `"eval"` or `"browser"` in `jobs` (the remaining
-/// background jobs are later slices and are left running), runs each,
+/// `"fuzz"`, `"eval"`, `"browser"` or `"grinder"` in `jobs` (the
+/// remaining background jobs are later slices and are left running),
+/// runs each,
 /// then re-runs [`schedule_qa`] with
 /// the same lane-slot budget the qa stage uses so freed slots start
 /// waiting records, repeating until no runnable record is left.
@@ -2590,6 +2686,7 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
                             || j == "fuzz"
                             || j == "eval"
                             || j == "browser"
+                            || j == "grinder"
                     })
             })
             .cloned()
@@ -3259,11 +3356,11 @@ type CheckSpec = (
     Option<QaResultFormat>,
 );
 
-/// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval` or
-/// `browser` record to completion and store the result. The record
-/// always ends `passed` or `failed` with its `slot` cleared and one
-/// `qa.finished` emitted, so [`run_started`] always makes progress; only
-/// an unexpected I/O error writing a record returns `Err`.
+/// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval`,
+/// `browser` or `grinder` record to completion and store the result. The
+/// record always ends `passed` or `failed` with its `slot` cleared and
+/// one `qa.finished` emitted, so [`run_started`] always makes progress;
+/// only an unexpected I/O error writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -3401,6 +3498,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 testgen: None,
                 eval: None,
                 browser: None,
+                grinder: None,
             },
         );
     }
@@ -3527,6 +3625,14 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     let has_browser = rec.request.jobs.iter().any(|j| j == "browser");
     let browser = has_browser.then(|| run_browser_job(cfg, &scratch, rec, &slot_env));
 
+    // The grinder job (specs/qa-grinder-job.md, GH-131, L17): the static
+    // call-tree/DRY scan of the scratch worktree, plus the coverage,
+    // bench, and defensive security audit. The scratch worktree still
+    // exists (it is removed in `finish_run`). Grinder findings never
+    // fail a run and never change the verdict.
+    let has_grinder = rec.request.jobs.iter().any(|j| j == "grinder");
+    let grinder = has_grinder.then(|| grinder::run(cfg, &scratch));
+
     // Without a `ci` job the run stores no checks: a fuzz crash ends it
     // `failed` with verdict `fail` and an excerpt naming the crash
     // input; a failed browser job (any suite failed) ends it `failed`
@@ -3573,6 +3679,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 testgen,
                 eval,
                 browser,
+                grinder,
             },
         );
     }
@@ -3738,6 +3845,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             testgen,
             eval,
             browser,
+            grinder,
         },
     )
 }
@@ -4151,6 +4259,7 @@ fn fail_run(
             testgen: None,
             eval: None,
             browser: None,
+            grinder: None,
         },
     )
 }
@@ -4190,6 +4299,9 @@ struct RunOutcome {
     /// The browser job's result; absent when the `browser` job did not
     /// run.
     browser: Option<QaBrowserResult>,
+    /// The grinder job's result; absent when the `grinder` job did not
+    /// run.
+    grinder: Option<QaGrinderResult>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -4295,6 +4407,7 @@ fn finished_record(rec: &QaRecord, outcome: &RunOutcome) -> QaRecord {
     done.testgen = outcome.testgen.clone();
     done.eval = outcome.eval.clone();
     done.browser = outcome.browser.clone();
+    done.grinder = outcome.grinder.clone();
     done.excerpt = outcome.excerpt.clone();
     done.failures = outcome.failures.clone();
     done.slot = None;
