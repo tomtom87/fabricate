@@ -119,7 +119,17 @@ language, Rust gets `fmt` (`cargo fmt --all --check`, only with a
 `[lints` in `Cargo.toml`), then `test` with the detected test command;
 Go, Node and Python get `test` with the detected test command, plus
 `lint` when a lint command was detected; anything else (including a
-Makefile-only repo) gets none. A repo root holding `eas.json` plus an
+Makefile-only repo) gets none. The legacy PHP proposal
+(`readiness::is_php`: the repo root holds `composer.json`, `phpunit.xml`
+or `phpunit.xml.dist`) then adds `phpunit`
+(`vendor/bin/phpunit --log-junit qa-junit.xml`) with
+`results = "qa-junit.xml"` and `format = "junit"` when no `phpunit`
+check is proposed yet, and the custom-stack Makefile proposals
+(`readiness::make_target`) add `make-test` (`make test`) when the repo
+has a `test` Makefile target and no `test`/`phpunit` check is proposed
+yet, and `make-lint` (`make lint`) when it has a `lint` target and no
+`lint`/`make-lint` check is proposed yet — the same names and argv as
+the L18 onboarding proposal. A repo root holding `eas.json` plus an
 Expo app config (`app.json` or any `app.config.*`) is Expo/EAS:
 `propose_checks` appends `expo-doctor` (`npx expo-doctor`, `path` /
 `results` / `format` unset) after the existing Node proposals.
@@ -169,7 +179,25 @@ timeout_secs` (default 600). The run stops at the first failing check (a
 non-zero exit or a command that cannot start fails; exit 0 passes; a
 check killed by a signal fails with an excerpt saying it was killed after
 the timeout); with no checks at all the run fails with an excerpt saying
-no checks are configured or detected. The result is stored atomically on
+no checks are configured or detected. After the checks and the teardown,
+before the result is stored, the run processes the `[[qa.targets]]`
+entries with `adapter = "jenkins"` that the record selected (the
+request's `targets` empty or naming the target): when the target's
+`remote` is a relative path with no `..` component naming an existing
+file in the scratch worktree, the run triggers it as `sh <remote>` in
+the scratch worktree under the slot environment (a trigger that cannot
+start, or a non-zero exit, fails the target); otherwise the target is
+import-only (no trigger). The run then reads the target's results file,
+in order `<name>.xml` (JUnit), `<name>.tap` (TAP), `qa-junit.xml`
+(JUnit), `qa.tap` (TAP), parsing the first existing file with the
+existing parsers. The target's `checks` entry is named after the target:
+`status = "pass"` when the trigger ran with exit 0 (or there was no
+trigger) and no failures were parsed, else `status = "fail"`; each
+parsed failure becomes one `failures` packet (`kind = "test"`, the
+parsed file/line, `repro_cmd` from the trigger's argv, tagged against
+the Day-0 baseline like the check packets). A failed target fails the
+run; a missing results file with a successful or absent trigger passes
+with no packets. No polling, no timers. The result is stored atomically on
 the record — `state` `passed`/`failed`, `verdict` `pass`/`fail`, the
 full `commit` SHA, one `checks` entry per check that ran (`name`,
 `status`, `exit_code`, the scrubbed `excerpt`), the failing check's
