@@ -16,7 +16,7 @@
 //! the `Authorization` header passed on stdin through `--config -` so
 //! the secret never appears in `argv`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::config::RemoteRole;
 use crate::event::Event;
 use crate::gui_api;
 use crate::inbox::Inbox;
@@ -66,6 +67,370 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+/// A resolved principal (GH-147): who it is, what it may do, and the
+/// token that authenticates it (never logged). An empty `projects`
+/// scope means every project.
+struct Principal {
+    name: String,
+    role: RemoteRole,
+    projects: Vec<String>,
+    token: String,
+}
+
+/// The principals the server authenticates, re-read per request: the
+/// legacy token (when set) as a super-admin with all projects, plus
+/// every `[[remote.principals]]` entry of the registered projects'
+/// configs. A registry or config that does not load is skipped: the
+/// server still serves the principals it could load.
+fn load_principals(registry: &Path, legacy_token: &str) -> Vec<Principal> {
+    let mut out = Vec::new();
+    if !legacy_token.is_empty() {
+        out.push(Principal {
+            name: "legacy".to_owned(),
+            role: RemoteRole::SuperAdmin,
+            projects: Vec::new(),
+            token: legacy_token.to_owned(),
+        });
+    }
+    let Ok(reg) = crate::projects::load(registry) else {
+        return out;
+    };
+    for p in &reg.projects {
+        let Ok(cfg) = crate::config::Config::load_resolved(&p.config) else {
+            continue;
+        };
+        for entry in &cfg.remote.principals {
+            let Some(token) = entry.token.clone().or_else(|| {
+                entry
+                    .token_env
+                    .as_deref()
+                    .and_then(|v| std::env::var(v).ok())
+            }) else {
+                continue;
+            };
+            if token.is_empty() {
+                continue;
+            }
+            out.push(Principal {
+                name: entry
+                    .name
+                    .clone()
+                    .or_else(|| entry.id.clone())
+                    .unwrap_or_default(),
+                role: entry.role,
+                projects: entry.projects.clone(),
+                token,
+            });
+        }
+    }
+    out
+}
+
+/// The principal whose token matches `provided`, comparing in constant
+/// time against every candidate (no early return, so the running time
+/// does not depend on which candidate matches).
+fn authenticate<'a>(provided: &str, principals: &'a [Principal]) -> Option<&'a Principal> {
+    let mut match_idx = None;
+    for (i, p) in principals.iter().enumerate() {
+        if constant_time_eq(provided.as_bytes(), p.token.as_bytes()) {
+            match_idx = Some(i);
+        }
+    }
+    match_idx.map(|i| &principals[i])
+}
+
+/// Whether `role` may call `method`: cumulative tiers. The stream and
+/// the two feeds are open to every role, so they take no role check.
+fn role_allows(role: RemoteRole, method: &str) -> bool {
+    match role {
+        RemoteRole::Viewer => matches!(
+            method,
+            "ping"
+                | "list_projects"
+                | "project_status"
+                | "code_graph"
+                | "get_config"
+                | "list_tickets"
+                | "get_ticket"
+                | "list_plugins"
+                | "pm_brief"
+                | "land.status"
+                | "probe_hardware"
+                | "probe_network"
+                | "wizard_check"
+        ),
+        RemoteRole::Agent => {
+            role_allows(RemoteRole::Viewer, method)
+                || matches!(method, "claim" | "heartbeat" | "finish" | "emit")
+        }
+        RemoteRole::Operator => {
+            role_allows(RemoteRole::Agent, method)
+                || matches!(
+                    method,
+                    "open_ticket" | "pm_decide" | "gate_resolve" | "land.submit"
+                )
+        }
+        RemoteRole::SuperAdmin => {
+            role_allows(RemoteRole::Operator, method)
+                || matches!(
+                    method,
+                    "add_project"
+                        | "remove_project"
+                        | "use_project"
+                        | "set_config"
+                        | "add_plugin"
+                        | "set_plugin_enabled"
+                        | "onboard_repo"
+                )
+        }
+    }
+}
+
+/// Whether `principal` may touch `project`: `None` has no project to
+/// scope; an empty scope allows any project (including `*`); a
+/// non-empty scope allows only the listed projects and always refuses
+/// `*`.
+fn scope_allows(principal: &Principal, project: Option<&str>) -> bool {
+    match project {
+        None => true,
+        Some("*") => principal.projects.is_empty(),
+        Some(name) => principal.projects.is_empty() || principal.projects.iter().any(|p| p == name),
+    }
+}
+
+/// Whether `method` resolves a project from the registry when
+/// `params.project` is omitted (the selected one): the methods whose
+/// dispatch takes an optional `project` parameter.
+fn method_resolves_project(method: &str) -> bool {
+    matches!(
+        method,
+        "project_status"
+            | "code_graph"
+            | "get_config"
+            | "set_config"
+            | "list_tickets"
+            | "get_ticket"
+            | "open_ticket"
+            | "add_plugin"
+            | "list_plugins"
+            | "set_plugin_enabled"
+            | "pm_brief"
+            | "pm_decide"
+            | "gate_resolve"
+            | "wizard_check"
+            | "land.submit"
+            | "land.status"
+    )
+}
+
+/// The effective targets of one request for the scope check: the
+/// explicit project when given (a call's `params.project`, the
+/// stream's `?project=`, possibly `*`), else what the request resolves
+/// to — the selected project for a call that resolves one and for the
+/// feeds, the selected project or every registered project for a
+/// stream with no `?project=`. Empty when the request resolves no
+/// project at all.
+fn effective_targets(
+    registry: &Path,
+    is_call: bool,
+    is_stream: bool,
+    is_feed: bool,
+    method: &str,
+    explicit: Option<&str>,
+) -> Vec<String> {
+    if let Some(p) = explicit {
+        return vec![p.to_owned()];
+    }
+    if !is_stream && !is_feed && !(is_call && method_resolves_project(method)) {
+        return Vec::new();
+    }
+    let reg = crate::projects::load(registry).unwrap_or_default();
+    if is_stream {
+        // No `?project=`: the selected project, or every registered
+        // one when nothing is selected.
+        return match reg.selected {
+            Some(name) => vec![name],
+            None => reg.projects.iter().map(|p| p.name.clone()).collect(),
+        };
+    }
+    // A call that resolves a project, or a feed: the selected project,
+    // or nothing when none is selected (the feed answers an empty
+    // feed, the call "no project selected", as before).
+    reg.selected.into_iter().collect()
+}
+
+/// The `list_projects` answer of a scoped principal: only the projects
+/// in its scope are listed, `counts.total` counts them, and `selected`
+/// is cleared when it names a project outside the scope, so the answer
+/// reveals nothing about the projects the principal cannot see.
+fn list_projects_scoped(body: Value, scope: &[String]) -> Value {
+    let Some(projects) = body.get("projects").and_then(Value::as_array) else {
+        return body;
+    };
+    let in_scope = |p: &Value| {
+        p.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| scope.iter().any(|s| s == n))
+    };
+    let kept: Vec<Value> = projects.iter().filter(|p| in_scope(p)).cloned().collect();
+    let total = kept.len();
+    let mut out = body;
+    out["projects"] = Value::Array(kept);
+    out["counts"]["total"] = json!(total);
+    if out
+        .get("selected")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !scope.iter().any(|x| x == s))
+    {
+        out["selected"] = Value::Null;
+    }
+    out
+}
+
+/// The one clock: whole seconds since the Unix epoch (docs/RULES.md §1:
+/// never `Instant::now` or `Duration::from_`).
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Auth failures within the window, per client IP.
+const RATE_LIMIT_MAX_FAILURES: u32 = 5;
+const RATE_LIMIT_WINDOW_SECS: u64 = 60;
+
+/// Per-client-IP auth-failure rate limiting: after
+/// `RATE_LIMIT_MAX_FAILURES` failures within the window the server
+/// answers 429 instead of 401. Per server instance, never a
+/// process-wide static, so parallel servers and tests never interfere.
+struct RateLimiter {
+    failures: Mutex<HashMap<String, Vec<u64>>>,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `ip` is over its failure budget in the current window.
+    fn is_limited(&self, ip: &str) -> bool {
+        let mut map = self.failures.lock().unwrap();
+        let failures = map.entry(ip.to_owned()).or_default();
+        let cutoff = now_secs().saturating_sub(RATE_LIMIT_WINDOW_SECS);
+        failures.retain(|t| *t >= cutoff);
+        failures.len() as u32 >= RATE_LIMIT_MAX_FAILURES
+    }
+
+    /// Record one auth failure for `ip` in the current window.
+    fn record_failure(&self, ip: &str) {
+        let mut map = self.failures.lock().unwrap();
+        let failures = map.entry(ip.to_owned()).or_default();
+        let cutoff = now_secs().saturating_sub(RATE_LIMIT_WINDOW_SECS);
+        failures.retain(|t| *t >= cutoff);
+        failures.push(now_secs());
+    }
+}
+
+/// Whether `method` changes state: the operator and super-admin tiers
+/// plus the worker actions.
+fn is_mutating(method: &str) -> bool {
+    matches!(
+        method,
+        "open_ticket"
+            | "pm_decide"
+            | "gate_resolve"
+            | "land.submit"
+            | "add_project"
+            | "remove_project"
+            | "use_project"
+            | "set_config"
+            | "add_plugin"
+            | "set_plugin_enabled"
+            | "onboard_repo"
+            | "claim"
+            | "heartbeat"
+            | "finish"
+            | "emit"
+    )
+}
+
+/// The wire name of a role (the `super-admin` tier is named exactly
+/// `super-admin`).
+fn role_str(role: RemoteRole) -> &'static str {
+    match role {
+        RemoteRole::Viewer => "viewer",
+        RemoteRole::Agent => "agent",
+        RemoteRole::Operator => "operator",
+        RemoteRole::SuperAdmin => "super-admin",
+    }
+}
+
+/// The audit log, beside the registry: the registry's parent directory
+/// (when non-empty) joined with `remote-audit.jsonl`, else
+/// `remote-audit.jsonl`.
+fn audit_log_path(registry: &Path) -> PathBuf {
+    match registry.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("remote-audit.jsonl"),
+        _ => PathBuf::from("remote-audit.jsonl"),
+    }
+}
+
+/// The named project's resolved config, when it is registered and loads.
+fn project_config(registry: &Path, project: &str) -> Option<crate::config::Config> {
+    let reg = crate::projects::load(registry).ok()?;
+    let p = reg.projects.iter().find(|p| p.name == project)?;
+    crate::config::Config::load_resolved(&p.config).ok()
+}
+
+/// Append one audit entry (scrubbed of the project's secret values) to
+/// the audit log. The entry carries only the ip, principal name, role,
+/// method, project, ts and kind, never a token. A write failure is
+/// ignored: the audit never breaks the request.
+fn audit(registry: &Path, project: Option<&str>, entry: &Value) {
+    let cfg = match project {
+        Some(name) => project_config(registry, name).unwrap_or_else(placeholder_feed_config),
+        None => placeholder_feed_config(),
+    };
+    let line = crate::worker::scrub_secrets(&cfg, &entry.to_string());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(audit_log_path(registry))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Fail-closed bind check (GH-147): refuse a non-loopback bind when auth
+/// is not configured; `Ok` otherwise.
+pub fn check_bind(addr: &str, auth_configured: bool) -> Result<(), String> {
+    if !auth_configured && !addr_is_loopback(addr) {
+        return Err(format!(
+            "refusing to bind {addr}: it is not loopback and no auth is configured"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `addr` (a `host` or `host:port`, IPv6 bracketed) is loopback:
+/// `localhost` is; a non-IP hostname is not (the safe default).
+fn addr_is_loopback(addr: &str) -> bool {
+    let host = match addr.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => addr,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 /// The maximum number of concurrent SSE stream clients per server
@@ -196,6 +561,7 @@ pub fn serve_http_with_broadcaster(
     broadcaster: Arc<EventBroadcaster>,
 ) {
     let clients = Arc::new(AtomicUsize::new(0));
+    let rate_limiter = Arc::new(RateLimiter::new());
     for stream in listener.incoming().flatten() {
         // A stalled client must not hold its handler thread forever: a
         // read that times out is an I/O error, the thread ends and drops
@@ -207,8 +573,16 @@ pub fn serve_http_with_broadcaster(
         let token = token.clone();
         let broadcaster = broadcaster.clone();
         let clients = clients.clone();
+        let rate_limiter = rate_limiter.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection_with(stream, &registry, &token, &broadcaster, &clients);
+            let _ = handle_connection_with(
+                stream,
+                &registry,
+                &token,
+                &broadcaster,
+                &clients,
+                &rate_limiter,
+            );
         });
     }
 }
@@ -232,17 +606,26 @@ pub fn serve_http(listener: TcpListener, registry: PathBuf, token: String, read_
 pub fn handle_connection(stream: TcpStream, registry: &Path, token: &str) -> std::io::Result<u16> {
     let broadcaster = EventBroadcaster::new();
     let clients = Arc::new(AtomicUsize::new(0));
-    handle_connection_with(stream, registry, token, &broadcaster, &clients)
+    let rate_limiter = Arc::new(RateLimiter::new());
+    handle_connection_with(
+        stream,
+        registry,
+        token,
+        &broadcaster,
+        &clients,
+        &rate_limiter,
+    )
 }
 
-/// The one connection pipeline with the server's broadcaster and client
-/// counter.
+/// The one connection pipeline with the server's broadcaster, client
+/// counter and rate limiter.
 fn handle_connection_with(
     stream: TcpStream,
     registry: &Path,
     token: &str,
     broadcaster: &EventBroadcaster,
     clients: &Arc<AtomicUsize>,
+    rate_limiter: &Arc<RateLimiter>,
 ) -> std::io::Result<u16> {
     let mut conn = BufReader::new(stream);
     let outcome = match read_request(&mut conn) {
@@ -253,7 +636,15 @@ fn handle_connection_with(
         Err(RequestError::TooLarge) => {
             Outcome::Response(json_response(413, &json!({ "error": "payload too large" })))
         }
-        Ok(req) => handle_request(&req, registry, token, broadcaster, clients, conn.get_mut()),
+        Ok(req) => handle_request(
+            &req,
+            registry,
+            token,
+            broadcaster,
+            clients,
+            rate_limiter,
+            conn.get_mut(),
+        ),
     };
     let status = outcome.status();
     if let Outcome::Response(response) = &outcome {
@@ -417,28 +808,171 @@ fn json_response(status: u16, body: &Value) -> Response {
     }
 }
 
-/// The one per-request pipeline: the bearer check, the method and path
-/// checks, the JSON body, and the dispatch. The order is fixed: an
-/// unauthenticated request is answered 401 before the path is consulted,
-/// so an unknown path cannot be probed without the token.
+/// The one per-request pipeline: the principal authentication (401/429),
+/// the role and scope checks (403), the JSON body, and the dispatch.
+/// The order is fixed: an unauthenticated request is answered 401 before
+/// the path is consulted, so an unknown path cannot be probed without a
+/// token.
 fn handle_request(
     req: &Request,
     registry: &Path,
     token: &str,
     broadcaster: &EventBroadcaster,
     clients: &Arc<AtomicUsize>,
+    rate_limiter: &RateLimiter,
     stream: &mut TcpStream,
 ) -> Outcome {
+    let ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     let provided = req
         .header("authorization")
         .strip_prefix("Bearer ")
         .unwrap_or("");
-    // An empty server token refuses every request: a misconfigured
+    // A missing or unknown token: a uniform 401 (no `Server:` header —
+    // `write_response` sends none), or a 429 after repeated failures
+    // from one client IP within the window. With an empty legacy token
+    // and no principals every request is refused: a misconfigured
     // daemon must not open an unauthenticated control API.
-    if token.is_empty() || !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+    let principals = load_principals(registry, token);
+    let Some(principal) = authenticate(provided, &principals) else {
+        if rate_limiter.is_limited(&ip) {
+            audit(
+                registry,
+                None,
+                &json!({
+                    "kind": "auth_failure",
+                    "ip": ip,
+                    "rate_limited": true,
+                    "ts": now_secs(),
+                }),
+            );
+            return Outcome::Response(json_response(429, &json!({ "error": "too many requests" })));
+        }
+        rate_limiter.record_failure(&ip);
+        audit(
+            registry,
+            None,
+            &json!({
+                "kind": "auth_failure",
+                "ip": ip,
+                "ts": now_secs(),
+            }),
+        );
         return Outcome::Response(json_response(401, &json!({ "error": "unauthorized" })));
-    }
+    };
     let path = req.target.split('?').next().unwrap_or("");
+    let is_call = path == "/api/v1/call" && req.method == "POST";
+    let is_stream = path == "/api/v1/events/stream" && req.method == "GET";
+    let is_feed =
+        matches!(path, "/api/v1/feed.atom" | "/api/v1/notifications") && req.method == "GET";
+    // A call: parse the body and extract the method first, so bad json
+    // and a missing method are answered 400 before the role and scope
+    // checks run.
+    let (parsed, method) = if is_call {
+        let parsed: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                return Outcome::Response(json_response(
+                    400,
+                    &json!({ "error": format!("bad json: {e}") }),
+                ))
+            }
+        };
+        let method = match parsed.get("method").and_then(Value::as_str) {
+            Some(m) => m.to_owned(),
+            None => {
+                return Outcome::Response(json_response(400, &json!({ "error": "missing method" })))
+            }
+        };
+        (parsed, method)
+    } else {
+        (Value::Null, String::new())
+    };
+    // The project the request targets: `params.project` of a call,
+    // `?project=` of the stream (possibly `*`), none for the feeds.
+    let target_project: Option<String> = if is_call {
+        parsed
+            .get("params")
+            .and_then(|p| p.get("project"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else if is_stream {
+        query_param(req, "project")
+    } else {
+        None
+    };
+    // The role check applies to a call for a known method only: the
+    // tiers are cumulative and super-admin is the top tier, so the
+    // known methods are exactly the ones `dispatch_method` handles. An
+    // unknown method skips both checks and falls through to the
+    // dispatch's 404.
+    let known_method = is_call && role_allows(RemoteRole::SuperAdmin, &method);
+    if known_method && !role_allows(principal.role, &method) {
+        audit(
+            registry,
+            target_project.as_deref(),
+            &json!({
+                "kind": "denied",
+                "reason": "role",
+                "ip": ip,
+                "principal": principal.name,
+                "role": role_str(principal.role),
+                "method": method,
+                "project": target_project,
+                "ts": now_secs(),
+            }),
+        );
+        return Outcome::Response(json_response(403, &json!({ "error": "forbidden" })));
+    }
+    // The scope check applies to the stream, the feeds and to a call
+    // for a known method: a scoped principal is refused before the
+    // project's existence is resolved, so the body never reveals
+    // whether it exists. When the project is omitted, the effective
+    // targets are what the request resolves to — the selected project
+    // for a call that resolves one and for the feeds, the selected
+    // project (or every registered one) for the stream — and any of
+    // them outside the scope is refused.
+    let targets = if is_stream || is_feed || known_method {
+        effective_targets(
+            registry,
+            is_call,
+            is_stream,
+            is_feed,
+            &method,
+            target_project.as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
+    if targets
+        .iter()
+        .any(|t| !scope_allows(principal, Some(t.as_str())))
+    {
+        let audit_project = target_project.clone().or_else(|| targets.first().cloned());
+        audit(
+            registry,
+            audit_project.as_deref(),
+            &json!({
+                "kind": "denied",
+                "reason": "scope",
+                "ip": ip,
+                "principal": principal.name,
+                "role": role_str(principal.role),
+                "method": if is_stream {
+                    "events/stream"
+                } else if is_feed {
+                    path
+                } else {
+                    method.as_str()
+                },
+                "project": audit_project,
+                "ts": now_secs(),
+            }),
+        );
+        return Outcome::Response(json_response(403, &json!({ "error": "forbidden" })));
+    }
     match path {
         // The two L16b QA feeds, behind the same bearer check: GET only.
         "/api/v1/feed.atom" | "/api/v1/notifications" if req.method == "GET" => {
@@ -458,34 +992,40 @@ fn handle_request(
             &json!({ "error": "method not allowed" }),
         )),
         "/api/v1/call" if req.method == "POST" => {
-            let parsed: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    return Outcome::Response(json_response(
-                        400,
-                        &json!({ "error": format!("bad json: {e}") }),
-                    ))
-                }
-            };
-            let method = match parsed.get("method").and_then(Value::as_str) {
-                Some(m) => m,
-                None => {
-                    return Outcome::Response(json_response(
-                        400,
-                        &json!({ "error": "missing method" }),
-                    ))
-                }
-            };
             let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_method(registry, method, &params) {
-                Ok(v) => Outcome::Response(json_response(200, &v)),
-                Err(DispatchError::NotFound(m)) => {
-                    Outcome::Response(json_response(404, &json!({ "error": m })))
-                }
-                Err(DispatchError::BadRequest(m)) => {
-                    Outcome::Response(json_response(400, &json!({ "error": m })))
-                }
+            let (status, body, ok): (u16, Value, bool) =
+                match dispatch_method(registry, &method, &params) {
+                    Ok(v) => (200, v, true),
+                    Err(DispatchError::NotFound(m)) => (404, json!({ "error": m }), false),
+                    Err(DispatchError::BadRequest(m)) => (400, json!({ "error": m }), false),
+                };
+            // A scoped principal sees only its own projects: the
+            // `list_projects` result is filtered to the scope rather
+            // than refused, so it reveals nothing about the projects
+            // the principal cannot see.
+            let body =
+                if status == 200 && method == "list_projects" && !principal.projects.is_empty() {
+                    list_projects_scoped(body, &principal.projects)
+                } else {
+                    body
+                };
+            if is_mutating(&method) {
+                audit(
+                    registry,
+                    target_project.as_deref(),
+                    &json!({
+                        "kind": "mutating_call",
+                        "ip": ip,
+                        "principal": principal.name,
+                        "role": role_str(principal.role),
+                        "method": method,
+                        "project": target_project,
+                        "ok": ok,
+                        "ts": now_secs(),
+                    }),
+                );
             }
+            Outcome::Response(json_response(status, &body))
         }
         "/api/v1/call" => Outcome::Response(json_response(
             405,
@@ -949,7 +1489,9 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",

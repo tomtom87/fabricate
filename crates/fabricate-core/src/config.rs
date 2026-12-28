@@ -33,6 +33,10 @@ pub enum ConfigError {
     Qa(String),
     #[error("{0}")]
     Plugin(String),
+    #[error("remote principal `{0}` must have a `name` or an `id`")]
+    RemotePrincipalNoIdentity(String),
+    #[error("remote principal `{0}` must have a `token` or a `token_env`")]
+    RemotePrincipalNoToken(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -93,6 +97,66 @@ pub struct Config {
     pub webhook: WebhookConfig,
     #[serde(default)]
     pub backlog: BacklogConfig,
+    #[serde(default)]
+    pub remote: RemoteConfig,
+}
+
+/// A remote principal's role (GH-147): cumulative tiers, the top named
+/// `super-admin` (never any other name). An unknown role is a serde
+/// parse error, i.e. a config error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteRole {
+    Viewer,
+    Agent,
+    Operator,
+    SuperAdmin,
+}
+
+/// One `[[remote.principals]]` entry: who it is (a `name` or an `id`),
+/// how it authenticates (an inline `token` or a `token_env` naming an
+/// env var), its role, and an optional per-project scope (absent means
+/// every project).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemotePrincipal {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    pub role: RemoteRole,
+    #[serde(default)]
+    pub projects: Vec<String>,
+}
+
+/// The optional `[remote]` section: the principals the remote API
+/// authenticates beside the legacy single token, plus the server knobs
+/// of the documented table (docs/plans/v0.3-land-and-qa.md): stored,
+/// not enforced yet.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteConfig {
+    #[serde(default)]
+    pub principals: Vec<RemotePrincipal>,
+    /// The bind address the control API listens on.
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Whether the SSE stream endpoint is enabled.
+    #[serde(default)]
+    pub sse_enabled: Option<bool>,
+    /// The maximum number of concurrent SSE stream clients.
+    #[serde(default)]
+    pub max_stream_clients: Option<u64>,
+    /// Whether the health endpoint is enabled.
+    #[serde(default)]
+    pub healthz_enabled: Option<bool>,
+    /// Whether the metrics endpoint is enabled.
+    #[serde(default)]
+    pub metrics_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -530,6 +594,19 @@ impl Config {
         }
         crate::plugins::validate_plugins(&self.plugins).map_err(ConfigError::Plugin)?;
         crate::qa::validate_config(self).map_err(ConfigError::Qa)?;
+        for (i, p) in self.remote.principals.iter().enumerate() {
+            let label = p
+                .name
+                .clone()
+                .or_else(|| p.id.clone())
+                .unwrap_or_else(|| format!("#{i}"));
+            if p.name.is_none() && p.id.is_none() {
+                return Err(ConfigError::RemotePrincipalNoIdentity(label));
+            }
+            if p.token.is_none() && p.token_env.is_none() {
+                return Err(ConfigError::RemotePrincipalNoToken(label));
+            }
+        }
         Ok(())
     }
 }
