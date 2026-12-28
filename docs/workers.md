@@ -119,9 +119,18 @@ language, Rust gets `fmt` (`cargo fmt --all --check`, only with a
 `[lints` in `Cargo.toml`), then `test` with the detected test command;
 Go, Node and Python get `test` with the detected test command, plus
 `lint` when a lint command was detected; anything else (including a
-Makefile-only repo) gets none. Each proposed check carries only `name`
-and `command` (`results` and `format` unset), and the function is pure:
-it reads the repo and writes nothing.
+Makefile-only repo) gets none. A repo root holding `eas.json` plus an
+Expo app config (`app.json` or any `app.config.*`) is Expo/EAS:
+`propose_checks` appends `expo-doctor` (`npx expo-doctor`, `path` /
+`results` / `format` unset) after the existing Node proposals.
+`qa::propose_targets(root, cfg)` proposes `[[qa.targets]]` the same
+way: when `cfg.qa.targets` is non-empty it returns those targets
+unchanged (same order); otherwise, an Expo/EAS repo root gets one
+`eas-mobile` target (`platform = "ios,android"`, `adapter = Eas`, no
+distro, no remote, no tags) and anything else gets none. Each proposed
+check carries only `name` and `command` (`path`, `results` and `format`
+unset), and both functions are pure: they read the repo, write nothing,
+and use no timers.
 
 **Drop-in config (L13a).** `qa::init_config(root)` builds the minimal
 drop-in `fabricate.toml` for the repo at `root`: the `[factory]`

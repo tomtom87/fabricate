@@ -1522,8 +1522,9 @@ fn check_names(section: &str, names: &[&String]) -> Result<(), String> {
 }
 
 // ----------------------------------------------------------------------
-// CI auto-detect (specs/qa-ci-auto-detect.md, GH-93): propose
-// `[[qa.checks]]` from readiness detection, never overwriting the
+// CI auto-detect (specs/qa-ci-auto-detect.md, GH-93; the Expo/EAS
+// proposal specs/qa-expo-eas.md, GH-133): propose `[[qa.checks]]` and
+// `[[qa.targets]]` from readiness detection, never overwriting the
 // operator's config.
 
 /// A proposed check at the repo root: only `name` and `command`; `path`,
@@ -1600,16 +1601,19 @@ fn checks_for_language(
 /// with the clippy marker), then `test` with the detected test command;
 /// Go, Node and Python — `test` with the detected test command, plus
 /// `lint` when a lint command was detected; anything else (including a
-/// Makefile-only repo) — none. Each proposed check carries only `name`
-/// and `command` (`results` and `format` are `None`), the names are
-/// unique, and the function is pure: it reads the repo and writes
-/// nothing.
+/// Makefile-only repo) — none. After those, a repo root holding
+/// `eas.json` plus an Expo app config (`app.json` or any `app.config.*`)
+/// — Expo/EAS — gets `expo-doctor` (`npx expo-doctor`) appended
+/// (specs/qa-expo-eas.md, GH-133). Each proposed check carries only
+/// `name` and `command` (`path`, `results` and `format` are `None`),
+/// the names are unique, and the function is pure: it reads the repo
+/// and writes nothing.
 pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> {
     if !cfg.qa.checks.is_empty() {
         return cfg.qa.checks.clone();
     }
     let det = crate::readiness::detect(root, &cfg.readiness);
-    match det.language.as_deref() {
+    let mut out = match det.language.as_deref() {
         Some(language) => checks_for_language(
             language,
             root,
@@ -1617,6 +1621,37 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
             det.commands.lint.as_ref(),
         ),
         None => Vec::new(),
+    };
+    if crate::readiness::is_expo_eas(root) {
+        out.push(proposed("expo-doctor", argv(&["npx", "expo-doctor"])));
+    }
+    out
+}
+
+/// Propose `[[qa.targets]]` for the repo at `root`. The operator's
+/// config is never overwritten: when `cfg.qa.targets` is non-empty,
+/// those targets are returned unchanged (a clone, same order).
+/// Otherwise, a repo root holding `eas.json` plus an Expo app config
+/// (`app.json` or any `app.config.*`) — Expo/EAS — gets exactly one
+/// `eas-mobile` target (`platform = "ios,android"`, `adapter = Eas`,
+/// no distro, no remote, no tags); anything else gets none
+/// (specs/qa-expo-eas.md, GH-133). The function is pure: it reads the
+/// repo and writes nothing.
+pub fn propose_targets(root: &Path, cfg: &crate::config::Config) -> Vec<QaTarget> {
+    if !cfg.qa.targets.is_empty() {
+        return cfg.qa.targets.clone();
+    }
+    if crate::readiness::is_expo_eas(root) {
+        vec![QaTarget {
+            name: "eas-mobile".to_owned(),
+            platform: Some("ios,android".to_owned()),
+            distro: None,
+            adapter: QaTargetAdapter::Eas,
+            remote: None,
+            tags: Vec::new(),
+        }]
+    } else {
+        Vec::new()
     }
 }
 

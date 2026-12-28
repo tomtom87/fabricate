@@ -169,6 +169,26 @@ pub fn is_cargo_workspace(dir: &Path) -> bool {
     read(dir, "Cargo.toml").contains("[workspace]")
 }
 
+/// Whether `dir` is an Expo/EAS project (specs/qa-expo-eas.md, GH-133):
+/// it holds `eas.json` together with an Expo app config — `app.json`,
+/// or any file directly in `dir` whose name starts with `app.config.`
+/// (for example `app.config.js`). Pure: it reads the directory and
+/// writes nothing. The onboarding scan's `expo` stack stays `eas.json`
+/// alone (specs/repo-onboarding-scan.md).
+pub fn is_expo_eas(dir: &Path) -> bool {
+    if !has(dir, "eas.json") {
+        return false;
+    }
+    if has(dir, "app.json") {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.filter_map(Result::ok)
+        .any(|e| e.path().is_file() && e.file_name().to_string_lossy().starts_with("app.config."))
+}
+
 fn defaults(lang: &str, root: &Path) -> (String, Commands) {
     let mut cmds = Commands::default();
     let tool = match lang {

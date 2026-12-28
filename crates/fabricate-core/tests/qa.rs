@@ -9,8 +9,8 @@ use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{
     format_atom_feed, format_cloudevents_feed, format_email_summary, init_config, probe_onboarding,
-    propose_checks, propose_onboarding, run_started, schedule_qa, submit, QaConfigMode, QaMode,
-    QaRecord, QaRequest, QaResultFormat, QaState,
+    propose_checks, propose_onboarding, propose_targets, run_started, schedule_qa, submit,
+    QaConfigMode, QaMode, QaRecord, QaRequest, QaResultFormat, QaState, QaTargetAdapter,
 };
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
@@ -513,6 +513,293 @@ command = ["make", "check-b"]
             check.name
         );
     }
+}
+
+/// CI auto-detect (specs/qa-expo-eas.md, GH-133): a repo root holding
+/// `eas.json` plus an Expo app config (`app.json`) is Expo/EAS —
+/// `propose_checks` returns the Node proposals first and then appends
+/// `expo-doctor` (`npx expo-doctor`, `path`/`results`/`format` unset),
+/// and `propose_targets` offers exactly one `eas-mobile` target
+/// (`platform = "ios,android"`, `adapter = Eas`, `distro`/`remote`
+/// unset, no tags). Both functions read the fixture and write nothing.
+#[test]
+fn expo_eas_fixture_proposes_expo_doctor_and_eas_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // An Expo/EAS fixture: a Node project with a real `test` script,
+    // the `eas.json` and the Expo app config `app.json`.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("eas.json"),
+        r#"{"cli": {"version": ">= 0.50.0"}, "build": {}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"expo": {"name": "fixture", "slug": "fixture"}}"#,
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-expo-eas"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+    assert!(
+        cfg.qa.targets.is_empty(),
+        "the fixture config has no [[qa.targets]]"
+    );
+
+    // The fixture before the proposals: both functions must write
+    // nothing.
+    let before = snapshot_tree(root);
+
+    let checks = propose_checks(root, &cfg);
+    let targets = propose_targets(root, &cfg);
+
+    // The fixture is read, never written.
+    assert_eq!(
+        snapshot_tree(root),
+        before,
+        "the Expo/EAS proposals wrote to the fixture"
+    );
+
+    // The Node `test` proposal comes first, then `expo-doctor`.
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["test", "expo-doctor"]);
+    assert_eq!(checks[0].command, vec!["npm", "test"]);
+    assert_eq!(checks[1].command, vec!["npx", "expo-doctor"]);
+    for check in &checks {
+        assert!(check.path.is_none(), "`{}` carries a path", check.name);
+        assert!(
+            check.results.is_none(),
+            "`{}` carries a result file",
+            check.name
+        );
+        assert!(
+            check.format.is_none(),
+            "`{}` carries a result format",
+            check.name
+        );
+    }
+
+    // Exactly one target: `eas-mobile` on `ios,android` with the Eas
+    // adapter, no distro, no remote and no tags.
+    assert_eq!(
+        targets.len(),
+        1,
+        "expected exactly one proposed target, got {targets:?}"
+    );
+    let target = &targets[0];
+    assert_eq!(target.name, "eas-mobile");
+    assert_eq!(target.platform.as_deref(), Some("ios,android"));
+    assert_eq!(target.adapter, QaTargetAdapter::Eas);
+    assert!(
+        target.distro.is_none(),
+        "`eas-mobile` carries a distro: {:?}",
+        target.distro
+    );
+    assert!(
+        target.remote.is_none(),
+        "`eas-mobile` carries a remote: {:?}",
+        target.remote
+    );
+    assert!(
+        target.tags.is_empty(),
+        "`eas-mobile` carries tags: {:?}",
+        target.tags
+    );
+}
+
+/// CI auto-detect (specs/qa-expo-eas.md, GH-133): the same Expo/EAS
+/// fixture but with the app config as `app.config.js` instead of
+/// `app.json` is still Expo/EAS — `propose_checks` still appends
+/// `expo-doctor` after the Node proposals and `propose_targets` still
+/// offers the single `eas-mobile` target.
+#[test]
+fn app_config_js_variant_is_expo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // An Expo/EAS fixture with the app config as `app.config.js`.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("eas.json"),
+        r#"{"cli": {"version": ">= 0.50.0"}, "build": {}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app.config.js"), "module.exports = {};\n").unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-expo-eas"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+    assert!(
+        cfg.qa.targets.is_empty(),
+        "the fixture config has no [[qa.targets]]"
+    );
+
+    let checks = propose_checks(root, &cfg);
+    let targets = propose_targets(root, &cfg);
+
+    // The Node `test` proposal comes first, then `expo-doctor`.
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["test", "expo-doctor"]);
+    assert_eq!(checks[0].command, vec!["npm", "test"]);
+    assert_eq!(checks[1].command, vec!["npx", "expo-doctor"]);
+
+    // The single `eas-mobile` target with the Eas adapter.
+    assert_eq!(targets.len(), 1, "expected one target, got {targets:?}");
+    assert_eq!(targets[0].name, "eas-mobile");
+    assert_eq!(targets[0].platform.as_deref(), Some("ios,android"));
+    assert_eq!(targets[0].adapter, QaTargetAdapter::Eas);
+}
+
+/// CI auto-detect (specs/qa-expo-eas.md, GH-133): a Node repo with an
+/// `app.json` but no `eas.json` is not Expo/EAS — `propose_checks`
+/// returns only the Node proposals (no `expo-doctor`) and
+/// `propose_targets` returns no targets.
+#[test]
+fn app_json_without_eas_json_is_not_expo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A Node fixture with an `app.json` but no `eas.json`.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"expo": {"name": "fixture", "slug": "fixture"}}"#,
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-expo-eas"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+    assert!(
+        cfg.qa.targets.is_empty(),
+        "the fixture config has no [[qa.targets]]"
+    );
+
+    let checks = propose_checks(root, &cfg);
+    let targets = propose_targets(root, &cfg);
+
+    // Only the Node `test` proposal, no `expo-doctor`.
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["test"]);
+    assert_eq!(checks[0].command, vec!["npm", "test"]);
+
+    // No targets.
+    assert!(targets.is_empty(), "expected no targets, got {targets:?}");
+}
+
+/// CI auto-detect (specs/qa-expo-eas.md, GH-133): an Expo/EAS repo with
+/// a config whose `[[qa.checks]]` and `[[qa.targets]]` are both
+/// non-empty — `propose_checks` returns the configured checks unchanged
+/// (same names, commands, order) and `propose_targets` returns the
+/// configured targets unchanged, even though the repo would otherwise
+/// propose `expo-doctor` and `eas-mobile`.
+#[test]
+fn configured_checks_and_targets_are_kept_for_expo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The Expo/EAS fixture.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "fixture", "version": "0.1.0", "scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("eas.json"),
+        r#"{"cli": {"version": ">= 0.50.0"}, "build": {}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.json"),
+        r#"{"expo": {"name": "fixture", "slug": "fixture"}}"#,
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-expo-eas"
+state_root = "{root}/state"
+
+[[qa.checks]]
+name = "custom-check"
+command = ["make", "custom-check"]
+
+[[qa.targets]]
+name = "custom-target"
+platform = "linux"
+adapter = "local"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        !cfg.qa.checks.is_empty(),
+        "the fixture config has [[qa.checks]]"
+    );
+    assert!(
+        !cfg.qa.targets.is_empty(),
+        "the fixture config has [[qa.targets]]"
+    );
+
+    let checks = propose_checks(root, &cfg);
+    let targets = propose_targets(root, &cfg);
+
+    // The configured checks, unchanged.
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["custom-check"]);
+    assert_eq!(checks[0].command, vec!["make", "custom-check"]);
+
+    // The configured targets, unchanged.
+    assert_eq!(targets.len(), 1, "expected one target, got {targets:?}");
+    assert_eq!(targets[0].name, "custom-target");
+    assert_eq!(targets[0].platform.as_deref(), Some("linux"));
+    assert_eq!(targets[0].adapter, QaTargetAdapter::Local);
 }
 
 /// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a
