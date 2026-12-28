@@ -88,6 +88,63 @@ pub fn serve<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// The multiplexed [`handle_line`]: no factory config of its own, every
+/// registered project served from the `FABRICATE_PROJECTS` registry,
+/// re-read on every call. Same framing and never-panics guarantee as
+/// [`handle_line`]; the status closure is applied to the resolved
+/// project's config.
+pub fn handle_line_all_projects(status: StatusFn, line: &str) -> Option<String> {
+    let msg: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(error_response(
+                Value::Null,
+                -32700,
+                "Parse error".to_owned(),
+            ))
+        }
+    };
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = match msg.get("method").and_then(|m| m.as_str()) {
+        Some(m) => m,
+        None => return Some(error_response(id, -32600, "Invalid Request".to_owned())),
+    };
+    // A message with no "id" member is a notification: never answered,
+    // whatever its method.
+    msg.get("id")?;
+    let params = msg.get("params");
+    Some(match method {
+        "initialize" => result_response(id, initialize_result(params)),
+        "ping" => result_response(id, json!({})),
+        "tools/list" => result_response(id, json!({ "tools": tools_list_all_projects() })),
+        "tools/call" => call_response_all_projects(status, id, params),
+        "resources/list" => result_response(id, resources_list()),
+        "resources/templates/list" => result_response(id, resource_templates_list()),
+        "resources/read" => resources_read_response_all_projects(status, id, params),
+        other => error_response(id, -32601, format!("Method not found: {other}")),
+    })
+}
+
+/// The multiplexed [`serve`]: serve lines of JSON-RPC until EOF, the way
+/// [`serve`] does, but answering from every registered project.
+pub fn serve_all_projects<R: BufRead, W: Write>(
+    status: StatusFn,
+    input: R,
+    mut output: W,
+) -> io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle_line_all_projects(status, &line) {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
 /// The one tool table: `tools/list` renders it and `tools/call` dispatches
 /// it, so the names, schemas and handlers cannot drift apart.
 struct Tool {
@@ -98,6 +155,7 @@ struct Tool {
 
 /// One argument of a tool's input schema; the schema and the validation
 /// rules both come from it.
+#[derive(Clone, Copy)]
 struct Arg {
     name: &'static str,
     /// The JSON type: "string", "integer", "boolean", "object",
@@ -406,6 +464,20 @@ static TOOLS: &[Tool] = &[
     },
 ];
 
+/// The registry tools: registry-wide, they take no `project` argument and
+/// ignore routing in the multiplexed server.
+static REGISTRY_TOOLS: &[&str] = &[
+    "list_projects",
+    "add_project",
+    "remove_project",
+    "use_project",
+];
+
+/// Whether `name` is one of the registry tools.
+fn is_registry_tool(name: &str) -> bool {
+    REGISTRY_TOOLS.contains(&name)
+}
+
 /// One MCP resource: a fixed read of one tool. The one table drives both
 /// `resources/list` and `resources/read`, and the read goes through the
 /// same [`run_tool`] as `tools/call`, so there is no second
@@ -480,86 +552,126 @@ static RESOURCES: &[Resource] = &[
 ];
 
 impl Tool {
-    /// The JSON Schema for the arguments. An "any" argument has no type:
-    /// any JSON value is accepted. A "string_array" argument renders as
-    /// `{"type": "array", "items": {"type": "string"}}`.
+    /// The JSON Schema for the tool's own arguments.
     fn schema(&self) -> Value {
-        let mut props = Map::new();
-        for a in self.args {
-            let mut p = match a.ty {
-                "any" => json!({}),
-                "string_array" => json!({ "type": "array", "items": { "type": "string" } }),
-                other => json!({ "type": other }),
-            };
-            if let Some(min) = a.min {
-                p["minimum"] = json!(min);
-            }
-            if let Some(choices) = a.choices {
-                p["enum"] = json!(choices);
-            }
-            props.insert(a.name.to_owned(), p);
-        }
-        let mut s = json!({
-            "type": "object",
-            "properties": props,
-            "additionalProperties": false,
-        });
-        let required: Vec<&str> = self
-            .args
-            .iter()
-            .filter(|a| a.required)
-            .map(|a| a.name)
-            .collect();
-        if !required.is_empty() {
-            s["required"] = json!(required);
-        }
-        s
+        schema_for(self.args)
     }
 
-    /// Check `arguments` against the schema and fill in the defaults.
+    /// Check `arguments` against the tool's own schema and fill in the
+    /// defaults.
     fn validate(&self, args: &Value) -> Result<Value, String> {
-        let obj = args
-            .as_object()
-            .ok_or_else(|| "arguments must be an object".to_owned())?;
-        let mut out = Map::new();
-        for a in self.args {
-            match obj.get(a.name) {
-                Some(v) => {
-                    if !valid_value(v, a.ty, a.min) {
-                        return Err(if a.ty == "string_array" {
-                            format!("`{}` must be an array of strings", a.name)
-                        } else {
-                            format!("`{}` must be a {}", a.name, a.ty)
-                        });
-                    }
-                    if let Some(choices) = a.choices {
-                        if !v.as_str().is_some_and(|s| choices.contains(&s)) {
-                            return Err(format!(
-                                "`{}` must be one of {}",
-                                a.name,
-                                choices.join(", ")
-                            ));
-                        }
-                    }
-                    out.insert(a.name.to_owned(), v.clone());
-                }
-                None => {
-                    if a.required {
-                        return Err(format!("missing required argument `{}`", a.name));
-                    }
-                    if let Some(d) = a.default {
-                        out.insert(a.name.to_owned(), d.value());
-                    }
-                }
-            }
-        }
-        for k in obj.keys() {
-            if !self.args.iter().any(|a| a.name == *k) {
-                return Err(format!("unknown argument `{k}`"));
-            }
-        }
-        Ok(Value::Object(out))
+        validate_for(self.args, args)
     }
+
+    /// The multiplexed argument list: the tool's own arguments plus the
+    /// optional routing `project` argument, which every non-registry tool
+    /// gains (a tool that already declares `project` keeps its own).
+    fn effective_args_all_projects(&self) -> Vec<Arg> {
+        let mut args: Vec<Arg> = self.args.to_vec();
+        if !args.iter().any(|a| a.name == "project") {
+            args.push(Arg::str("project", false));
+        }
+        args
+    }
+
+    /// The `tools/list` input schema in the multiplexed server: every
+    /// non-registry tool advertises the optional `project` routing
+    /// argument; the registry tools keep their own schemas.
+    fn schema_all_projects(&self) -> Value {
+        if is_registry_tool(self.name) {
+            self.schema()
+        } else {
+            schema_for(&self.effective_args_all_projects())
+        }
+    }
+
+    /// `validate` in the multiplexed server: the registry tools validate
+    /// their own arguments (a `project` argument is an unknown argument);
+    /// every other tool also accepts the optional `project`.
+    fn validate_all_projects(&self, args: &Value) -> Result<Value, String> {
+        if is_registry_tool(self.name) {
+            self.validate(args)
+        } else {
+            validate_for(&self.effective_args_all_projects(), args)
+        }
+    }
+}
+
+/// The JSON Schema for an argument list. An "any" argument has no type:
+/// any JSON value is accepted. A "string_array" argument renders as
+/// `{"type": "array", "items": {"type": "string"}}`.
+fn schema_for(args: &[Arg]) -> Value {
+    let mut props = Map::new();
+    for a in args {
+        let mut p = match a.ty {
+            "any" => json!({}),
+            "string_array" => json!({ "type": "array", "items": { "type": "string" } }),
+            other => json!({ "type": other }),
+        };
+        if let Some(min) = a.min {
+            p["minimum"] = json!(min);
+        }
+        if let Some(choices) = a.choices {
+            p["enum"] = json!(choices);
+        }
+        props.insert(a.name.to_owned(), p);
+    }
+    let mut s = json!({
+        "type": "object",
+        "properties": props,
+        "additionalProperties": false,
+    });
+    let required: Vec<&str> = args.iter().filter(|a| a.required).map(|a| a.name).collect();
+    if !required.is_empty() {
+        s["required"] = json!(required);
+    }
+    s
+}
+
+/// Check `arguments` against an argument list's schema and fill in the
+/// defaults.
+fn validate_for(args: &[Arg], value: &Value) -> Result<Value, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "arguments must be an object".to_owned())?;
+    let mut out = Map::new();
+    for a in args {
+        match obj.get(a.name) {
+            Some(v) => {
+                if !valid_value(v, a.ty, a.min) {
+                    return Err(if a.ty == "string_array" {
+                        format!("`{}` must be an array of strings", a.name)
+                    } else {
+                        format!("`{}` must be a {}", a.name, a.ty)
+                    });
+                }
+                if let Some(choices) = a.choices {
+                    if !v.as_str().is_some_and(|s| choices.contains(&s)) {
+                        return Err(format!(
+                            "`{}` must be one of {}",
+                            a.name,
+                            choices.join(", ")
+                        ));
+                    }
+                }
+                out.insert(a.name.to_owned(), v.clone());
+            }
+            None => {
+                if a.required {
+                    return Err(format!("missing required argument `{}`", a.name));
+                }
+                if let Some(d) = a.default {
+                    out.insert(a.name.to_owned(), d.value());
+                }
+            }
+        }
+    }
+    for k in obj.keys() {
+        if !args.iter().any(|a| a.name == *k) {
+            return Err(format!("unknown argument `{k}`"));
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 fn valid_value(v: &Value, ty: &str, min: Option<u64>) -> bool {
@@ -582,6 +694,21 @@ fn tools_list() -> Vec<Value> {
                 "name": t.name,
                 "description": t.description,
                 "inputSchema": t.schema(),
+            })
+        })
+        .collect()
+}
+
+/// The multiplexed `tools/list`: every non-registry tool advertises the
+/// optional `project` routing argument; the registry tools are unchanged.
+fn tools_list_all_projects() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": t.schema_all_projects(),
             })
         })
         .collect()
@@ -692,6 +819,62 @@ fn call_response(cfg: &Config, status: StatusFn, id: Value, params: Option<&Valu
     }
 }
 
+/// The multiplexed `tools/call`: validate against the all-projects schema
+/// (every non-registry tool accepts the optional `project` routing
+/// argument) and dispatch through [`run_tool_all_projects`].
+fn call_response_all_projects(status: StatusFn, id: Value, params: Option<&Value>) -> String {
+    let name = match params.and_then(|p| p.get("name")).and_then(|n| n.as_str()) {
+        Some(n) => n,
+        None => {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params: params.name must be a string".to_owned(),
+            )
+        }
+    };
+    let tool = match TOOLS.iter().find(|t| t.name == name) {
+        Some(t) => t,
+        None => {
+            return error_response(id, -32602, format!("Invalid params: unknown tool `{name}`"))
+        }
+    };
+    let args = match params.and_then(|p| p.get("arguments")) {
+        None => Value::Object(Map::new()),
+        Some(a) if a.is_object() => a.clone(),
+        Some(_) => {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params: arguments must be an object".to_owned(),
+            )
+        }
+    };
+    let args = match tool.validate_all_projects(&args) {
+        Ok(a) => a,
+        Err(detail) => return error_response(id, -32602, format!("Invalid params: {detail}")),
+    };
+    match run_tool_all_projects(status, tool, &args) {
+        Ok(v) => result_response(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": v.to_string() }],
+                "isError": false,
+            }),
+        ),
+        Err(e) => {
+            let mut result = json!({
+                "content": [{ "type": "text", "text": e.message }],
+                "isError": true,
+            });
+            if let Some(d) = e.data {
+                result["data"] = d;
+            }
+            result_response(id, result)
+        }
+    }
+}
+
 /// `resources/read`: look the uri up in the one table and run the tool it
 /// names through the same [`run_tool`] as `tools/call`. The uri may carry
 /// one optional query, `?project=<name>`, which selects the named
@@ -772,6 +955,88 @@ fn resources_read_response(
             }),
         ),
         Err(e) => error_response(id, -32603, format!("Internal error: {}", e.message)),
+    }
+}
+
+/// The multiplexed `resources/read`: the `?project=` query resolves like
+/// the tool's `project` argument, and a uri without the query applies the
+/// same omitted-project rule. An unresolvable project is a -32602
+/// carrying the uri, the reason and the name; a tool that fails at run
+/// time is -32603.
+fn resources_read_response_all_projects(
+    status: StatusFn,
+    id: Value,
+    params: Option<&Value>,
+) -> String {
+    let uri = match params.and_then(|p| p.get("uri")) {
+        Some(u) if u.is_string() => u.as_str().unwrap(),
+        _ => {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params: params.uri must be a string".to_owned(),
+            )
+        }
+    };
+    let (base, project) = match split_resource_uri(uri) {
+        Ok(sp) => sp,
+        Err(detail) => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Invalid params: {detail}"),
+                Some(project_error_data(Some(uri), "bad_query", None)),
+            )
+        }
+    };
+    let resource = match RESOURCES.iter().find(|r| r.uri == base) {
+        Some(r) => r,
+        None => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Resource not found: {uri}"),
+                Some(json!({ "uri": uri })),
+            )
+        }
+    };
+    let resolved = match resolve_all_projects(project.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response_data(
+                id,
+                -32602,
+                format!("Invalid params: {}", e.message),
+                Some(resolution_error_data(uri, &e)),
+            )
+        }
+    };
+    let tool = TOOLS
+        .iter()
+        .find(|t| t.name == resource.tool)
+        .expect("the resource table names real tools");
+    let mut args = Map::new();
+    for (arg_name, value) in resource.args {
+        args.insert((*arg_name).to_owned(), value.value());
+    }
+    match run_tool_inner(
+        &resolved.cfg,
+        status,
+        tool,
+        &Value::Object(args),
+        Some(resolved.name.as_str()),
+    ) {
+        Ok(v) => result_response(
+            id,
+            json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": v.to_string(),
+                }],
+            }),
+        ),
+        Err(e) => error_response(id, -32603, format!("Internal error: {e}")),
     }
 }
 
@@ -967,6 +1232,94 @@ fn project_config<'a>(
     Ok(Cow::Owned(cfg))
 }
 
+/// One registered project resolved for a multiplexed call: its registry
+/// name and its loaded config.
+struct ResolvedProject {
+    name: String,
+    cfg: Config,
+}
+
+/// Resolve the target of a multiplexed call: a given `project` loads that
+/// registered project's config; an omitted one uses the sole registered
+/// project, is a `project_required` error listing the names when several
+/// are registered, and an error naming the registry path when none are.
+/// The registry is re-read on every call, so projects added or removed
+/// while the server runs are seen.
+fn resolve_all_projects(project: Option<&str>) -> Result<ResolvedProject, ProjectError> {
+    let path = projects::registry_path_from_env().map_err(|message| ProjectError {
+        message,
+        reason: Some("registry_unreadable"),
+        project: project.map(str::to_owned),
+    })?;
+    let name = match project {
+        Some(n) => n.to_owned(),
+        None => {
+            let reg = projects::load_checked(&path).map_err(|e| ProjectError {
+                message: e.to_string(),
+                reason: Some("registry_unreadable"),
+                project: None,
+            })?;
+            match reg.projects.len() {
+                0 => {
+                    return Err(ProjectError {
+                        message: format!(
+                            "no projects are registered at {}; add one with the add_project tool",
+                            path.display()
+                        ),
+                        reason: None,
+                        project: None,
+                    })
+                }
+                1 => reg.projects[0].name.clone(),
+                _ => {
+                    let names: Vec<&str> = reg.projects.iter().map(|p| p.name.as_str()).collect();
+                    return Err(ProjectError {
+                        message: format!(
+                            "`project` is required: several projects are registered ({})",
+                            names.join(", ")
+                        ),
+                        reason: Some("project_required"),
+                        project: None,
+                    });
+                }
+            }
+        }
+    };
+    let (name, cfg) = load_project_config(&path, Some(name.as_str()))?;
+    Ok(ResolvedProject { name, cfg })
+}
+
+/// A multiplexed resolution failure as a tool error: the message and,
+/// when the failure has a reason, the shared project `data` (no uri, the
+/// tools carry none). A failure without a reason (no projects registered)
+/// carries no `data`.
+fn all_projects_tool_error(e: ProjectError) -> ToolError {
+    match e.reason {
+        Some(reason) => ToolError {
+            message: e.message,
+            data: Some(project_error_data(None, reason, e.project.as_deref())),
+        },
+        None => ToolError {
+            message: e.message,
+            data: None,
+        },
+    }
+}
+
+/// The `data` of the multiplexed `resources/read` -32602 for an
+/// unresolvable project: the requested uri, the reason (when the failure
+/// has one) and the requested project name (when known).
+fn resolution_error_data(uri: &str, e: &ProjectError) -> Value {
+    let mut data = json!({ "uri": uri });
+    if let Some(reason) = e.reason {
+        data["reason"] = json!(reason);
+    }
+    if let Some(p) = &e.project {
+        data["project"] = json!(p);
+    }
+    data
+}
+
 /// The user-level project registry path and the `dry_run` flag, shared by
 /// the project-editing tools.
 fn registry_and_dry_run(args: &Value) -> Result<(PathBuf, bool), String> {
@@ -981,6 +1334,9 @@ fn registry_and_dry_run(args: &Value) -> Result<(PathBuf, bool), String> {
 /// Run one validated tool. A runtime failure is a tool error (`isError`
 /// true), not a JSON-RPC error.
 fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, ToolError> {
+    if is_registry_tool(tool.name) {
+        return run_registry_tool(tool, args).map_err(ToolError::from);
+    }
     // The project-aware tools run against the named project's config
     // instead of the server's own. `land_submit` takes a `project`
     // argument too, but it names the request's project, not a config to
@@ -992,15 +1348,76 @@ fn run_tool(cfg: &Config, status: StatusFn, tool: &Tool, args: &Value) -> Result
         }
         _ => Cow::Borrowed(cfg),
     };
-    run_tool_inner(&cfg, status, tool, args).map_err(ToolError::from)
+    run_tool_inner(&cfg, status, tool, args, None).map_err(ToolError::from)
 }
 
-/// The tool table's dispatch, on the resolved config.
+/// The multiplexed dispatch: the registry tools run registry-wide, every
+/// other tool resolves its target project and runs on the resolved config
+/// with the resolved name as the `land_submit` request label.
+fn run_tool_all_projects(status: StatusFn, tool: &Tool, args: &Value) -> Result<Value, ToolError> {
+    if is_registry_tool(tool.name) {
+        return run_registry_tool(tool, args).map_err(ToolError::from);
+    }
+    let resolved = resolve_all_projects(args.get("project").and_then(Value::as_str))
+        .map_err(all_projects_tool_error)?;
+    run_tool_inner(
+        &resolved.cfg,
+        status,
+        tool,
+        args,
+        Some(resolved.name.as_str()),
+    )
+    .map_err(ToolError::from)
+}
+
+/// The registry tools' dispatch: registry-wide, they take no `project`
+/// argument and ignore routing.
+fn run_registry_tool(tool: &Tool, args: &Value) -> Result<Value, String> {
+    match tool.name {
+        "list_projects" => {
+            let path = projects::registry_path_from_env()?;
+            if args
+                .get("include_status")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                projects::list_projects_status(&path)
+            } else {
+                projects::list_projects(&path)
+            }
+        }
+        "add_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::add_project(
+                &path,
+                args["name"].as_str().unwrap(),
+                Path::new(args["config"].as_str().unwrap()),
+                dry_run,
+            )
+        }
+        "remove_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::remove_project(&path, args["name"].as_str().unwrap(), dry_run)
+        }
+        "use_project" => {
+            let (path, dry_run) = registry_and_dry_run(args)?;
+            projects::use_project(&path, args["name"].as_str().unwrap(), dry_run)
+        }
+        _ => unreachable!("the registry tools are the only callers"),
+    }
+}
+
+/// The tool table's dispatch, on the resolved config. `project_label` is
+/// the request label `land_submit` stores when the call was routed to a
+/// named project (the multiplexed server); `None` keeps the single-project
+/// meaning, where the `project` argument (or the factory name) labels the
+/// request.
 fn run_tool_inner(
     cfg: &Config,
     status: StatusFn,
     tool: &Tool,
     args: &Value,
+    project_label: Option<&str>,
 ) -> Result<Value, String> {
     match tool.name {
         "factory_status" => status(cfg),
@@ -1049,35 +1466,6 @@ fn run_tool_inner(
             cfg,
             args.get("level").and_then(Value::as_str).unwrap_or("crate"),
         ),
-        "list_projects" => {
-            let path = projects::registry_path_from_env()?;
-            if args
-                .get("include_status")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                projects::list_projects_status(&path)
-            } else {
-                projects::list_projects(&path)
-            }
-        }
-        "add_project" => {
-            let (path, dry_run) = registry_and_dry_run(args)?;
-            projects::add_project(
-                &path,
-                args["name"].as_str().unwrap(),
-                Path::new(args["config"].as_str().unwrap()),
-                dry_run,
-            )
-        }
-        "remove_project" => {
-            let (path, dry_run) = registry_and_dry_run(args)?;
-            projects::remove_project(&path, args["name"].as_str().unwrap(), dry_run)
-        }
-        "use_project" => {
-            let (path, dry_run) = registry_and_dry_run(args)?;
-            projects::use_project(&path, args["name"].as_str().unwrap(), dry_run)
-        }
         "land_submit" => {
             let mode = match args["mode"].as_str().unwrap() {
                 "check" => crate::qa::QaMode::Check,
@@ -1100,10 +1488,13 @@ fn run_tool_inner(
                 patch: args.get("patch").and_then(Value::as_str).map(str::to_owned),
                 jobs: list("jobs"),
                 targets: list("targets"),
-                project: args
-                    .get("project")
-                    .and_then(Value::as_str)
+                project: project_label
                     .map(str::to_owned)
+                    .or_else(|| {
+                        args.get("project")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(|| cfg.factory.name.clone()),
             };
             // Directly on the state root, never through the control

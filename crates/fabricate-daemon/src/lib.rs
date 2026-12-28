@@ -247,7 +247,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa init [<path>] | qa status <request_id> | run | --all-projects run | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa init [<path>] | qa status <request_id> | run | --all-projects run | --all-projects mcp | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -334,6 +334,7 @@ fn real_main(args: &[String]) -> Res<()> {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         match rest.as_slice() {
             ["run"] => return run_all_projects(),
+            ["mcp"] => return mcp_all_projects(),
             ["webhook"] => return webhook_all_projects(None),
             ["webhook", "--listen", addr] => return webhook_all_projects(Some(addr)),
             _ => return Err(USAGE.into()),
@@ -1199,6 +1200,21 @@ fn plugin_name_and_dry_run(rest: &[String]) -> Res<(&str, bool)> {
 fn mcp(cfg: &Config) -> Res<()> {
     fabricate_core::mcp::serve(
         cfg,
+        &|c| state_json(c).map_err(|e| e.to_string()),
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    )?;
+    Ok(())
+}
+
+/// The multiplexed MCP server: one server over stdio serving every
+/// registered project from the `FABRICATE_PROJECTS` registry, no factory
+/// config of its own. Same framing as `mcp`: newline-delimited JSON-RPC
+/// 2.0, one response per line on stdout, nothing else on stdout, exit 0
+/// at EOF. The status closure is applied to the resolved project's
+/// config.
+fn mcp_all_projects() -> Res<()> {
+    fabricate_core::mcp::serve_all_projects(
         &|c| state_json(c).map_err(|e| e.to_string()),
         std::io::stdin().lock(),
         std::io::stdout().lock(),
