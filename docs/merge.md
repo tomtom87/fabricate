@@ -299,15 +299,32 @@ still announced ([plant-manager.md](plant-manager.md)).
 
 ### The deploy hook
 
-When `[deploy] command` is non-empty, the train runs the hook after it
-merges a head through `Forge::merge_pr`, removes it from the queue and
-closes its linked issue, before the next head is prepared:
+When `[deploy] command` is non-empty — or `[[deploy.targets]]` is
+non-empty — the train runs the post-merge deploy after it merges a head
+through `Forge::merge_pr`, removes it from the queue and closes its linked
+issue, before the next head is prepared:
 
 ```toml
 [deploy]
 command = ["./scripts/deploy.sh"]   # the hook and its arguments, as argv (default: empty — no hook)
 timeout_secs = 600                  # seconds the hook may run before it is killed (default 600; 0 is refused)
+
+[[deploy.targets]]
+name = "staging"                     # non-empty, unique within [[deploy.targets]]
+adapter = "local"                    # local (default), eas-build or eas-update
+command = ["./scripts/deploy.sh"]    # the deploy command and its arguments, as argv
+url = "https://staging.example.com"  # the destination URL (default: none)
+verify = ["./scripts/verify.sh"]     # commands that must exit 0 after the deploy (default: empty)
+auto_promote = false                 # promote to the next target automatically (default false)
+rollback = ["./scripts/rollback.sh"] # the rollback hook (default: empty)
 ```
+
+When `[[deploy.targets]]` is non-empty, the targets run in listed order
+instead of the legacy `[deploy] command` hook; with no
+`[[deploy.targets]]` the legacy hook behaves exactly as before.
+
+**The legacy hook.** When `[deploy] command` is non-empty and no targets
+are configured:
 
 - **Runs in the checkout, as argv.** `command[0]` runs with `command[1..]`
   as its arguments in the `[repo]` checkout — as argv, never through a
@@ -335,6 +352,46 @@ timeout_secs = 600                  # seconds the hook may run before it is kill
   dropped head (a conflict, `ci.failed`, a refused or failed merge) never
   runs the hook. With no `[deploy]` section or an empty `command`, nothing
   runs, no record is written and no `deploy.*` event is emitted.
+
+**The targets.** When `[[deploy.targets]]` is non-empty, each target runs
+in listed order:
+
+- **The deploy argv.** `local` runs the target's `command`; `eas-build` /
+  `eas-update` run the target's `command` when set, otherwise
+  `eas build --non-interactive` / `eas update --non-interactive`. The
+  argv runs in the `[repo]` checkout — as argv, never through a shell —
+  bounded by `[deploy] timeout_secs` (the same watchdog as the legacy
+  hook), and its output is scrubbed like the hook's.
+- **The verify.** When the deploy exits 0 and the target's `verify` argv
+  is non-empty, `verify` runs as one argv in the checkout, with
+  `FABRICATE_DEPLOY_URL` set to the target's `url` when the target has
+  one, bounded by `[deploy] timeout_secs`.
+- **Failure rolls back and stops.** A deploy that fails, times out or
+  cannot start, or a verify that fails, records the target as failed,
+  writes `deploy.failed` to the inbox directly with `ticket`, `number`,
+  `commit`, `target`, `reason` and the scrubbed `output`, runs the
+  target's `rollback` argv when non-empty (the rollback hook, as argv in
+  the checkout, bounded by `[deploy] timeout_secs`) and records whether
+  it exited 0, and stops: no later target runs.
+- **Passing promotes, gated by the PM/human.** A target whose deploy and
+  verify pass records the target as passed, writes `deploy.done` to the
+  inbox directly with `ticket`, `number`, `commit` and `target`, and
+  continues to the next target only when the target's `auto_promote` is
+  true; when it is false and a later target exists, the run stops there
+  and records that promotion is waiting for the PM/human gate.
+- **Recorded.** The per-target results (`name`, `ok`, `reason` — empty
+  when the target passed — and `rollback_exit`, the rollback hook's exit
+  code, `null` when it did not run) are recorded in
+  `state/merge-train/deploy/<number>.json` alongside the existing fields
+  (`ticket`, `number`, `commit`, `ok`, `exit_code`, `timed_out`,
+  `output`): `targets` holds the per-target results in listed order, and
+  `promotion_waiting` holds the name of the next target that promotion is
+  waiting to run (the target that passed has `auto_promote` false), when
+  the run stopped there.
+- **Never undoes the merge.** A failed deploy or verify does not undo the
+  merge and does not stop the queue: the train advances as before. A
+  dropped head never runs the deploy. The stage is event-driven only: no
+  timers, no polling, no sleeps (RULES.md §1).
 
 ### The checkout sync
 
@@ -377,8 +434,8 @@ the checkout, with `<remote>` the `[merge] remote` (default `origin`) and
 | `ci.requested` | the head was prepared onto the latest base and pushed | `ticket`, `number`, `commit` (the new head SHA) |
 | `pr.merged` | the head was merged on a `ci.passed` or a `land.passed` for its recorded SHA | `ticket`, `number`, `commit` |
 | `merge.train.failed` | the head was dropped (conflict, `ci.failed`, `ci.timed_out`, a `land.failed`, a refused or failed merge) and no next head was prepared | `ticket`, `number`, `reason`, `refused` (for a refusal) |
-| `deploy.done` | the `[deploy]` hook ran after a merge and exited 0 (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` |
-| `deploy.failed` | the hook exited non-zero, timed out, or could not start (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `reason`, `output` (scrubbed) |
+| `deploy.done` | the `[deploy]` hook ran after a merge and exited 0, or a `[[deploy.targets]]` target's deploy and verify passed (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `target` (for a target) |
+| `deploy.failed` | the hook exited non-zero, timed out, or could not start, or a target's deploy or verify failed (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit`, `target` (for a target), `reason`, `output` (scrubbed) |
 | `checkout.synced` | the checkout was fast-forwarded to `<remote>/<base>` after a merge (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `commit` (the checkout's new HEAD SHA), `updated` |
 | `checkout.sync.failed` | the checkout could not be fast-forwarded (to the inbox directly, unrouted in this slice) | `ticket`, `number`, `reason` (scrubbed) |
 
