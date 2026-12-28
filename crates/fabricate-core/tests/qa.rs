@@ -802,6 +802,220 @@ adapter = "local"
     assert_eq!(targets[0].adapter, QaTargetAdapter::Local);
 }
 
+/// CI auto-detect (specs/qa-legacy-custom-stacks.md, GH-135): a repo
+/// root holding `composer.json` and `phpunit.xml.dist` — a Symfony
+/// fixture with no other language markers — with an empty
+/// `[[qa.checks]]` config gets exactly one proposed check, `phpunit`
+/// (`vendor/bin/phpunit --log-junit qa-junit.xml`,
+/// `results = Some("qa-junit.xml")`, `format = Some(Junit)`,
+/// `path = None`), and the fixture tree is byte-identical after the
+/// call (the proposals are pure).
+#[test]
+fn symfony_fixture_proposes_phpunit_with_junit_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A Symfony fixture: the `composer.json` and `phpunit.xml.dist`
+    // PHP markers, no other language markers.
+    std::fs::write(
+        root.join("composer.json"),
+        r#"{"name": "fixture/symfony", "require": {"php": ">=8.1", "symfony/framework-bundle": "^6.4"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("phpunit.xml.dist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" bootstrap="vendor/autoload.php">
+  <testsuites>
+    <testsuite name="fixture">
+      <directory>tests/</directory>
+    </testsuite>
+  </testsuites>
+</phpunit>
+"#,
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-legacy-custom-stacks"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+
+    // The fixture before the proposals: the function must write
+    // nothing.
+    let before = snapshot_tree(root);
+
+    let proposed = propose_checks(root, &cfg);
+
+    // The fixture is read, never written.
+    assert_eq!(
+        snapshot_tree(root),
+        before,
+        "the PHP proposals wrote to the fixture"
+    );
+
+    // Exactly one proposed check: `phpunit` with the JUnit results.
+    assert_eq!(
+        proposed.len(),
+        1,
+        "expected exactly one proposed check, got {proposed:?}"
+    );
+    let check = &proposed[0];
+    assert_eq!(check.name, "phpunit");
+    assert_eq!(
+        check.command,
+        vec!["vendor/bin/phpunit", "--log-junit", "qa-junit.xml"]
+    );
+    assert_eq!(check.results.as_deref(), Some("qa-junit.xml"));
+    assert_eq!(check.format, Some(QaResultFormat::Junit));
+    assert!(
+        check.path.is_none(),
+        "`phpunit` carries a path: {:?}",
+        check.path
+    );
+}
+
+/// CI auto-detect (specs/qa-legacy-custom-stacks.md, GH-135): a
+/// Makefile-only fixture whose root `Makefile` defines `test:` and
+/// `lint:` targets, with an empty `[[qa.checks]]` config, gets
+/// `make-test` (`make test`) proposed first and then `make-lint`
+/// (`make lint`) — the same names and argv as the L18 onboarding
+/// proposal — each with `path`/`results`/`format` unset, and the
+/// fixture tree is byte-identical after the call (the proposals are
+/// pure).
+#[test]
+fn makefile_fixture_proposes_make_test_and_make_lint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A Makefile-only fixture: the `Makefile` marker with `test` and
+    // `lint` targets, no other language markers.
+    std::fs::write(
+        root.join("Makefile"),
+        "all:\n\t@echo all\n\ntest:\n\t@echo test\n\nlint:\n\t@echo lint\n",
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-legacy-custom-stacks"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        cfg.qa.checks.is_empty(),
+        "the fixture config has no [[qa.checks]]"
+    );
+
+    // The fixture before the proposals: the function must write
+    // nothing.
+    let before = snapshot_tree(root);
+
+    let proposed = propose_checks(root, &cfg);
+
+    // The fixture is read, never written.
+    assert_eq!(
+        snapshot_tree(root),
+        before,
+        "the Makefile proposals wrote to the fixture"
+    );
+
+    // `make-test` first, then `make-lint`, with nothing else set.
+    assert_eq!(
+        proposed.len(),
+        2,
+        "expected exactly two proposed checks, got {proposed:?}"
+    );
+    assert_eq!(proposed[0].name, "make-test");
+    assert_eq!(proposed[0].command, vec!["make", "test"]);
+    assert_eq!(proposed[1].name, "make-lint");
+    assert_eq!(proposed[1].command, vec!["make", "lint"]);
+    for check in &proposed {
+        assert!(
+            check.path.is_none(),
+            "`{}` carries a path: {:?}",
+            check.name,
+            check.path
+        );
+        assert!(
+            check.results.is_none(),
+            "`{}` carries a result file",
+            check.name
+        );
+        assert!(
+            check.format.is_none(),
+            "`{}` carries a result format",
+            check.name
+        );
+    }
+}
+
+/// CI auto-detect (specs/qa-legacy-custom-stacks.md, GH-135): a
+/// non-empty `[[qa.checks]]` is returned by `propose_checks` unchanged
+/// — same names, commands, order — for both a PHP fixture (which would
+/// otherwise propose `phpunit`) and a Makefile fixture (which would
+/// otherwise propose `make-test` and `make-lint`). Guard for the
+/// configured-checks short-circuit.
+#[test]
+fn configured_checks_are_kept_for_php_and_makefile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The PHP fixture: `composer.json` and `phpunit.xml.dist`.
+    std::fs::write(root.join("composer.json"), r#"{"name": "fixture"}"#).unwrap();
+    std::fs::write(root.join("phpunit.xml.dist"), "<phpunit/>\n").unwrap();
+    // The Makefile fixture: a root `Makefile` with `test` and `lint`.
+    std::fs::create_dir_all(root.join("makefile-fixture")).unwrap();
+    std::fs::write(
+        root.join("makefile-fixture/Makefile"),
+        "test:\n\t@echo test\n\nlint:\n\t@echo lint\n",
+    )
+    .unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-legacy-custom-stacks"
+state_root = "{root}/state"
+
+[[qa.checks]]
+name = "custom-a"
+command = ["make", "check-a"]
+
+[[qa.checks]]
+name = "custom-b"
+command = ["make", "check-b"]
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    assert!(
+        !cfg.qa.checks.is_empty(),
+        "the fixture config has [[qa.checks]]"
+    );
+
+    // Both fixtures return the configured checks unchanged.
+    for fixture in [root, &root.join("makefile-fixture")] {
+        let proposed = propose_checks(fixture, &cfg);
+        let names: Vec<&str> = proposed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["custom-a", "custom-b"]);
+        assert_eq!(proposed[0].command, vec!["make", "check-a"]);
+        assert_eq!(proposed[1].command, vec!["make", "check-b"]);
+    }
+}
+
 /// Repo onboarding scan (specs/repo-onboarding-scan.md, GH-100): a
 /// multi-stack repo — a root Node project, a `services/api` Rust project,
 /// a `legacy` PHP project, an existing `Jenkinsfile`, and a
@@ -7097,4 +7311,558 @@ state_root = "{state}"
         "the probe wrote a Day-0 baseline on a non-git repo: {}",
         baseline_path.display()
     );
+}
+
+/// Local CI runner (specs/qa-legacy-custom-stacks.md, GH-135): a `ci`
+/// run whose failing `[[qa.checks]]` entry carries `results` and
+/// `format = "junit"` and whose script leaves a JUnit report in the
+/// scratch worktree — the record's `failures` carries one packet per
+/// failing `<testcase>` (`kind = "test"`, the XML's `file`/`line`,
+/// `repro_cmd` from the check's argv, tagged against the baseline),
+/// and the record ends `failed` with verdict `fail`. Pins the existing
+/// results-file ingestion path.
+#[test]
+fn failing_check_junit_results_store_failure_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding the failing check's script, which leaves
+    // a JUnit report in the worktree (two failing `<testcase>`s and one
+    // passing one) and exits non-zero.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        checkout.join("run_junit.sh"),
+        r#"#!/bin/sh
+cat > qa-junit.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="fixture">
+    <testcase name="test_add" file="src/add.rs" line="12">
+      <failure message="expected 3, got 4">expected 3, got 4</failure>
+    </testcase>
+    <testcase name="test_sub" file="src/sub.rs" line="7">
+      <error message="boom">boom</error>
+    </testcase>
+    <testcase name="test_ok" file="src/ok.rs" line="1"/>
+  </testsuite>
+</testsuites>
+EOF
+echo 'junit check failed'
+exit 1
+"#,
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "junit-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-junit-results"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "junit"
+command = ["sh", "run_junit.sh"]
+results = "qa-junit.xml"
+format = "junit"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run for the branch and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Check,
+        r#ref: Some("junit-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-junit-results".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends failed with one failing check and one packet per
+    // failing `<testcase>`.
+    let record = read_record(&state_root, &request_id);
+    assert_eq!(record.state, QaState::Failed, "{record:?}");
+    assert_eq!(record.verdict.as_deref(), Some("fail"));
+    assert_eq!(record.commit.as_deref(), Some(sha.as_str()));
+    let checks = record
+        .checks
+        .clone()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0].name, "junit");
+    assert_eq!(checks[0].status, "fail");
+    let failures = record
+        .failures
+        .clone()
+        .unwrap_or_else(|| panic!("no `failures` on the record: {record:?}"));
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(failures[0].test.as_deref(), Some("test_add"));
+    assert_eq!(failures[0].file.as_deref(), Some("src/add.rs"));
+    assert_eq!(failures[0].line, Some(12));
+    assert_eq!(failures[0].kind, "test");
+    assert_eq!(
+        failures[0].repro_cmd,
+        vec!["sh", "run_junit.sh", "test_add"]
+    );
+    assert!(failures[0].new_vs_main, "{failures:?}");
+    assert!(!failures[0].flaky, "{failures:?}");
+    assert_eq!(failures[1].test.as_deref(), Some("test_sub"));
+    assert_eq!(failures[1].file.as_deref(), Some("src/sub.rs"));
+    assert_eq!(failures[1].line, Some(7));
+    assert_eq!(failures[1].kind, "test");
+    assert_eq!(
+        failures[1].repro_cmd,
+        vec!["sh", "run_junit.sh", "test_sub"]
+    );
+    assert!(failures[1].new_vs_main, "{failures:?}");
+    assert!(!failures[1].flaky, "{failures:?}");
+}
+
+/// Local CI runner (specs/qa-legacy-custom-stacks.md, GH-135): a
+/// failing check with `results` and `format = "tap"` whose report
+/// carries `not ok` tests each followed by the indented YAML
+/// diagnostic block between `---` and `...` — one with top-level
+/// `file:`/`line:` keys (quoted values) and one nested under `at:` —
+/// and a `# SKIP` line that stays ignored: the record's `failures`
+/// packets carry the file and line with surrounding quotes stripped,
+/// and a `not ok` without a block keeps `file`/`line` `None`.
+#[test]
+fn failing_check_tap_results_store_file_line_from_yaml_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding the failing check's script, which leaves
+    // a TAP report in the worktree and exits non-zero.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        checkout.join("run_tap.sh"),
+        r#"#!/bin/sh
+cat > qa.tap <<'EOF'
+1..4
+not ok 1 add two numbers
+    ---
+    message: 'expected 3, got 4'
+    severity: fail
+    file: 'src/add.rs'
+    line: 12
+    ...
+not ok 2 subtract
+    ---
+    message: "boom"
+    at:
+        file: "src/sub.rs"
+        line: 17
+    ...
+not ok 3 skipped test # SKIP not installed
+not ok 4 no block here
+EOF
+echo 'tap check failed'
+exit 1
+"#,
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "tap-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-tap-results"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "tap"
+command = ["sh", "run_tap.sh"]
+results = "qa.tap"
+format = "tap"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run for the branch and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Check,
+        r#ref: Some("tap-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-tap-results".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends failed, with one packet per non-skipped
+    // `not ok` test: the `# SKIP` test is ignored, the quoted values
+    // are stripped, and the block-less test keeps `file`/`line` `None`.
+    let record = read_record(&state_root, &request_id);
+    assert_eq!(record.state, QaState::Failed, "{record:?}");
+    assert_eq!(record.verdict.as_deref(), Some("fail"));
+    assert_eq!(record.commit.as_deref(), Some(sha.as_str()));
+    let failures = record
+        .failures
+        .clone()
+        .unwrap_or_else(|| panic!("no `failures` on the record: {record:?}"));
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    assert_eq!(failures[0].test.as_deref(), Some("add two numbers"));
+    assert_eq!(failures[0].file.as_deref(), Some("src/add.rs"));
+    assert_eq!(failures[0].line, Some(12));
+    assert_eq!(failures[0].kind, "test");
+    assert_eq!(
+        failures[0].repro_cmd,
+        vec!["sh", "run_tap.sh", "add two numbers"]
+    );
+    assert!(failures[0].new_vs_main, "{failures:?}");
+    assert!(!failures[0].flaky, "{failures:?}");
+    assert_eq!(failures[1].test.as_deref(), Some("subtract"));
+    assert_eq!(failures[1].file.as_deref(), Some("src/sub.rs"));
+    assert_eq!(failures[1].line, Some(17));
+    assert_eq!(failures[1].kind, "test");
+    assert_eq!(failures[1].repro_cmd, vec!["sh", "run_tap.sh", "subtract"]);
+    assert!(failures[1].new_vs_main, "{failures:?}");
+    assert!(!failures[1].flaky, "{failures:?}");
+    assert_eq!(failures[2].test.as_deref(), Some("no block here"));
+    assert_eq!(failures[2].file, None, "{failures:?}");
+    assert_eq!(failures[2].line, None, "{failures:?}");
+    assert_eq!(failures[2].kind, "test");
+    assert_eq!(
+        failures[2].repro_cmd,
+        vec!["sh", "run_tap.sh", "no block here"]
+    );
+    assert!(failures[2].new_vs_main, "{failures:?}");
+    assert!(!failures[2].flaky, "{failures:?}");
+}
+
+/// Local CI runner (specs/qa-legacy-custom-stacks.md, GH-135): a
+/// `[[qa.targets]]` entry with `adapter = "jenkins"` whose `remote`
+/// names a script committed in the checkout — the script writes a
+/// failing JUnit report named after the target and exits non-zero:
+/// the run's `checks` carries one entry named after the target with
+/// `status = "fail"`, the record's `failures` carries the parsed
+/// packets (`kind = "test"`, file/line, `repro_cmd`, baseline-tagged),
+/// and the record ends `failed` with verdict `fail`.
+#[test]
+fn jenkins_target_triggers_remote_script_and_ingests_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding the passing check script and the Jenkins
+    // job script, which leaves a failing JUnit report named after the
+    // target in the worktree and exits non-zero.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    std::fs::write(
+        checkout.join("jenkins_job.sh"),
+        r#"#!/bin/sh
+cat > my-target.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="fixture">
+    <testcase name="test_add" file="src/add.rs" line="12">
+      <failure message="expected 3, got 4">expected 3, got 4</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+EOF
+echo 'jenkins job failed'
+exit 1
+"#,
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "jenkins-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-jenkins-target"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+
+[[qa.targets]]
+name = "my-target"
+adapter = "jenkins"
+remote = "jenkins_job.sh"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run whose `targets` is empty (every target is
+    // selected) and settle the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Check,
+        r#ref: Some("jenkins-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-jenkins-target".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends failed: the passing `test` check, then the
+    // failing `my-target` entry (the trigger exited non-zero and the
+    // JUnit report carries a failure).
+    let record = read_record(&state_root, &request_id);
+    assert_eq!(record.state, QaState::Failed, "{record:?}");
+    assert_eq!(record.verdict.as_deref(), Some("fail"));
+    assert_eq!(record.commit.as_deref(), Some(sha.as_str()));
+    let checks = record
+        .checks
+        .clone()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert_eq!(checks[0].name, "test");
+    assert_eq!(checks[0].status, "pass");
+    assert_eq!(checks[1].name, "my-target");
+    assert_eq!(checks[1].status, "fail");
+    assert_eq!(checks[1].exit_code, Some(1));
+    assert!(
+        checks[1].excerpt.contains("jenkins job failed"),
+        "the target's excerpt does not carry the job's line: {:?}",
+        checks[1].excerpt
+    );
+    // The record's excerpt names the failed target's output.
+    assert!(
+        record
+            .excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("jenkins job failed")),
+        "the record's excerpt does not carry the job's line: {record:?}"
+    );
+    // One packet from the JUnit report, tagged against the baseline.
+    let failures = record
+        .failures
+        .clone()
+        .unwrap_or_else(|| panic!("no `failures` on the record: {record:?}"));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].test.as_deref(), Some("test_add"));
+    assert_eq!(failures[0].file.as_deref(), Some("src/add.rs"));
+    assert_eq!(failures[0].line, Some(12));
+    assert_eq!(failures[0].kind, "test");
+    assert_eq!(
+        failures[0].repro_cmd,
+        vec!["sh", "jenkins_job.sh", "test_add"]
+    );
+    assert!(failures[0].new_vs_main, "{failures:?}");
+    assert!(!failures[0].flaky, "{failures:?}");
+}
+
+/// Local CI runner (specs/qa-legacy-custom-stacks.md, GH-135): a
+/// `jenkins` target whose `remote` names no file in the worktree and
+/// leaves no results file — the target's `checks` entry is
+/// `status = "pass"` with no `failures` packets, and an otherwise
+/// passing run ends `passed` with verdict `pass`.
+#[test]
+fn jenkins_target_import_only_passes_without_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A git checkout holding only the passing check script: no Jenkins
+    // job script, so the target's `remote` names no file in the
+    // worktree (import only), and no results file is left.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "jenkins-import-branch"]);
+    let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-jenkins-import"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+
+[[qa.targets]]
+name = "my-target"
+adapter = "jenkins"
+remote = "missing-job.sh"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Submit a `ci` run whose `targets` names the target and settle
+    // the qa stage.
+    let request = QaRequest {
+        mode: QaMode::Check,
+        r#ref: Some("jenkins-import-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec!["my-target".to_owned()],
+        project: "qa-jenkins-import".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    // The record ends passed: the passing `test` check, then the
+    // import-only `my-target` entry (no trigger, no results file),
+    // with no failure packets.
+    let record = read_record(&state_root, &request_id);
+    assert_eq!(record.state, QaState::Passed, "{record:?}");
+    assert_eq!(record.verdict.as_deref(), Some("pass"));
+    assert_eq!(record.commit.as_deref(), Some(sha.as_str()));
+    let checks = record
+        .checks
+        .clone()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert_eq!(checks[0].name, "test");
+    assert_eq!(checks[0].status, "pass");
+    assert_eq!(checks[1].name, "my-target");
+    assert_eq!(checks[1].status, "pass");
+    assert_eq!(checks[1].exit_code, None);
+    assert!(
+        checks[1].excerpt.contains("import only"),
+        "the target's excerpt does not say import only: {:?}",
+        checks[1].excerpt
+    );
+    // No failure packets.
+    let failures = record
+        .failures
+        .clone()
+        .unwrap_or_else(|| panic!("no `failures` on the record: {record:?}"));
+    assert!(failures.is_empty(), "{failures:?}");
+    // No record excerpt on a pass.
+    assert!(record.excerpt.is_none(), "{record:?}");
 }

@@ -1601,13 +1601,23 @@ fn checks_for_language(
 /// with the clippy marker), then `test` with the detected test command;
 /// Go, Node and Python — `test` with the detected test command, plus
 /// `lint` when a lint command was detected; anything else (including a
-/// Makefile-only repo) — none. After those, a repo root holding
+/// Makefile-only repo) — none. After those, the legacy and custom-stack
+/// proposals (specs/qa-legacy-custom-stacks.md, GH-135): a repo root
+/// holding `composer.json`, `phpunit.xml` or `phpunit.xml.dist`
+/// (`readiness::is_php`) gets `phpunit` (`vendor/bin/phpunit
+/// --log-junit qa-junit.xml`, `results = "qa-junit.xml"`,
+/// `format = Junit`) when no `phpunit` check is proposed yet; a root
+/// Makefile defining a `test` target (`readiness::make_target`) gets
+/// `make-test` (`make test`) when no test check (`test`, `phpunit`) is
+/// proposed yet, and a `lint` target gets `make-lint` (`make lint`)
+/// when no `lint`/`make-lint` check is proposed yet — the same names
+/// and argv as the L18 onboarding proposal. Last, a repo root holding
 /// `eas.json` plus an Expo app config (`app.json` or any `app.config.*`)
 /// — Expo/EAS — gets `expo-doctor` (`npx expo-doctor`) appended
-/// (specs/qa-expo-eas.md, GH-133). Each proposed check carries only
-/// `name` and `command` (`path`, `results` and `format` are `None`),
-/// the names are unique, and the function is pure: it reads the repo
-/// and writes nothing.
+/// (specs/qa-expo-eas.md, GH-133). Each proposed check other than
+/// `phpunit` carries only `name` and `command` (`path`, `results` and
+/// `format` are `None`), the names are unique, and the function is
+/// pure: it reads the repo and writes nothing.
 pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> {
     if !cfg.qa.checks.is_empty() {
         return cfg.qa.checks.clone();
@@ -1622,6 +1632,32 @@ pub fn propose_checks(root: &Path, cfg: &crate::config::Config) -> Vec<QaCheck> 
         ),
         None => Vec::new(),
     };
+    // Legacy PHP stacks: the `phpunit` check with its JUnit results,
+    // when no `phpunit` check is proposed yet.
+    if crate::readiness::is_php(root) && !out.iter().any(|c| c.name == "phpunit") {
+        out.push(QaCheck {
+            name: "phpunit".to_owned(),
+            command: argv(&["vendor/bin/phpunit", "--log-junit", "qa-junit.xml"]),
+            path: None,
+            results: Some("qa-junit.xml".to_owned()),
+            format: Some(QaResultFormat::Junit),
+        });
+    }
+    // Custom-stack Makefiles: the same names and argv as the L18
+    // onboarding proposal — `make-test` when no test check is proposed
+    // yet, `make-lint` when no `lint`/`make-lint` check is proposed yet.
+    if crate::readiness::make_target(root, "test")
+        && !out.iter().any(|c| c.name == "test" || c.name == "phpunit")
+    {
+        out.push(proposed("make-test", argv(&["make", "test"])));
+    }
+    if crate::readiness::make_target(root, "lint")
+        && !out
+            .iter()
+            .any(|c| c.name == "lint" || c.name == "make-lint")
+    {
+        out.push(proposed("make-lint", argv(&["make", "lint"])));
+    }
     if crate::readiness::is_expo_eas(root) {
         out.push(proposed("expo-doctor", argv(&["npx", "expo-doctor"])));
     }
@@ -3391,6 +3427,126 @@ type CheckSpec = (
     Option<QaResultFormat>,
 );
 
+/// The verdict of a `ci` run as it accumulates: its state, the
+/// excerpt of the first failure, and the check results and failure
+/// packets stored so far (the checks, then the Jenkins targets).
+struct RunVerdict {
+    state: QaState,
+    excerpt: Option<String>,
+    results: Vec<QaCheckResult>,
+    failures: Vec<QaFailure>,
+}
+
+/// The Jenkins target step (specs/qa-legacy-custom-stacks.md, GH-135):
+/// for each `[[qa.targets]]` entry with `adapter = "jenkins"` that the
+/// record selects (the request's `targets` empty or naming the
+/// target), trigger the target's `remote` script as `sh <remote>` in
+/// the scratch worktree under the slot environment when `remote` is a
+/// relative path without `..` naming an existing file in the worktree
+/// (else import only), read the results file the job left —
+/// `<name>.xml` (JUnit), else `<name>.tap` (TAP), else `qa-junit.xml`
+/// (JUnit), else `qa.tap` (TAP) — and append to the run's verdict one
+/// `QaCheckResult` named after the target (`status = "pass"` when the
+/// trigger ran and exited 0 or no trigger ran, and no failures were
+/// parsed; `"fail"` otherwise) plus the parsed failures as `QaFailure`
+/// packets (`kind = "test"`, `repro_cmd` via the existing [`repro_cmd`]
+/// on the trigger argv, tagged against the baseline like check
+/// packets). A failed target fails the run, keeping an earlier
+/// excerpt; a missing results file with a successful or absent trigger
+/// is a pass with no packets. No polling, no timers.
+fn run_jenkins_targets(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    rec: &QaRecord,
+    slot_env: &[(String, String)],
+    baseline: Option<&Day0Baseline>,
+    verdict: &mut RunVerdict,
+) {
+    for target in &cfg.qa.targets {
+        if target.adapter != QaTargetAdapter::Jenkins {
+            continue;
+        }
+        // The record selects the target: the request's `targets` is
+        // empty or names it.
+        let selected =
+            rec.request.targets.is_empty() || rec.request.targets.iter().any(|t| t == &target.name);
+        if !selected {
+            continue;
+        }
+        // The trigger: the target's `remote` script, when it is a
+        // relative path without `..` naming an existing file in the
+        // scratch worktree; else import only.
+        let remote = target.remote.as_deref().filter(|r| {
+            let p = Path::new(r);
+            !p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir)
+        });
+        let (ran, exit_code, scrubbed, _cannot_start) = match remote {
+            Some(r) if scratch.join(r).is_file() => {
+                let cmd = vec!["sh".to_owned(), r.to_owned()];
+                run_check(cfg, scratch, &target.name, &None, &cmd, slot_env)
+            }
+            _ => (false, None, String::new(), None),
+        };
+        // The results the job left, in order: `<name>.xml` (JUnit),
+        // `<name>.tap` (TAP), `qa-junit.xml` (JUnit), `qa.tap` (TAP);
+        // the first existing file, parsed with the matching parser.
+        let mut parsed: Vec<(Option<String>, Option<String>, Option<u32>)> = Vec::new();
+        for (file, fmt) in [
+            (format!("{}.xml", target.name), QaResultFormat::Junit),
+            (format!("{}.tap", target.name), QaResultFormat::Tap),
+            ("qa-junit.xml".to_owned(), QaResultFormat::Junit),
+            ("qa.tap".to_owned(), QaResultFormat::Tap),
+        ] {
+            let path = scratch.join(&file);
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(path) {
+                parsed = match fmt {
+                    QaResultFormat::Junit => parse_junit_failures(&text),
+                    QaResultFormat::Tap => parse_tap_failures(&text),
+                };
+            }
+            break;
+        }
+        let trigger_ok = !ran || exit_code == Some(0);
+        let failed = !trigger_ok || !parsed.is_empty();
+        let check_excerpt = if ran {
+            crate::worker::tail_3kb(&scrubbed).to_owned()
+        } else {
+            format!("jenkins target `{}`: import only", target.name)
+        };
+        verdict.results.push(QaCheckResult {
+            name: target.name.clone(),
+            status: if failed { "fail" } else { "pass" }.to_owned(),
+            exit_code,
+            excerpt: check_excerpt.clone(),
+        });
+        // The parsed failures as packets, tagged against the baseline
+        // like check packets.
+        let trigger_cmd = remote
+            .map(|r| vec!["sh".to_owned(), r.to_owned()])
+            .unwrap_or_default();
+        for (test, file, line) in parsed {
+            verdict.failures.push(QaFailure {
+                file,
+                line,
+                test: test.clone(),
+                kind: "test".to_owned(),
+                repro_cmd: repro_cmd(&trigger_cmd, test.as_deref()),
+                new_vs_main: !pre_existing_on_main(baseline, &target.name, &test),
+                flaky: false,
+            });
+        }
+        if failed {
+            verdict.state = QaState::Failed;
+            if verdict.excerpt.is_none() {
+                verdict.excerpt = Some(check_excerpt);
+            }
+        }
+    }
+}
+
 /// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval`,
 /// `browser` or `grinder` record to completion and store the result. The
 /// record always ends `passed` or `failed` with its `slot` cleared and
@@ -3862,6 +4018,29 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // and keeps the earlier excerpt of a run that already failed.
     let teardown_failed = run_teardown_entries(cfg, &scratch, &slot_env);
     let (state, excerpt) = fold_teardown(state, failing, teardown_failed);
+    // The Jenkins targets (specs/qa-legacy-custom-stacks.md, GH-135):
+    // after the checks and their teardown, while the scratch worktree
+    // still exists.
+    let mut verdict = RunVerdict {
+        state,
+        excerpt,
+        results,
+        failures,
+    };
+    run_jenkins_targets(
+        cfg,
+        &scratch,
+        rec,
+        &slot_env,
+        baseline.as_ref(),
+        &mut verdict,
+    );
+    let RunVerdict {
+        state,
+        excerpt,
+        results,
+        failures,
+    } = verdict;
     finish_run(
         cfg,
         checkout,
@@ -4138,10 +4317,14 @@ fn attr_value(tag: &str, key: &str) -> Option<String> {
 /// The failed tests parsed from a TAP report: one entry per line
 /// `not ok <n> <description>` not marked `# SKIP` or `# TODO`
 /// (case-insensitive), with the test the description or `test <n>`
-/// when there is none, and no location.
+/// when there is none, and the location from the indented YAML
+/// diagnostic block between the `---` and `...` that follows it (the
+/// `file:` / `line:` keys, including when nested under `at:`,
+/// surrounding quotes stripped; `None` when absent).
 fn parse_tap_failures(tap: &str) -> Vec<(Option<String>, Option<String>, Option<u32>)> {
+    let lines: Vec<&str> = tap.lines().collect();
     let mut out = Vec::new();
-    for line in tap.lines() {
+    for (i, line) in lines.iter().enumerate() {
         let Some(after) = line.strip_prefix("not ok") else {
             continue;
         };
@@ -4164,9 +4347,59 @@ fn parse_tap_failures(tap: &str) -> Vec<(Option<String>, Option<String>, Option<
         } else {
             desc.to_owned()
         };
-        out.push((Some(test), None, None));
+        let (file, line_no) = tap_yaml_location(&lines[i + 1..]);
+        out.push((Some(test), file, line_no));
     }
     out
+}
+
+/// The `file` and `line` of the indented YAML diagnostic block that
+/// follows a TAP test line: the block between the `---` and `...`
+/// lines (the first non-blank line after the test must be `---`), the
+/// `file:` / `line:` keys (including when nested under `at:`),
+/// surrounding quotes stripped; `(None, None)` when the block is
+/// absent or carries no such keys.
+fn tap_yaml_location(lines: &[&str]) -> (Option<String>, Option<u32>) {
+    let mut i = 0;
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i >= lines.len() || lines[i].trim() != "---" {
+        return (None, None);
+    }
+    let mut file: Option<String> = None;
+    let mut line_no: Option<u32> = None;
+    for l in &lines[i + 1..] {
+        let t = l.trim();
+        if t == "..." {
+            break;
+        }
+        if file.is_none() {
+            if let Some(v) = t.strip_prefix("file:") {
+                file = Some(tap_yaml_value(v));
+            }
+        }
+        if line_no.is_none() {
+            if let Some(v) = t.strip_prefix("line:") {
+                line_no = tap_yaml_value(v).parse::<u32>().ok();
+            }
+        }
+    }
+    (file, line_no)
+}
+
+/// The value of a TAP YAML `key: value` remainder, trimmed and with
+/// surrounding single or double quotes stripped.
+fn tap_yaml_value(v: &str) -> String {
+    let t = v.trim();
+    let b = t.as_bytes();
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
+        t[1..b.len() - 1].to_owned()
+    } else {
+        t.to_owned()
+    }
 }
 
 /// Whether a TAP line carries a `# SKIP` or `# TODO` directive

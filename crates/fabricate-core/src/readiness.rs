@@ -189,6 +189,17 @@ pub fn is_expo_eas(dir: &Path) -> bool {
         .any(|e| e.path().is_file() && e.file_name().to_string_lossy().starts_with("app.config."))
 }
 
+/// Whether `dir` is a PHP project (specs/qa-legacy-custom-stacks.md,
+/// GH-135): it holds `composer.json`, `phpunit.xml` or
+/// `phpunit.xml.dist`. Pure: it reads the directory and writes nothing.
+/// The onboarding scan's `php` stack also counts `symfony.lock`
+/// (specs/repo-onboarding-scan.md).
+pub fn is_php(dir: &Path) -> bool {
+    ["composer.json", "phpunit.xml", "phpunit.xml.dist"]
+        .iter()
+        .any(|m| has(dir, m))
+}
+
 fn defaults(lang: &str, root: &Path) -> (String, Commands) {
     let mut cmds = Commands::default();
     let tool = match lang {
