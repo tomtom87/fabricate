@@ -3,12 +3,12 @@
 //! dispatcher-owned kinds are refused. Temp dirs only.
 
 use fabricate_core::config::Config;
-use fabricate_core::control::handle_line;
+use fabricate_core::control::{handle_line, handle_line_all_projects};
 use fabricate_core::event::{Event, TICKET_CLOSED, TICKET_OPENED};
 use fabricate_core::gate::{GateRecord, GateStatus};
 use fabricate_core::inbox::Inbox;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn cfg(dir: &Path) -> Config {
     Config::from_toml_str(&format!(
@@ -307,4 +307,193 @@ fn resolve_releases_a_held_gate() {
         events[0]["payload"],
         json!({ "ticket": "GH-1", "decision": "pass", "reason": "", "by": "control" })
     );
+}
+
+// ---- the multiplexed channel (control-all-projects-routing) ----
+
+/// Restores `FABRICATE_PROJECTS` when dropped; holding the lock for the
+/// guard's life keeps the registry tests from interleaving.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvGuard {
+    saved: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    /// Set `FABRICATE_PROJECTS` to `value` for the guard's life.
+    fn registry(value: &Path) -> Self {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("FABRICATE_PROJECTS");
+        std::env::set_var("FABRICATE_PROJECTS", value);
+        Self { saved, _lock }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match self.saved.take() {
+            Some(v) => std::env::set_var("FABRICATE_PROJECTS", v),
+            None => std::env::remove_var("FABRICATE_PROJECTS"),
+        }
+    }
+}
+
+/// A project config at `dir/<name>/fabricate.toml` with factory name
+/// `proj-<name>` and state_root `state` (relative to the config file).
+fn project_config(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name).join("fabricate.toml");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(
+        &p,
+        format!("[factory]\nname = \"proj-{name}\"\nstate_root = \"state\"\n"),
+    )
+    .unwrap();
+    p
+}
+
+/// A registry at `dir/projects.toml` listing the given (name, config)
+/// entries, in order.
+fn write_registry(dir: &Path, entries: &[(&str, &Path)]) -> PathBuf {
+    let mut text = String::new();
+    for (name, config) in entries {
+        text.push_str(&format!(
+            "[[projects]]\nname = \"{name}\"\nconfig = \"{}\"\n\n",
+            config.display()
+        ));
+    }
+    let registry = dir.join("projects.toml");
+    std::fs::write(&registry, text).unwrap();
+    registry
+}
+
+/// The pending events of project `name`'s inbox (`dir/<name>/state`).
+fn project_pending(dir: &Path, name: &str) -> Vec<Value> {
+    let inbox = Inbox::open(&dir.join(name).join("state")).unwrap();
+    inbox
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| inbox.read(&p).unwrap())
+        .map(|e| json!({ "id": e.id, "kind": e.kind }))
+        .collect()
+}
+
+/// One multiplexed line in, the parsed reply out.
+fn all_reply(line: &str) -> Value {
+    let out = handle_line_all_projects(line);
+    assert!(!out.is_empty(), "empty reply for {line:?}");
+    serde_json::from_str(&out).expect("the reply is one JSON line")
+}
+
+#[test]
+fn handle_line_all_projects_routes_by_project_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = project_config(dir.path(), "alpha");
+    let beta = project_config(dir.path(), "beta");
+    let registry = write_registry(dir.path(), &[("alpha", &alpha), ("beta", &beta)]);
+    let _env = EnvGuard::registry(&registry);
+
+    // A given project field routes the command to that project.
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":"alpha"}"#);
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!("spec.saved"));
+    let a_id = r["event_id"].as_str().unwrap().to_owned();
+
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":"beta"}"#);
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(r["kind"], json!("spec.saved"));
+    let b_id = r["event_id"].as_str().unwrap().to_owned();
+
+    // Per-project isolation: each event is in its own project's inbox.
+    let a = project_pending(dir.path(), "alpha");
+    let b = project_pending(dir.path(), "beta");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0]["id"], json!(a_id));
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0]["id"], json!(b_id));
+
+    // Omitted project with several registered: an error listing them,
+    // and nothing is emitted.
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved"}"#);
+    assert_eq!(r["ok"], json!(false));
+    let err = r["error"].as_str().unwrap();
+    assert!(err.contains("alpha"), "{err}");
+    assert!(err.contains("beta"), "{err}");
+    assert_eq!(project_pending(dir.path(), "alpha").len(), 1);
+    assert_eq!(project_pending(dir.path(), "beta").len(), 1);
+
+    // An unknown project: an error naming it.
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":"nope"}"#);
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["error"].as_str().unwrap().contains("nope"));
+
+    // A non-string project field: an error.
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":5}"#);
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["error"].as_str().unwrap().contains("`project`"));
+
+    // A malformed line keeps the bad command reply.
+    let r = all_reply("{not json");
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["error"].as_str().unwrap().contains("bad command"));
+
+    // Omitted project with exactly one registered: the sole project.
+    write_registry(dir.path(), &[("alpha", &alpha)]);
+    let r = all_reply(r#"{"cmd":"emit","kind":"ci.run.finished"}"#);
+    assert_eq!(r["ok"], json!(true));
+    let c_id = r["event_id"].as_str().unwrap().to_owned();
+    let a = project_pending(dir.path(), "alpha");
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1]["id"], json!(c_id));
+    assert_eq!(project_pending(dir.path(), "beta").len(), 1);
+
+    // No projects registered: an error naming the registry path.
+    write_registry(dir.path(), &[]);
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved"}"#);
+    assert_eq!(r["ok"], json!(false));
+    assert!(r["error"]
+        .as_str()
+        .unwrap()
+        .contains(registry.to_str().unwrap()));
+}
+
+#[test]
+fn handle_line_all_projects_star_fans_out_to_every_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = project_config(dir.path(), "alpha");
+    let beta = project_config(dir.path(), "beta");
+    let registry = write_registry(dir.path(), &[("alpha", &alpha), ("beta", &beta)]);
+    let _env = EnvGuard::registry(&registry);
+
+    // "*" applies the command to every registered project and replies one
+    // line with each project's own reply.
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":"*"}"#);
+    assert_eq!(r["ok"], json!(true));
+    let projects = &r["projects"];
+    assert_eq!(projects.as_object().unwrap().len(), 2);
+    assert_eq!(projects["alpha"]["ok"], json!(true));
+    assert_eq!(projects["beta"]["ok"], json!(true));
+    let a_id = projects["alpha"]["event_id"].as_str().unwrap().to_owned();
+    let b_id = projects["beta"]["event_id"].as_str().unwrap().to_owned();
+
+    // Each event landed only in its own project's inbox.
+    let a = project_pending(dir.path(), "alpha");
+    let b = project_pending(dir.path(), "beta");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0]["id"], json!(a_id));
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0]["id"], json!(b_id));
+
+    // A project whose config does not load gets an error reply of its
+    // own; the aggregate ok is false and the healthy project still got
+    // its event.
+    let ghost = dir.path().join("ghost/fabricate.toml");
+    write_registry(dir.path(), &[("alpha", &alpha), ("ghost", &ghost)]);
+    let r = all_reply(r#"{"cmd":"emit","kind":"spec.saved","project":"*"}"#);
+    assert_eq!(r["ok"], json!(false));
+    assert_eq!(r["projects"]["alpha"]["ok"], json!(true));
+    assert_eq!(r["projects"]["ghost"]["ok"], json!(false));
+    assert!(r["projects"]["ghost"]["error"].as_str().is_some());
+    assert_eq!(project_pending(dir.path(), "alpha").len(), 2);
 }

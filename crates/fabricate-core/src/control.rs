@@ -12,8 +12,10 @@
 //! nothing. Nothing here changes a lane directly, and there are no timers
 //! (docs/RULES.md §1).
 
+use std::path::Path;
+
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,6 +23,8 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::event::Event;
 use crate::inbox::Inbox;
+use crate::mcp;
+use crate::projects;
 use crate::worktree;
 
 /// One control command, tagged by its `cmd` field.
@@ -132,6 +136,121 @@ fn handle(cfg: &Config, line: &str) -> Result<String, String> {
             reason,
             by,
         } => resolve_reply(cfg, &ticket, &decision, reason.as_deref(), by.as_deref()),
+    }
+}
+
+/// The multiplexed [`handle_line`]: no factory config of its own, every
+/// registered project served from the `FABRICATE_PROJECTS` registry,
+/// re-read on every line, so projects added or removed while a listener
+/// runs are seen. Same contract as [`handle_line`]: one single-line JSON
+/// reply, never panics, never returns an empty string.
+///
+/// The optional top-level `project` field routes the command: a name
+/// loads that registered project's config (an unknown name is an error
+/// reply naming the project), an omitted one follows the 1C rule (the
+/// sole registered project when exactly one is registered, an error
+/// reply listing the registered names when several, an error reply
+/// naming the registry path when none are registered or the registry is
+/// unreadable), and `"*"` applies the command to every registered
+/// project in registry order and replies one line
+/// `{"ok":<all ok>,"projects":{"<name>":<that project's reply>,...}}`.
+/// The command itself runs through [`handle_line`] on the resolved
+/// project's config, so replies and command semantics are exactly the
+/// single-project ones and the event lands only in that project's inbox.
+pub fn handle_line_all_projects(line: &str) -> String {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": format!("bad command: {e}") }).to_string(),
+    };
+    match route_all_projects(&value, line) {
+        Ok(reply) => reply,
+        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+/// The routing of [`handle_line_all_projects`]: read the optional
+/// top-level `project` field (a non-string is an error reply) and
+/// resolve the target project(s).
+fn route_all_projects(value: &Value, line: &str) -> Result<String, String> {
+    let name = match value.get("project") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(v) => {
+            return Err(format!(
+                "the `project` field must be a string, got {}",
+                json_type(v)
+            ))
+        }
+    };
+    let path = projects::registry_path_from_env()?;
+    match name {
+        Some("*") => star_reply(&path, line),
+        Some(n) => {
+            let (_, cfg) = mcp::load_project_config(&path, Some(n)).map_err(|e| e.message)?;
+            Ok(handle_line(&cfg, line))
+        }
+        None => {
+            let reg = projects::load_checked(&path).map_err(|e| e.to_string())?;
+            match reg.projects.len() {
+                0 => Err(format!(
+                    "no projects are registered at {}; add one with `fabricated projects add`",
+                    path.display()
+                )),
+                1 => {
+                    let name = &reg.projects[0].name;
+                    let (_, cfg) =
+                        mcp::load_project_config(&path, Some(name)).map_err(|e| e.message)?;
+                    Ok(handle_line(&cfg, line))
+                }
+                _ => {
+                    let names: Vec<&str> = reg.projects.iter().map(|p| p.name.as_str()).collect();
+                    Err(format!(
+                        "`project` is required: several projects are registered ({})",
+                        names.join(", ")
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// `"*"`: apply the command to every registered project in registry
+/// order and reply one line with each project's own reply; `ok` is true
+/// only when every project's reply is ok. A project whose config does
+/// not load gets an error reply of its own and keeps the others going.
+fn star_reply(path: &Path, line: &str) -> Result<String, String> {
+    let reg = projects::load_checked(path).map_err(|e| e.to_string())?;
+    if reg.projects.is_empty() {
+        return Err(format!(
+            "no projects are registered at {}; add one with `fabricated projects add`",
+            path.display()
+        ));
+    }
+    let mut replies = serde_json::Map::new();
+    let mut all_ok = true;
+    for p in &reg.projects {
+        let reply = match mcp::load_project_config(path, Some(&p.name)) {
+            Ok((_, cfg)) => handle_line(&cfg, line),
+            Err(e) => json!({ "ok": false, "error": e.message }).to_string(),
+        };
+        let v: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            all_ok = false;
+        }
+        replies.insert(p.name.clone(), v);
+    }
+    Ok(json!({ "ok": all_ok, "projects": replies }).to_string())
+}
+
+/// The JSON type of a value, for the `project` field's error reply.
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+        Value::String(_) => "a string",
     }
 }
 

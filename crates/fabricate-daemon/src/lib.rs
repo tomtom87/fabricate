@@ -35,6 +35,7 @@
 //! fabricated --config fabricate.toml resolve <ticket> pass|fail [--reason R] [--by NAME]
 //! fabricated --config fabricate.toml run
 //! fabricated --all-projects run
+//! fabricated --all-projects control
 //! fabricated --all-projects webhook [--listen <addr>]
 //! fabricated --config fabricate.toml pm decide <ticket> approve|revise|respec [--note N] [--by NAME]
 //! fabricated --config fabricate.toml pm brief <ticket> [--shareable]
@@ -106,6 +107,23 @@
 //! other event. It is a long-running process: it blocks in `accept()` with
 //! a thread per connection, takes no lock, and changes no state except by
 //! emitting events.
+//!
+//! `--all-projects control` is the multiplexed control socket (Unix
+//! only): no factory config of its own, it listens on the registry
+//! file's directory joined with `control-all.sock` and serves every
+//! project in the `FABRICATE_PROJECTS` registry, re-read on every
+//! command line, so projects added or removed while the listener runs
+//! are seen. Each line carries an optional top-level `project` field:
+//! a name routes the command to that project, an omitted one follows
+//! the 1C rule (the sole registered project, an error listing the
+//! names when several, an error naming the registry path when none),
+//! and `"*"` applies the command to every registered project and
+//! replies one line with each project's own reply. The command itself
+//! runs through `control::handle_line` on the resolved project's
+//! config, so replies and per-project inbox isolation are exactly the
+//! single-project ones. It blocks in `accept()` with a thread per
+//! connection, takes no lock, and changes no state except by emitting
+//! events.
 //!
 //! `control --http <addr> --token-env <VAR>` is the remote HTTP control
 //! listener (s48a): it answers `POST /api/v1/call` with the `gui_api`
@@ -247,7 +265,7 @@ mod multiplex;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa init [<path>] | qa status <request_id> | run | --all-projects run | --all-projects mcp | --all-projects webhook [--listen <addr>]>";
+const USAGE: &str = "usage: fabricated [--config <fabricate.toml> | --project <name> | --all-projects | --remote <name>] <emit <kind> [--source S] [--payload JSON] | finish <lane> <event_id> [--status ok|failed] | open <ticket> [--base REF] | close <ticket> | issue <number> [--ticket T] [--no-open] | drain | state | tickets | ticket <id> | config [set <key> <json-value> [--dry-run]] | plugins [list [--kind K] | add <name> <kind> <source> [--version V] [--disabled] [--dry-run] | remove <name> [--dry-run] | enable <name> [--dry-run] | disable <name> [--dry-run]] | projects [list | add <name> <config> [--dry-run] | remove <name> [--dry-run] | use <name> [--dry-run] | status [--json]] | remotes [list | add <name> <url> --token-env <VAR> | remove <name> | test <name>] | metrics [--since-ms MS] | project-status | graph [--modules] | log [--last N] [--kind K] | probe [--lan] [--targets <spec>] | lint <spec.md> | work <lane> [--drain] | webhook | control [--http <addr> --token-env <VAR>] | mcp | wizard | calibrate [--set <file>] | recipe <check <recipe> | run <recipe> [--out FILE] [--work DIR] [--keep] | verify <recipe> <report>> | resolve <ticket> pass|fail [--reason R] [--by NAME] | watchdog [--requeue] [--max-age SECS] [--pending-grace SECS] | pm <decide <ticket> approve|revise|respec [--note N] [--by NAME] | brief <ticket> [--shareable] | template> | call <method> [<json-params>] | land [<ref>] [--ref <ref>] [--patch <patch>] [--mode land|check] [--job <name>]... [--target <name>]... | onboard [<path>] [--pr] [--branch <name>] | qa init [<path>] | qa status <request_id> | run | --all-projects run | --all-projects mcp | --all-projects control | --all-projects webhook [--listen <addr>]>";
 
 /// The `fabricated` entry point: run the command named by `args` (the
 /// process arguments without the program name). Errors are printed as
@@ -335,6 +353,8 @@ fn real_main(args: &[String]) -> Res<()> {
         match rest.as_slice() {
             ["run"] => return run_all_projects(),
             ["mcp"] => return mcp_all_projects(),
+            #[cfg(unix)]
+            ["control"] => return control_all_projects(),
             ["webhook"] => return webhook_all_projects(None),
             ["webhook", "--listen", addr] => return webhook_all_projects(Some(addr)),
             _ => return Err(USAGE.into()),
@@ -1597,6 +1617,86 @@ fn control(cfg: &Config) -> Res<()> {
                     Err(_) => break,
                 };
                 let reply = fabricate_core::control::handle_line(&cfg, &line);
+                if writeln!(out, "{reply}").is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// `--all-projects control` (Unix only): the multiplexed control socket.
+/// No factory config of its own: it listens on the registry file's
+/// directory joined with `control-all.sock` and serves every project in
+/// the `FABRICATE_PROJECTS` registry, re-read on every command line, so
+/// projects added or removed while the listener runs are seen. It
+/// creates the socket's directory with mode 0700, refuses a live
+/// socket, replaces a stale one, sets the socket mode 0600, prints the
+/// same `{"status":"listening","socket":...}` line as `control`, then
+/// answers each line with
+/// [`fabricate_core::control::handle_line_all_projects`] — a thread per
+/// connection, blocking in `accept()`, no timers.
+#[cfg(unix)]
+fn control_all_projects() -> Res<()> {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let registry = fabricate_core::projects::registry_path_from_env()?;
+    // The registry's directory; a bare registry file name sits in the
+    // current directory.
+    let dir = match registry.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let sock = dir.join("control-all.sock");
+    // The directory is private even before the socket's own mode is set.
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    if sock.exists() {
+        match UnixStream::connect(&sock) {
+            Ok(_) => {
+                return Err(
+                    format!("a control socket is already in use at {}", sock.display()).into(),
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                // A dead listener's file: replace it.
+                std::fs::remove_file(&sock)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let listener = UnixListener::bind(&sock)?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    print(&json!({ "status": "listening", "socket": sock }))?;
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fabricated: accept: {e}");
+                continue;
+            }
+        };
+        std::thread::spawn(move || {
+            let writer = match stream.try_clone() {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("fabricated: {e}");
+                    return;
+                }
+            };
+            let conn = std::io::BufReader::new(stream);
+            // Unbuffered: each reply must reach the client before the next
+            // line is read.
+            let mut out = writer;
+            for line in conn.lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                let reply = fabricate_core::control::handle_line_all_projects(&line);
                 if writeln!(out, "{reply}").is_err() {
                     break;
                 }
