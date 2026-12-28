@@ -452,7 +452,15 @@ The feed builders `qa::format_atom_feed` and
 `qa::format_cloudevents_feed` render the finished records (those with a
 verdict) as an Atom 1.0 XML feed or a CloudEvents 1.0 JSON array,
 respectively: verdicts and scrubbed excerpts only, never the request's
-patch, never a secret. They are pure and are served over HTTP by L16b.
+patch, never a secret. They are pure, and L16b serves them over HTTP on
+the remote control API: `GET /api/v1/feed.atom`
+(`Content-Type: application/atom+xml`) and `GET /api/v1/notifications`
+(`Content-Type: application/cloudevents-batch+json`), behind the same
+Bearer check as `POST /api/v1/call` — a missing or wrong token, or an
+empty server token, is answered 401 before the path is consulted, and a
+non-GET on either feed path is 405. The feeds carry only the finished
+records' verdicts and scrubbed excerpts, and answer 200 with an empty
+feed when the selected project's config or QA records cannot be read.
 
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and

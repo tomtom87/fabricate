@@ -10,6 +10,10 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fabricate_core::config::Config;
+use fabricate_core::qa::{
+    format_atom_feed, format_cloudevents_feed, QaMode, QaRecord, QaRequest, QaState,
+};
 use fabricate_core::{gui_api, inbox::Inbox, projects, remote_api};
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -117,6 +121,74 @@ fn status_of(response: &str) -> u16 {
 fn body_of(response: &str) -> Value {
     let body = response.split_once("\r\n\r\n").expect("a response body").1;
     serde_json::from_str(body).expect("the response body is json")
+}
+
+/// The raw response body (the part after the blank line), unparsed.
+fn body_text(response: &str) -> String {
+    response
+        .split_once("\r\n\r\n")
+        .expect("a response body")
+        .1
+        .to_owned()
+}
+
+/// The value of the first `name` header of a raw response (case
+/// insensitive); empty when absent.
+fn header_of(response: &str, name: &str) -> String {
+    let head = response
+        .split_once("\r\n\r\n")
+        .map(|(h, _)| h)
+        .unwrap_or("");
+    head.lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// One `GET path`; `auth` is the bearer token, or `None` for no
+/// Authorization header at all.
+fn get_request(addr: SocketAddr, path: &str, auth: Option<&str>) -> String {
+    let auth_header = match auth {
+        Some(t) => format!("Authorization: Bearer {t}\r\n"),
+        None => String::new(),
+    };
+    raw_request(
+        addr,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}Connection: close\r\n\r\n"
+        ),
+    )
+}
+
+/// The Atom feed with its `<updated>` timestamps blanked: the server
+/// stamps the feed with its own clock, so the body is compared to the
+/// local `format_atom_feed` output modulo the timestamps.
+fn blank_updated(s: &str) -> String {
+    s.lines()
+        .map(|l| {
+            if l.starts_with("<updated>") {
+                "<updated>?</updated>"
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The CloudEvents batch with each event's `time` zeroed: the server
+/// stamps the events with its own clock, so the body is compared to the
+/// local `format_cloudevents_feed` output modulo the times.
+fn zeroed_times(s: &str) -> String {
+    let mut events: Vec<Value> = serde_json::from_str(s).expect("a JSON array of events");
+    for ev in &mut events {
+        ev["time"] = json!("?");
+    }
+    serde_json::to_string(&events).expect("the events serialize")
 }
 
 #[test]
@@ -370,6 +442,275 @@ fn unknown_method_wrong_path_get_and_bad_json() {
         .as_str()
         .unwrap()
         .contains("bad json"));
+}
+
+/// L16b HTTP feeds (specs/qa-http-feeds.md): the authenticated
+/// `GET /api/v1/feed.atom` and `GET /api/v1/notifications` serve the
+/// selected project's finished QA records as a scrubbed Atom feed and a
+/// CloudEvents batch: one entry per record with a verdict, in record
+/// order, carrying the verdicts and scrubbed excerpts only — never the
+/// request's patch, never a secret's value. A record without a verdict
+/// is omitted; a non-GET on either feed path is 405.
+#[test]
+fn feed_atom_and_notifications_serve_scrubbed_finished_records() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    // A `[secrets]` entry in the selected project's config, backed by a
+    // secret file: the server re-reads the config per request, so the
+    // rewrite is picked up without a restart.
+    let secret = "s3cr3t-feed-value";
+    let secret_file = dir.join("feed-secret.txt");
+    std::fs::write(&secret_file, format!("{secret}\n")).unwrap();
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n[secrets.feed_secret]\nfile = \"{sec}\"\n",
+            sec = secret_file.display()
+        ),
+    )
+    .unwrap();
+
+    // Three records under the selected project's state root: a finished
+    // pass, a finished fail whose excerpt carries the raw secret and an
+    // `&` (and whose request carries a patch), and a queued record with
+    // no verdict.
+    let qa_dir = dir.join("a").join("state").join("state").join("qa");
+    std::fs::create_dir_all(&qa_dir).unwrap();
+    let rec_pass = QaRecord {
+        request_id: "qa-000001".to_owned(),
+        state: QaState::Passed,
+        request: QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("feed-pass".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "a".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("pass".to_owned()),
+        commit: Some("aaa111".to_owned()),
+        checks: None,
+        excerpt: None,
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    let rec_fail = QaRecord {
+        request_id: "qa-000002".to_owned(),
+        state: QaState::Failed,
+        request: QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("feed-fail".to_owned()),
+            patch: Some("MARKER-PATCH-TEXT".to_owned()),
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "a".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("fail".to_owned()),
+        commit: Some("bbb222".to_owned()),
+        checks: None,
+        excerpt: Some(format!("boom: token={secret} & more")),
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    let rec_queued = QaRecord {
+        request_id: "qa-000003".to_owned(),
+        state: QaState::Queued,
+        request: QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("feed-queued".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "a".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: None,
+        commit: None,
+        checks: None,
+        excerpt: None,
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    for rec in [&rec_pass, &rec_fail, &rec_queued] {
+        std::fs::write(
+            qa_dir.join(format!("{}.json", rec.request_id)),
+            serde_json::to_string(rec).unwrap(),
+        )
+        .unwrap();
+    }
+    let records = vec![rec_pass.clone(), rec_fail.clone(), rec_queued.clone()];
+
+    // The config the server reads per request: the same file, resolved
+    // the same way.
+    let cfg = Config::load_resolved(&cfg_path).unwrap();
+
+    // GET /api/v1/feed.atom: 200, application/atom+xml, the
+    // `format_atom_feed` output of the finished records, modulo the
+    // server's own `<updated>` timestamps.
+    let resp = get_request(r.addr, "/api/v1/feed.atom", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(
+        header_of(&resp, "content-type"),
+        "application/atom+xml",
+        "{resp}"
+    );
+    let body = body_text(&resp);
+    assert_eq!(
+        blank_updated(&body),
+        blank_updated(&format_atom_feed(&cfg, &records, 0)),
+        "the atom feed body:\n{body}"
+    );
+    assert!(
+        body.contains("qa-000001: pass"),
+        "the feed lacks the pass title:\n{body}"
+    );
+    assert!(
+        body.contains("qa-000002: fail"),
+        "the feed lacks the fail title:\n{body}"
+    );
+    assert!(
+        !body.contains("qa-000003"),
+        "the feed carries the verdict-less record:\n{body}"
+    );
+    assert!(
+        body.contains("[redacted]"),
+        "the feed does not carry `[redacted]`:\n{body}"
+    );
+    assert!(
+        body.contains("&amp;"),
+        "the feed does not escape `&`:\n{body}"
+    );
+    assert!(
+        !body.contains(secret),
+        "the feed carries the raw secret:\n{body}"
+    );
+    assert!(
+        !body.contains("MARKER-PATCH-TEXT"),
+        "the feed carries the patch:\n{body}"
+    );
+
+    // GET /api/v1/notifications: 200,
+    // application/cloudevents-batch+json, the `format_cloudevents_feed`
+    // output of the finished records, modulo the server's own `time`.
+    let resp = get_request(r.addr, "/api/v1/notifications", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(
+        header_of(&resp, "content-type"),
+        "application/cloudevents-batch+json",
+        "{resp}"
+    );
+    let body = body_text(&resp);
+    assert_eq!(
+        zeroed_times(&body),
+        zeroed_times(&format_cloudevents_feed(&cfg, &records, 0)),
+        "the notifications body:\n{body}"
+    );
+    let events: Vec<Value> =
+        serde_json::from_str(&body).expect("the notifications body is a JSON array");
+    assert_eq!(events.len(), 2, "expected two events:\n{body}");
+    let pass_ev = events
+        .iter()
+        .find(|e| e["id"] == json!("qa-000001"))
+        .unwrap_or_else(|| panic!("no event for qa-000001:\n{body}"));
+    assert_eq!(pass_ev["specversion"], json!("1.0"), "{pass_ev:?}");
+    assert_eq!(pass_ev["type"], json!("qa.finished"), "{pass_ev:?}");
+    assert_eq!(pass_ev["data"]["verdict"], json!("pass"), "{pass_ev:?}");
+    assert_eq!(pass_ev["data"]["commit"], json!("aaa111"), "{pass_ev:?}");
+    assert_eq!(pass_ev["data"]["mode"], json!("land"), "{pass_ev:?}");
+    let fail_ev = events
+        .iter()
+        .find(|e| e["id"] == json!("qa-000002"))
+        .unwrap_or_else(|| panic!("no event for qa-000002:\n{body}"));
+    assert_eq!(fail_ev["specversion"], json!("1.0"), "{fail_ev:?}");
+    assert_eq!(fail_ev["type"], json!("qa.finished"), "{fail_ev:?}");
+    assert_eq!(fail_ev["data"]["verdict"], json!("fail"), "{fail_ev:?}");
+    assert_eq!(fail_ev["data"]["commit"], json!("bbb222"), "{fail_ev:?}");
+    assert_eq!(fail_ev["data"]["mode"], json!("check"), "{fail_ev:?}");
+    let excerpt = fail_ev["data"]["excerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("[redacted]"),
+        "the excerpt does not carry `[redacted]`: {excerpt:?}"
+    );
+    assert!(
+        !body.contains(secret),
+        "the feed carries the raw secret:\n{body}"
+    );
+    assert!(
+        !body.contains("MARKER-PATCH-TEXT"),
+        "the feed carries the patch:\n{body}"
+    );
+
+    // A non-GET on either feed path is 405.
+    for path in ["/api/v1/feed.atom", "/api/v1/notifications"] {
+        let resp = raw_request(
+            r.addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(status_of(&resp), 405, "{resp}");
+    }
+}
+
+/// L16b HTTP feeds (specs/qa-http-feeds.md): the feed paths sit behind
+/// the same bearer check as `POST /api/v1/call`: a `GET` on either feed
+/// path without an `Authorization` header, with a wrong bearer token, or
+/// against a server started with an empty token is answered 401
+/// `{"error":"unauthorized"}` before the path is consulted.
+#[test]
+fn feeds_without_or_with_wrong_bearer_token_are_401() {
+    let r = Rig::new();
+    for path in ["/api/v1/feed.atom", "/api/v1/notifications"] {
+        // No Authorization header at all.
+        let resp = get_request(r.addr, path, None);
+        assert_eq!(status_of(&resp), 401, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "unauthorized");
+
+        // A wrong bearer token.
+        let resp = get_request(r.addr, path, Some("wrong-token"));
+        assert_eq!(status_of(&resp), 401, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "unauthorized");
+    }
+
+    // A server started with an empty token refuses the feed paths too.
+    let dir = tempdir().unwrap();
+    let registry = dir.path().join("projects.toml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        remote_api::serve_http(listener, registry, String::new(), Duration::from_secs(10));
+    });
+    for path in ["/api/v1/feed.atom", "/api/v1/notifications"] {
+        let resp = get_request(addr, path, Some("anything"));
+        assert_eq!(status_of(&resp), 401, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "unauthorized");
+    }
 }
 
 #[test]
