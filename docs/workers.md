@@ -491,9 +491,98 @@ kind = "qa.requested"
 lane = "qa"
 ```
 
+**Grinder job (L17).** When a started record's `jobs` include
+`grinder`, the runner runs the static call-tree/DRY scan of the
+scratch worktree, plus the coverage, the bench comparison, and the
+defensive security audit, and records the result on the record (and on
+every record that shares the run). `[qa.grinder] enabled = false` (the
+default) records `grinder: {"status": "skipped", "reason": "grinder
+disabled"}` with every detail field absent; otherwise the record
+carries `grinder: {"status": "ran", "coverage_pct"?, "hotspots":
+[...], "deep_calls": [...], "dry_dupes": [...], "bench_regressions":
+[...], "security_findings": [...]}` with the detail fields set and the
+reason absent. The static scan reads every regular file under the
+scratch worktree whose extension is one of `rs`, `go`, `js`, `jsx`,
+`ts`, `tsx`, `py`, `c`, `h`, `cpp`, `sh` (skipping the `.git` entry
+and files that are not valid UTF-8), in relative-path order, strips
+`//` and `/* */` comments (preserving newlines, so line numbers stay
+stable), and tokenizes as maximal runs of `[A-Za-z0-9_.$]` plus one
+token per remaining non-whitespace character, each with its 1-based
+line. A function is a token `fn`, `function`, or `def` followed by an
+identifier and `(`, its body the tokens after the parameters' `)` to
+the matching `}` (to end of file when there is no `}`); nested
+definitions are extracted too. A call is an identifier token
+immediately followed by `(`, excluding the definition's own name and
+the keywords `if`, `for`, `while`, `match`, `switch`, `catch`,
+`return`, `fn`, `function`, `def`. `deep_calls` (sorted,
+deduplicated) is the functions whose static call-chain depth exceeds
+`[qa.grinder] max_call_depth` (default 12; the depth is `1 +` the
+maximum depth of the defined functions called, unknown names
+contributing 0, a memoized DFS with an on-stack cycle guard) plus the
+functions on a call-graph cycle (a self-call or a reachability back to
+itself); `hotspots` (sorted, deduplicated) is `deep_calls` plus the
+functions with fan-out (distinct called names) of at least 10.
+`dry_dupes` is the duplicated token blocks: over every file's token
+stream, every window of exactly `[qa.grinder] dry_min_tokens` (default
+40) tokens whose exact token sequence occurs at two or more distinct
+`(file, start)` positions across all files — one entry per distinct
+sequence, `tokens` the window size, `places` the sorted, deduplicated
+`<relpath>:<line>` of every occurrence (the line of the window's first
+token), entries in first-place order. `coverage_pct` is parsed from
+`<scratch>/grinder-coverage.json` only when `[qa.grinder]
+coverage` is true: first as a JSON object's numeric `coverage_pct`
+(else its numeric `line_rate`), else the first line carrying a
+`coverage_pct` or `line_rate` key followed by `:` or `=` and a
+number; absent when the file is missing or unreadable, or no number
+is found. `bench_regressions` is the metrics of
+`<scratch>/grinder-bench.json` (a lenient JSON object; unknown keys
+and non-numeric values ignored) — `p50_latency_ms`,
+`p95_latency_ms`, `p99_latency_ms`, `peak_rss_kb`, `cpu_pct`, in that
+fixed order — that exceed the saved main baseline
+`<state_root>/state/qa/grinder-baseline.json` (the same lenient
+shape) by more than 10% (strict: `actual * 100 > baseline * 110`),
+each entry `{"metric", "baseline", "actual", "pct"}` with `pct` the
+regression as a percentage over the baseline; `[]` when the bench
+file or the baseline is missing, unreadable, or malformed, or no
+metric exceeds. `security_findings` is the defensive local audit for
+the configured `[qa.grinder] security_checks`, in config order (a
+name the grinder does not implement produces no findings): `headers`
+flags each of the four required headers (`Content-Security-Policy`,
+`X-Content-Type-Options`, `X-Frame-Options`,
+`Strict-Transport-Security`) absent case-insensitively from
+`<scratch>/grinder-security/headers.json` as `missing
+<Header-Name>`; `authz` flags each entry of the
+`<scratch>/grinder-security/endpoints.json` array (lenient `{path,
+protected, status, authenticated}`) in file order with `protected`
+true, a `status` in 200..=299, and `authenticated` false as
+`protected endpoint <path> answered <status> without credentials`;
+`secrets` flags, in scanned-file order then line order, each scanned
+line matching a secret-named key (`password`, `passwd`, `secret`,
+`api_key`, `apikey`, `access_key`, `private_key`, `token`,
+case-insensitive, whole word) assigned a quoted value that is not a
+placeholder (`<...>`, all `x`/`X`/`*`, `changeme`, `change_me`,
+`example`, `redacted`, `dummy`, `placeholder` case-insensitive, or a
+value starting with `$` or containing `${`) as `hardcoded secret at
+<relpath>:<line>: <name> = "[redacted]"` — the value is never
+included, replaced by `[redacted]`; `owasp` flags, in scanned-file
+order then line order, one finding per matched pattern per scanned
+line containing `eval(` (pattern `eval`), or
+`dangerouslySetInnerHTML` (pattern `dangerouslySetInnerHTML`), or a
+SQL keyword (`select`, `insert`, `update`, `delete`, case-insensitive,
+word boundary) together with a `+` outside quotes and at least one
+quoted string (pattern `sql-concatenation`), as `<pattern> at
+<relpath>:<line>`; a missing or malformed `headers.json` or
+`endpoints.json` produces no findings for that check. Grinder findings
+never fail a run and never change the verdict: a grinder-only record
+(no `ci`) ends `passed` with verdict `pass`, and records whose jobs do
+not include `grinder` carry no `grinder` field.
+
 Tests: `crates/fabricate-core/tests/qa.rs` (the qa-stage scheduler: the
 reserved land slot, the request path, and CI auto-detect of
 `[[qa.checks]]`),
+`crates/fabricate-core/tests/grinder.rs` (the grinder job: deep
+recursion, hotspots, duplicated blocks, the skipped and absent
+forms),
 `crates/fabricate-core/tests/worker.rs` (handoff, exclusive claims,
 replays, a slow reviewer does not block routing), the flow scenarios
 [F6](flow/F6-spec-plan-grill.md) and [F7](flow/F7-coder-hooks.md).

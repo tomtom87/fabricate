@@ -260,6 +260,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -1826,6 +1827,7 @@ fn email_reporter_formats_scrubbed_summary_without_secrets() {
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
 
     // The summary carries the identity, the verdict and the scrubbed
@@ -2323,6 +2325,7 @@ file = "{sec}"
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     let rec_fail = QaRecord {
         request_id: "qa-000002".to_owned(),
@@ -2349,6 +2352,7 @@ file = "{sec}"
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     let rec_queued = QaRecord {
         request_id: "qa-000003".to_owned(),
@@ -2375,6 +2379,7 @@ file = "{sec}"
         testgen: None,
         eval: None,
         browser: None,
+        grinder: None,
     };
     let records = vec![rec_pass, rec_fail, rec_queued];
     let now_ms = 1_700_000_000_000;
