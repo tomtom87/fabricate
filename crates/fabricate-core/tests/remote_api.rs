@@ -14,7 +14,8 @@ use std::time::Duration;
 use fabricate_core::config::Config;
 use fabricate_core::event::Event;
 use fabricate_core::qa::{
-    format_atom_feed, format_cloudevents_feed, QaDepsFinding, QaMode, QaRecord, QaRequest, QaState,
+    format_atom_feed, format_cloudevents_feed, QaDepsFinding, QaFailure, QaGrinderBenchRegression,
+    QaGrinderResult, QaGrinderSecurityFinding, QaMode, QaRecord, QaRequest, QaState,
 };
 use fabricate_core::{gui_api, inbox::Inbox, projects, remote_api};
 use serde_json::{json, Value};
@@ -2330,6 +2331,243 @@ fn metrics_expose_factory_telemetry_from_seeded_events() {
     }
 }
 
+/// The remaining `/metrics` factory series derive from recorded state
+/// (GH-149, specs/health-observability.md): the grinder baseline latency
+/// and RSS from `grinder-baseline.json`, the latest `ran` grinder run's
+/// bench regressions and hotspot count, the grinder security findings
+/// folded into the advisories series, the flake rate over the QA records'
+/// failure packets, the open tickets by stage, and the `/land` verdicts
+/// from the `land.passed` and `land.failed` events. Missing or malformed
+/// sources never fail the scrape.
+#[test]
+fn metrics_expose_grinder_flake_open_tickets_and_land_series() {
+    let r = Rig::new();
+    let dir = r.dir();
+    let state_root = dir.join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+
+    let seeded = |id: &str, kind: &str, at_ms: u64, payload: Value| {
+        inbox
+            .emit(&Event {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                source: "test".to_owned(),
+                payload,
+                emitted_at_ms: at_ms,
+            })
+            .unwrap()
+    };
+    // The /land verdicts: two passed, one failed.
+    seeded(
+        "land-passed-1",
+        "land.passed",
+        5_000,
+        json!({ "request_id": "qa-000010" }),
+    );
+    seeded(
+        "land-passed-2",
+        "land.passed",
+        5_001,
+        json!({ "request_id": "qa-000011" }),
+    );
+    seeded(
+        "land-failed-1",
+        "land.failed",
+        5_002,
+        json!({ "request_id": "qa-000012" }),
+    );
+
+    // The grinder baseline.
+    let qa_dir = state_root.join("state").join("qa");
+    std::fs::create_dir_all(&qa_dir).unwrap();
+    std::fs::write(
+        qa_dir.join("grinder-baseline.json"),
+        r#"{"p50_latency_ms":100.0,"p95_latency_ms":200.0,"p99_latency_ms":300.0,"peak_rss_kb":5000.0,"cpu_pct":42.0}"#,
+    )
+    .unwrap();
+
+    // The latest QA record whose grinder status is "ran": one bench
+    // regression, three hotspots, one critical security finding, and
+    // three failure packets (two flaky) for the flake rate.
+    let rec = QaRecord {
+        request_id: "qa-000010".to_owned(),
+        state: QaState::Passed,
+        request: QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("grinder-seed".to_owned()),
+            patch: None,
+            jobs: vec!["grinder".to_owned()],
+            targets: vec![],
+            project: "a".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("pass".to_owned()),
+        commit: Some("ddd444".to_owned()),
+        checks: None,
+        excerpt: None,
+        failures: Some(vec![
+            QaFailure {
+                file: Some("a.rs".to_owned()),
+                line: Some(1),
+                test: Some("t1".to_owned()),
+                kind: "test".to_owned(),
+                repro_cmd: vec![],
+                new_vs_main: false,
+                flaky: true,
+            },
+            QaFailure {
+                file: Some("b.rs".to_owned()),
+                line: Some(2),
+                test: Some("t2".to_owned()),
+                kind: "test".to_owned(),
+                repro_cmd: vec![],
+                new_vs_main: true,
+                flaky: false,
+            },
+            QaFailure {
+                file: None,
+                line: None,
+                test: None,
+                kind: "check".to_owned(),
+                repro_cmd: vec![],
+                new_vs_main: false,
+                flaky: true,
+            },
+        ]),
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+        grinder: Some(QaGrinderResult {
+            status: "ran".to_owned(),
+            coverage_pct: Some(80.0),
+            hotspots: Some(vec![
+                "fn_a".to_owned(),
+                "fn_b".to_owned(),
+                "fn_c".to_owned(),
+            ]),
+            deep_calls: None,
+            dry_dupes: None,
+            bench_regressions: Some(vec![QaGrinderBenchRegression {
+                metric: "p95_latency_ms".to_owned(),
+                baseline: 200.0,
+                actual: 230.0,
+                pct: 15.0,
+            }]),
+            security_findings: Some(vec![QaGrinderSecurityFinding {
+                check: "headers".to_owned(),
+                message: "critical: missing header".to_owned(),
+            }]),
+            reason: None,
+        }),
+    };
+    std::fs::write(
+        qa_dir.join("qa-000010.json"),
+        serde_json::to_string(&rec).unwrap(),
+    )
+    .unwrap();
+
+    // One open ticket: a ticket record plus events that name it. The
+    // last event's kind prefix is the stage.
+    let tickets_dir = state_root.join("state").join("tickets");
+    std::fs::create_dir_all(&tickets_dir).unwrap();
+    std::fs::write(
+        tickets_dir.join("GH-200.json"),
+        serde_json::to_string(&json!({
+            "ticket": "GH-200",
+            "branch": "gh-200",
+            "path": "/tmp/gh-200",
+            "backend": "plain",
+            "reason": "test",
+            "base": null,
+            "event_id": "gh-200-open",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    seeded(
+        "gh-200-open",
+        "ticket.opened",
+        6_000,
+        json!({ "ticket": "GH-200" }),
+    );
+    seeded(
+        "gh-200-plan",
+        "plan.approved",
+        6_001,
+        json!({ "ticket": "GH-200" }),
+    );
+
+    let resp = get_request(r.addr, "/metrics", Some(TOKEN));
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    let metrics = body_text(&resp);
+
+    // The grinder baseline latency and RSS.
+    for line in [
+        "fabricate_grinder_baseline_latency_ms{metric=\"p50_latency_ms\"} 100",
+        "fabricate_grinder_baseline_latency_ms{metric=\"p95_latency_ms\"} 200",
+        "fabricate_grinder_baseline_latency_ms{metric=\"p99_latency_ms\"} 300",
+        "fabricate_grinder_baseline_rss_kb 5000",
+    ] {
+        assert!(metrics.contains(line), "missing {line}:\n{metrics}");
+    }
+
+    // The latest run's regression values.
+    for line in [
+        "fabricate_grinder_bench{metric=\"p95_latency_ms\",stat=\"baseline\"} 200",
+        "fabricate_grinder_bench{metric=\"p95_latency_ms\",stat=\"actual\"} 230",
+        "fabricate_grinder_bench{metric=\"p95_latency_ms\",stat=\"pct\"} 15",
+    ] {
+        assert!(metrics.contains(line), "missing {line}:\n{metrics}");
+    }
+
+    // The hotspot count.
+    assert!(
+        metrics.contains("fabricate_grinder_hotspots 3"),
+        "{metrics}"
+    );
+
+    // The grinder security finding, keyword-classified as critical, joins
+    // the advisories series.
+    assert!(
+        metrics.contains("fabricate_advisories_total{severity=\"critical\"} 1"),
+        "{metrics}"
+    );
+
+    // The flake rate: two flaky of three failure packets.
+    let rate_line = metrics
+        .lines()
+        .find(|l| l.starts_with("fabricate_flake_rate "))
+        .expect("the flake rate line");
+    let rate: f64 = rate_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((rate - 2.0 / 3.0).abs() < 1e-9, "the flake rate: {rate}");
+
+    // The open ticket, by stage.
+    assert!(
+        metrics.contains("fabricate_open_tickets{stage=\"plan\"} 1"),
+        "{metrics}"
+    );
+
+    // The /land verdicts.
+    assert!(
+        metrics.contains("fabricate_land_verdicts_total{result=\"passed\"} 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("fabricate_land_verdicts_total{result=\"failed\"} 1"),
+        "{metrics}"
+    );
+}
+
 /// Every line of the `remote-telemetry.jsonl` log beside the audit log
 /// parses as JSON, carries ts, endpoint and principal, and no secret
 /// value (GH-149, specs/health-observability.md); a directory standing
@@ -2356,6 +2594,48 @@ fn jsonl_telemetry_log_lines_parse_without_secrets() {
     )
     .unwrap();
 
+    // Recorded data that reaches the log: one claimed-to-finished job on
+    // a lane whose name is the secret (2000 ms), and one approved and one
+    // revised grill round. The lane name carries the secret into the
+    // telemetry line, so the scrub is actually exercised.
+    let state_root = dir.join("a").join("state");
+    let inbox = Inbox::open(&state_root).unwrap();
+    let seeded = |id: &str, kind: &str, at_ms: u64, payload: Value| {
+        inbox
+            .emit(&Event {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                source: "test".to_owned(),
+                payload,
+                emitted_at_ms: at_ms,
+            })
+            .unwrap()
+    };
+    seeded(
+        "tel-claim",
+        "job.claimed",
+        1_000,
+        json!({ "lane": secret, "event_id": "job-1", "slot": 0 }),
+    );
+    seeded(
+        "tel-finish",
+        "job.finished",
+        3_000,
+        json!({ "lane": secret, "event_id": "job-1", "status": "ok" }),
+    );
+    seeded(
+        "tel-approved",
+        "plan.approved",
+        4_000,
+        json!({ "ticket": "GH-1" }),
+    );
+    seeded(
+        "tel-revise",
+        "plan.revise",
+        4_001,
+        json!({ "ticket": "GH-1" }),
+    );
+
     // One hit on each endpoint: one telemetry line per request.
     for path in ["/healthz", "/metrics"] {
         let resp = get_request(r.addr, path, Some(TOKEN));
@@ -2363,7 +2643,8 @@ fn jsonl_telemetry_log_lines_parse_without_secrets() {
     }
 
     // The log beside the registry: every line parses as JSON, carries
-    // ts, endpoint and principal, and no secret value.
+    // ts, endpoint and principal, the factory telemetry matching the
+    // seeded events, and no secret value.
     let log_path = dir.join("remote-telemetry.jsonl");
     let log = std::fs::read_to_string(&log_path).expect("the telemetry log is written");
     let lines: Vec<&str> = log.lines().collect();
@@ -2379,6 +2660,21 @@ fn jsonl_telemetry_log_lines_parse_without_secrets() {
             v["principal"].is_string(),
             "line {i} carries the principal: {line}"
         );
+        // The per-lane cycle times: the lane name is the secret, so it is
+        // redacted to "[redacted]" in the log, and the durations match the
+        // seeded claimed-to-finished job.
+        let lane = &v["lanes"]["[redacted]"];
+        assert_eq!(lane["count"], 1, "line {i}: {line}");
+        assert_eq!(lane["total_ms"], 2000, "line {i}: {line}");
+        assert_eq!(lane["min_ms"], 2000, "line {i}: {line}");
+        assert_eq!(lane["max_ms"], 2000, "line {i}: {line}");
+        assert_eq!(lane["mean_ms"], 2000, "line {i}: {line}");
+        // The grill counters and the rejection rate over the decided
+        // rounds: one approved, one revised (rejected), rate 1/2.
+        assert_eq!(v["grill"]["approved"], 1, "line {i}: {line}");
+        assert_eq!(v["grill"]["rejected"], 1, "line {i}: {line}");
+        let rate = v["grill"]["rate"].as_f64().unwrap_or(f64::NAN);
+        assert!((rate - 0.5).abs() < 1e-9, "line {i} rate: {rate}");
     }
     assert!(
         !log.contains(secret),
@@ -2422,4 +2718,106 @@ fn healthz_and_metrics_disabled_by_config_return_404() {
     let resp = post_call(r.addr, Some(TOKEN), r#"{"method":"ping","params":{}}"#);
     assert_eq!(status_of(&resp), 200, "{resp}");
     assert_eq!(body_of(&resp)["ok"], true);
+}
+
+/// The probes resolve the selected project for the scope check
+/// (GH-149, specs/health-observability.md): a principal scoped to another
+/// project is refused 403 on both `/healthz` and `/metrics` when the
+/// selected project is outside its scope, and a principal scoped to the
+/// selected project gets 200 on both.
+#[test]
+fn healthz_and_metrics_scoped_principal_outside_scope_returns_403() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    // Register a second project so a principal can be scoped to a
+    // project other than the selected one ("a" stays selected).
+    let b = project(dir, "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-other\"\n\
+             token = \"scoped-other-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"b\"]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-sel\"\n\
+             token = \"scoped-sel-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"a\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // Scoped to "b", the selected project "a" is outside the scope: a
+    // uniform 403 on both probes.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some("scoped-other-token"));
+        assert_eq!(status_of(&resp), 403, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "forbidden");
+    }
+
+    // Scoped to the selected project "a": 200 on both probes.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some("scoped-sel-token"));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+    }
+}
+
+/// With no project selected, the probes serve only the system state
+/// (GH-149, specs/health-observability.md): an unscoped principal gets
+/// the system-only 200, and a scoped principal (whose scope is a list of
+/// projects) is refused 403 on both `/healthz` and `/metrics`, because
+/// there is no selected project in its scope to serve.
+#[test]
+fn probes_with_no_project_selected_refuse_scoped_principals() {
+    let r = Rig::new();
+    let dir = r.dir();
+
+    // Register "b", select it, then remove it: "a" stays registered and
+    // nothing is selected.
+    let b = project(dir, "b");
+    projects::add_project(&r.registry, "b", &b, false).unwrap();
+    projects::use_project(&r.registry, "b", false).unwrap();
+    projects::remove_project(&r.registry, "b", false).unwrap();
+
+    let cfg_path = dir.join("a").join("fabricate.toml");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{cfg_text}\n\
+             [remote]\n\
+             \n\
+             [[remote.principals]]\n\
+             id = \"scoped-a\"\n\
+             token = \"scoped-a-token\"\n\
+             role = \"viewer\"\n\
+             projects = [\"a\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // The unscoped legacy token: the system-only 200 on both probes.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some(TOKEN));
+        assert_eq!(status_of(&resp), 200, "{resp}");
+    }
+
+    // A scoped principal, with no project selected: the uniform 403 on
+    // both probes.
+    for path in ["/healthz", "/metrics"] {
+        let resp = get_request(r.addr, path, Some("scoped-a-token"));
+        assert_eq!(status_of(&resp), 403, "{resp}");
+        assert_eq!(body_of(&resp)["error"], "forbidden");
+    }
 }

@@ -414,9 +414,11 @@ fn audit(registry: &Path, project: Option<&str>, entry: &Value) {
 }
 
 /// Append one telemetry line — ts, endpoint, principal, role, project,
-/// ok and the fault reason when a derivation failed — to the
-/// `remote-telemetry.jsonl` log beside the audit log (specs/health-observability.md).
-/// A write failure is ignored: telemetry never breaks the request.
+/// ok, the fault reason when a derivation failed, and the factory
+/// telemetry (the per-lane cycle times and the grill counters with the
+/// rate) when a project was served — to the `remote-telemetry.jsonl` log
+/// beside the audit log (specs/health-observability.md). A write failure
+/// is ignored: telemetry never breaks the request.
 fn telemetry(
     registry: &Path,
     project: Option<&str>,
@@ -424,6 +426,7 @@ fn telemetry(
     principal: &Principal,
     ok: bool,
     fault: Option<&str>,
+    tel: Option<&ProbeTelemetry>,
 ) {
     let mut entry = json!({
         "ts": now_secs(),
@@ -435,6 +438,11 @@ fn telemetry(
     });
     if let Some(fault) = fault {
         entry["fault"] = json!(fault);
+    }
+    if let Some(tel) = tel {
+        let t = tel.json();
+        entry["lanes"] = t["lanes"].clone();
+        entry["grill"] = t["grill"].clone();
     }
     append_jsonl(registry, "remote-telemetry.jsonl", project, &entry)
 }
@@ -980,9 +988,14 @@ fn handle_request(
     } else {
         Vec::new()
     };
-    if targets
-        .iter()
-        .any(|t| !scope_allows(principal, Some(t.as_str())))
+    // A probe with no project selected serves only system state, so a
+    // scoped principal (whose scope is a list of projects) is refused:
+    // there is no selected project in its scope to serve.
+    let probe_refused = is_probe && targets.is_empty() && !principal.projects.is_empty();
+    if probe_refused
+        || targets
+            .iter()
+            .any(|t| !scope_allows(principal, Some(t.as_str())))
     {
         let audit_project = target_project.clone().or_else(|| targets.first().cloned());
         audit(
@@ -1356,13 +1369,8 @@ fn selected_probe_source(registry: &Path) -> Option<(String, crate::config::Conf
 /// one telemetry line; a telemetry write failure never fails the
 /// request.
 fn probe_response(path: &str, registry: &Path, principal: &Principal) -> Response {
-    let (project, cfg, state_root) = match selected_probe_source(registry) {
-        Some(source) => source,
-        None => (
-            String::new(),
-            placeholder_feed_config(),
-            registry.parent().map(Path::to_path_buf).unwrap_or_default(),
-        ),
+    let Some((project, cfg, state_root)) = selected_probe_source(registry) else {
+        return probe_system_only(path, registry, principal);
     };
     let enabled = match path {
         "/healthz" => cfg.remote.healthz_enabled.unwrap_or(true),
@@ -1376,13 +1384,19 @@ fn probe_response(path: &str, registry: &Path, principal: &Principal) -> Respons
             principal,
             false,
             Some("disabled"),
+            None,
         );
         return json_response(404, &json!({ "error": "not found" }));
     }
+    let events = Inbox::attach(&state_root).history().unwrap_or_default();
+    let tel = ProbeTelemetry::from_events(&events);
     let (body, fault) = if path == "/healthz" {
-        (healthz_value(&state_root, registry).to_string(), None)
+        (
+            healthz_value(&state_root, registry, &events).to_string(),
+            None,
+        )
     } else {
-        metrics_text(&state_root, registry, &cfg)
+        metrics_text(&state_root, registry, &cfg, &events, &tel)
     };
     let body = crate::worker::scrub_secrets(&cfg, &body);
     telemetry(
@@ -1392,6 +1406,50 @@ fn probe_response(path: &str, registry: &Path, principal: &Principal) -> Respons
         principal,
         true,
         fault.as_deref(),
+        Some(&tel),
+    );
+    Response {
+        status: 200,
+        content_type: if path == "/healthz" {
+            "application/json"
+        } else {
+            "text/plain; version=0.0.4; charset=utf-8"
+        },
+        body,
+    }
+}
+
+/// No selected project: the probes answer with the system state only —
+/// no project events or metrics, and no read of the registry's parent
+/// directory as a state root (a placeholder config has no secrets to
+/// scrub, and the parent is not a state root to read). The system state
+/// is probed on the registry's parent directory, so the disk gauge still
+/// reports the filesystem the state would live on.
+fn probe_system_only(path: &str, registry: &Path, principal: &Principal) -> Response {
+    let dir = registry.parent().map(Path::to_path_buf).unwrap_or_default();
+    let body = if path == "/healthz" {
+        json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "system": crate::hardware::system_state(&dir),
+        })
+        .to_string()
+    } else {
+        let mut out = String::new();
+        out.push_str("# HELP fabricate_up Whether the /metrics scrape succeeded.\n");
+        out.push_str("# TYPE fabricate_up gauge\n");
+        out.push_str("fabricate_up 1\n");
+        system_gauges(&mut out, &dir);
+        out
+    };
+    telemetry(
+        registry,
+        None,
+        path,
+        principal,
+        true,
+        None,
+        Some(&ProbeTelemetry::from_events(&[])),
     );
     Response {
         status: 200,
@@ -1407,7 +1465,7 @@ fn probe_response(path: &str, registry: &Path, principal: &Principal) -> Respons
 /// The `/healthz` body: the daemon `ok` and `version`, the system state
 /// on the state root, the runner state of the selected project's QA
 /// records, and the recent error-class inbox events (capped).
-fn healthz_value(state_root: &Path, registry: &Path) -> Value {
+fn healthz_value(state_root: &Path, registry: &Path, events: &[Event]) -> Value {
     let system = crate::hardware::system_state(state_root);
     let records = crate::qa::feed_source(registry)
         .map(|(_, records)| records)
@@ -1423,7 +1481,6 @@ fn healthz_value(state_root: &Path, registry: &Path) -> Value {
             })
         })
         .collect();
-    let events = Inbox::attach(state_root).history().unwrap_or_default();
     let errors: Vec<&Event> = events.iter().filter(|e| is_error_event(e)).collect();
     const MAX_RECENT_ERRORS: usize = 20;
     let start = errors.len().saturating_sub(MAX_RECENT_ERRORS);
@@ -1464,13 +1521,16 @@ fn is_error_event(e: &Event) -> bool {
 /// The `/metrics` body: the Prometheus text exposition derived only from
 /// recorded state — the system gauges, the project coverage percent,
 /// the advisories by severity, the deploy outcomes and rollbacks, the
-/// per-lane cycle times and the grill round counts with the rejection
-/// rate. The second return is the fault reason when a derivation
-/// failed.
+/// /land verdicts, the per-lane cycle times, the grill round counts with
+/// the rejection rate, the grinder bench, the flake rate and the open
+/// tickets by stage. The second return is the fault reason when a
+/// derivation failed.
 fn metrics_text(
     state_root: &Path,
     registry: &Path,
     cfg: &crate::config::Config,
+    events: &[Event],
+    tel: &ProbeTelemetry,
 ) -> (String, Option<String>) {
     let mut fault = None;
     let mut out = String::new();
@@ -1481,53 +1541,7 @@ fn metrics_text(
         1.0,
     );
 
-    let system = crate::hardware::system_state(state_root);
-    prom_gauge(
-        &mut out,
-        "fabricate_system_cpu_logical_cores",
-        "The logical CPU cores.",
-        system.cpu.logical_cores as f64,
-    );
-    if let Some(cores) = system.cpu.physical_cores {
-        prom_gauge(
-            &mut out,
-            "fabricate_system_cpu_physical_cores",
-            "The physical CPU cores.",
-            cores as f64,
-        );
-    }
-    if let Some(total) = system.ram.total_mib {
-        prom_gauge(
-            &mut out,
-            "fabricate_system_ram_total_mib",
-            "The total RAM in MiB.",
-            total as f64,
-        );
-    }
-    if let Some(available) = system.ram.available_mib {
-        prom_gauge(
-            &mut out,
-            "fabricate_system_ram_available_mib",
-            "The available RAM in MiB.",
-            available as f64,
-        );
-    }
-    if let Some(total) = system.disk.total_gib {
-        prom_gauge(
-            &mut out,
-            "fabricate_system_disk_total_gib",
-            "The total disk GiB where the state root lives.",
-            total as f64,
-        );
-    }
-    if let Some(free) = system.disk.free_gib {
-        prom_gauge(
-            &mut out,
-            "fabricate_system_disk_free_gib",
-            "The free disk GiB where the state root lives.",
-            free as f64,
-        );
-    }
+    system_gauges(&mut out, state_root);
 
     // The coverage percent, from the project status when it derives.
     match crate::project_view::project_status(cfg) {
@@ -1544,16 +1558,18 @@ fn metrics_text(
         Err(e) => fault = Some(format!("coverage: {e}")),
     }
 
-    // The recorded state: the inbox history once, the metrics and the
-    // deploy and grill counts all derive from it.
-    let inbox = Inbox::attach(state_root);
-    let events = inbox.history().unwrap_or_default();
-    let m = crate::metrics::summarize(&events, inbox.rejected_count() as u64, None);
-
-    // The advisories by severity, from the QA records' deps findings.
+    // The QA records: the advisories, the flake rate and the latest
+    // grinder run all derive from them.
     let records = crate::qa::feed_source(registry)
         .map(|(_, records)| records)
         .unwrap_or_default();
+    let grinder_rec = records
+        .iter()
+        .rev()
+        .find(|r| r.grinder.as_ref().is_some_and(|g| g.status == "ran"));
+
+    // The advisories by severity, from the QA records' deps findings and
+    // the latest grinder run's security findings.
     let mut severities: std::collections::BTreeMap<&'static str, u64> =
         std::collections::BTreeMap::new();
     for rec in &records {
@@ -1564,6 +1580,19 @@ fn metrics_text(
                     .as_deref()
                     .map(advisory_severity)
                     .unwrap_or("unknown");
+                *severities.entry(severity).or_default() += 1;
+            }
+        }
+    }
+    if let Some(rec) = grinder_rec {
+        if let Some(findings) = &rec
+            .grinder
+            .as_ref()
+            .expect("a ran grinder record")
+            .security_findings
+        {
+            for finding in findings {
+                let severity = advisory_severity(&finding.message);
                 *severities.entry(severity).or_default() += 1;
             }
         }
@@ -1597,14 +1626,25 @@ fn metrics_text(
     out.push_str("# TYPE fabricate_rollbacks_total counter\n");
     out.push_str(&format!("fabricate_rollbacks_total {rollbacks}\n"));
 
+    // The /land verdicts from the land events.
+    let land_passed = events.iter().filter(|e| e.kind == "land.passed").count();
+    let land_failed = events.iter().filter(|e| e.kind == "land.failed").count();
+    out.push_str("# HELP fabricate_land_verdicts_total The /land verdicts by result.\n");
+    out.push_str("# TYPE fabricate_land_verdicts_total counter\n");
+    out.push_str(&format!(
+        "fabricate_land_verdicts_total{{result=\"passed\"}} {land_passed}\n"
+    ));
+    out.push_str(&format!(
+        "fabricate_land_verdicts_total{{result=\"failed\"}} {land_failed}\n"
+    ));
+
     // The per-lane cycle times, from the claimed-to-finished durations.
-    if !m.lanes.is_empty() {
+    if !tel.lanes.is_empty() {
         out.push_str(
             "# HELP fabricate_lane_cycle_time_ms The job cycle time per lane, in milliseconds.\n",
         );
         out.push_str("# TYPE fabricate_lane_cycle_time_ms gauge\n");
-        for (lane, lm) in &m.lanes {
-            let d = &lm.durations;
+        for (lane, d) in &tel.lanes {
             let line = |stat: &str, value: f64| {
                 format!(
                     "fabricate_lane_cycle_time_ms{{lane=\"{}\",stat=\"{stat}\"}} {value}\n",
@@ -1625,34 +1665,196 @@ fn metrics_text(
         }
     }
 
-    // The grill rounds: the rejected ones (the revise events plus one
-    // per escalation, its final failed round) and the approved ones,
-    // with the rejection rate over the decided rounds.
-    let rejected = events
-        .iter()
-        .filter(|e| matches!(e.kind.as_str(), "plan.revise" | "plan.escalated"))
-        .count();
-    let approved = events.iter().filter(|e| e.kind == "plan.approved").count();
+    // The grill rounds, with the rejection rate over the decided rounds.
     out.push_str("# HELP fabricate_grill_rounds_total The grill plan rounds by outcome.\n");
     out.push_str("# TYPE fabricate_grill_rounds_total counter\n");
     out.push_str(&format!(
-        "fabricate_grill_rounds_total{{result=\"rejected\"}} {rejected}\n"
+        "fabricate_grill_rounds_total{{result=\"rejected\"}} {}\n",
+        tel.grill_rejected
     ));
     out.push_str(&format!(
-        "fabricate_grill_rounds_total{{result=\"approved\"}} {approved}\n"
+        "fabricate_grill_rounds_total{{result=\"approved\"}} {}\n",
+        tel.grill_approved
     ));
-    let decided = rejected + approved;
-    let rate = if decided > 0 {
-        rejected as f64 / decided as f64
-    } else {
-        0.0
-    };
     out.push_str(
         "# HELP fabricate_grill_rejection_rate The rejected grill rounds over the decided rounds.\n",
     );
     out.push_str("# TYPE fabricate_grill_rejection_rate gauge\n");
-    out.push_str(&format!("fabricate_grill_rejection_rate {rate}\n"));
+    out.push_str(&format!(
+        "fabricate_grill_rejection_rate {}\n",
+        tel.rejection_rate()
+    ));
+
+    // The grinder bench baseline, from the saved baseline file.
+    let baseline = std::fs::read_to_string(
+        state_root
+            .join("state")
+            .join("qa")
+            .join("grinder-baseline.json"),
+    )
+    .ok()
+    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    .and_then(|v| v.as_object().cloned());
+    if let Some(b) = &baseline {
+        out.push_str(
+            "# HELP fabricate_grinder_baseline_latency_ms The grinder bench baseline latency, in milliseconds.\n",
+        );
+        out.push_str("# TYPE fabricate_grinder_baseline_latency_ms gauge\n");
+        for metric in ["p50_latency_ms", "p95_latency_ms", "p99_latency_ms"] {
+            if let Some(v) = b.get(metric).and_then(Value::as_f64) {
+                out.push_str(&format!(
+                    "fabricate_grinder_baseline_latency_ms{{metric=\"{metric}\"}} {}\n",
+                    fmt_metric(v)
+                ));
+            }
+        }
+        if let Some(v) = b.get("peak_rss_kb").and_then(Value::as_f64) {
+            prom_gauge(
+                &mut out,
+                "fabricate_grinder_baseline_rss_kb",
+                "The grinder bench baseline peak RSS, in KiB.",
+                v,
+            );
+        }
+    }
+
+    // The latest grinder run's bench regressions and hotspot count.
+    if let Some(rec) = grinder_rec {
+        let g = rec.grinder.as_ref().unwrap();
+        if let Some(regressions) = &g.bench_regressions {
+            if !regressions.is_empty() {
+                out.push_str(
+                    "# HELP fabricate_grinder_bench The latest grinder run's bench values against the baseline.\n",
+                );
+                out.push_str("# TYPE fabricate_grinder_bench gauge\n");
+                for reg in regressions {
+                    let metric = prom_label(&reg.metric);
+                    out.push_str(&format!(
+                        "fabricate_grinder_bench{{metric=\"{metric}\",stat=\"baseline\"}} {}\n",
+                        fmt_metric(reg.baseline)
+                    ));
+                    out.push_str(&format!(
+                        "fabricate_grinder_bench{{metric=\"{metric}\",stat=\"actual\"}} {}\n",
+                        fmt_metric(reg.actual)
+                    ));
+                    out.push_str(&format!(
+                        "fabricate_grinder_bench{{metric=\"{metric}\",stat=\"pct\"}} {}\n",
+                        fmt_metric(reg.pct)
+                    ));
+                }
+            }
+        }
+        if let Some(hotspots) = &g.hotspots {
+            prom_gauge(
+                &mut out,
+                "fabricate_grinder_hotspots",
+                "The latest grinder run's hotspot count.",
+                hotspots.len() as f64,
+            );
+        }
+    }
+
+    // The flake rate over the QA records' failure packets.
+    let mut flaky = 0u64;
+    let mut total_failures = 0u64;
+    for rec in &records {
+        if let Some(failures) = &rec.failures {
+            for f in failures {
+                total_failures += 1;
+                if f.flaky {
+                    flaky += 1;
+                }
+            }
+        }
+    }
+    let flake_rate = if total_failures == 0 {
+        0.0
+    } else {
+        flaky as f64 / total_failures as f64
+    };
+    prom_gauge(
+        &mut out,
+        "fabricate_flake_rate",
+        "The flaky failures over all failure packets.",
+        flake_rate,
+    );
+
+    // The open tickets by stage.
+    if let Ok(entries) = crate::ticket_view::list(cfg) {
+        let mut by_stage: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for e in &entries {
+            if e["open"] == json!(true) {
+                let stage = e["stage"].as_str().unwrap_or("unknown").to_owned();
+                *by_stage.entry(stage).or_default() += 1;
+            }
+        }
+        if !by_stage.is_empty() {
+            out.push_str("# HELP fabricate_open_tickets The open tickets by stage.\n");
+            out.push_str("# TYPE fabricate_open_tickets gauge\n");
+            for (stage, count) in &by_stage {
+                out.push_str(&format!(
+                    "fabricate_open_tickets{{stage=\"{}\"}} {count}\n",
+                    prom_label(stage)
+                ));
+            }
+        }
+    }
+
     (out, fault)
+}
+
+/// The system gauges of the `/metrics` exposition: the CPU, RAM and disk
+/// capacity of the machine serving `dir` (the same non-benchmarking probe
+/// the health endpoint reports).
+fn system_gauges(out: &mut String, dir: &Path) {
+    let system = crate::hardware::system_state(dir);
+    prom_gauge(
+        out,
+        "fabricate_system_cpu_logical_cores",
+        "The logical CPU cores.",
+        system.cpu.logical_cores as f64,
+    );
+    if let Some(cores) = system.cpu.physical_cores {
+        prom_gauge(
+            out,
+            "fabricate_system_cpu_physical_cores",
+            "The physical CPU cores.",
+            cores as f64,
+        );
+    }
+    if let Some(total) = system.ram.total_mib {
+        prom_gauge(
+            out,
+            "fabricate_system_ram_total_mib",
+            "The total RAM in MiB.",
+            total as f64,
+        );
+    }
+    if let Some(available) = system.ram.available_mib {
+        prom_gauge(
+            out,
+            "fabricate_system_ram_available_mib",
+            "The available RAM in MiB.",
+            available as f64,
+        );
+    }
+    if let Some(total) = system.disk.total_gib {
+        prom_gauge(
+            out,
+            "fabricate_system_disk_total_gib",
+            "The total disk GiB where the state root lives.",
+            total as f64,
+        );
+    }
+    if let Some(free) = system.disk.free_gib {
+        prom_gauge(
+            out,
+            "fabricate_system_disk_free_gib",
+            "The free disk GiB where the state root lives.",
+            free as f64,
+        );
+    }
 }
 
 /// The rollbacks counted from the merge-train deploy records: one per
@@ -1700,6 +1902,75 @@ fn advisory_severity(message: &str) -> &'static str {
         "low"
     } else {
         "unknown"
+    }
+}
+
+/// The factory telemetry the probes derive from the recorded events: the
+/// per-lane cycle times (the claimed-to-finished durations, the same
+/// definitions as `/metrics`) and the grill round counts with the
+/// rejection rate over the decided rounds. `/metrics` exposes it and the
+/// `remote-telemetry.jsonl` log carries it on a successful probe, so both
+/// read this one derivation.
+struct ProbeTelemetry {
+    /// lane -> its claimed-to-finished durations.
+    lanes: std::collections::BTreeMap<String, crate::metrics::Durations>,
+    /// The `plan.revise` and `plan.escalated` rounds.
+    grill_rejected: u64,
+    /// The `plan.approved` rounds.
+    grill_approved: u64,
+}
+
+impl ProbeTelemetry {
+    fn from_events(events: &[Event]) -> Self {
+        let m = crate::metrics::summarize(events, 0, None);
+        let lanes = m
+            .lanes
+            .into_iter()
+            .map(|(lane, lm)| (lane, lm.durations))
+            .collect();
+        let grill_rejected = events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "plan.revise" | "plan.escalated"))
+            .count() as u64;
+        let grill_approved = events.iter().filter(|e| e.kind == "plan.approved").count() as u64;
+        Self {
+            lanes,
+            grill_rejected,
+            grill_approved,
+        }
+    }
+
+    /// The rejection rate over the decided rounds; 0.0 when none.
+    fn rejection_rate(&self) -> f64 {
+        let decided = self.grill_rejected + self.grill_approved;
+        if decided == 0 {
+            0.0
+        } else {
+            self.grill_rejected as f64 / decided as f64
+        }
+    }
+
+    /// The JSON the telemetry log carries: the per-lane cycle times and
+    /// the grill counters with the rate.
+    fn json(&self) -> Value {
+        json!({
+            "lanes": serde_json::to_value(&self.lanes).unwrap_or(Value::Null),
+            "grill": {
+                "rejected": self.grill_rejected,
+                "approved": self.grill_approved,
+                "rate": self.rejection_rate(),
+            },
+        })
+    }
+}
+
+/// A metric value as Prometheus text: whole numbers without a decimal
+/// point, other values with their shortest representation.
+fn fmt_metric(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
     }
 }
 
