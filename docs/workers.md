@@ -130,8 +130,17 @@ placeholders, a `[qa]` section with `enabled = true` and
 proposal, rendered by the onboarding TOML renderer with the `qa-only`
 profile. It is pure: it reads the repo and writes nothing. The returned
 text loads with `Config::load_resolved` as a `qa-only` config whose
-checks are exactly the proposed ones. The `fabricated qa init` CLI that
-writes it is L13b.
+checks are exactly the proposed ones.
+
+**The `qa init` CLI (L13b).** `fabricated qa init [<path>]` writes
+`qa::init_config(root)` to `<root>/fabricate.toml` (`root` is `<path>`
+when given, else the current directory): the zero-factory drop-in, it
+works with no existing `fabricate.toml` and no `--config`. It refuses to
+overwrite an existing `<root>/fabricate.toml` (a non-zero exit that names
+the file on stderr and leaves it unchanged) and a `<path>` that is not an
+existing directory (a non-zero exit that writes nothing). On success it
+writes the file atomically, prints one JSON line
+`{"config": "<path written>", "mode": "qa-only"}`, and exits 0.
 
 **Local CI runner.** When the `[repo] checkout` is a git repository, the
 qa stage runs every started `ci` run to completion (`qa::run_started`);
