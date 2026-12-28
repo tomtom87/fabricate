@@ -4638,7 +4638,7 @@ fn run_with_stdin(program: &str, args: &[String], input: &str) -> Result<String,
 }
 
 /// Now, in milliseconds since the Unix epoch (the `Event` convention).
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -4695,6 +4695,21 @@ fn feed_summary(cfg: &crate::config::Config, rec: &QaRecord) -> String {
         s.push_str(&format!("\n{}", crate::worker::scrub_secrets(cfg, excerpt)));
     }
     s
+}
+
+/// The selected project's config and every QA record on its state root,
+/// re-read per request: `projects::load` the registry,
+/// `projects::resolve` the selected project, `Config::load_resolved` its
+/// config, and `read_all_records` over its state root. Any failure at any
+/// step — no registry, no selected project, an unreadable config, an
+/// unreadable qa directory — is `None`, so the L16b feeds answer 200 with
+/// an empty feed rather than failing.
+pub fn feed_source(registry: &Path) -> Option<(crate::config::Config, Vec<QaRecord>)> {
+    let reg = crate::projects::load(registry).ok()?;
+    let config_path = crate::projects::resolve(&reg, None).ok()?;
+    let cfg = crate::config::Config::load_resolved(&config_path).ok()?;
+    let records = read_all_records(&cfg.factory.state_root).ok()?;
+    Some((cfg, records))
 }
 
 /// The Atom feed of the finished records (L16b serves it over HTTP): one

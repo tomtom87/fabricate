@@ -88,13 +88,13 @@ pub fn handle_connection(stream: TcpStream, registry: &Path, token: &str) -> std
     let mut conn = BufReader::new(stream);
     let outcome = match read_request(&mut conn) {
         Err(RequestError::Io(e)) => return Err(e),
-        Err(RequestError::Bad) => (400, json!({ "error": "bad request" })),
-        Err(RequestError::TooLarge) => (413, json!({ "error": "payload too large" })),
+        Err(RequestError::Bad) => json_response(400, &json!({ "error": "bad request" })),
+        Err(RequestError::TooLarge) => json_response(413, &json!({ "error": "payload too large" })),
         Ok(req) => handle_request(&req, registry, token),
     };
     let mut stream = conn.into_inner();
-    write_response(&mut stream, outcome.0, &outcome.1)?;
-    Ok(outcome.0)
+    write_response(&mut stream, &outcome)?;
+    Ok(outcome.status)
 }
 
 /// The request line, the headers (lower-cased names, trimmed values, in
@@ -216,11 +216,29 @@ fn read_line(conn: &mut BufReader<TcpStream>, max: usize) -> Result<String, Requ
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
+/// One HTTP response: the status, the `Content-Type` and the body. Every
+/// JSON-RPC answer is `application/json`; the L16b QA feeds are
+/// `application/atom+xml` or `application/cloudevents-batch+json`.
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+/// A JSON answer: the shape of every non-feed response.
+fn json_response(status: u16, body: &Value) -> Response {
+    Response {
+        status,
+        content_type: "application/json",
+        body: body.to_string(),
+    }
+}
+
 /// The one per-request pipeline: the bearer check, the method and path
 /// checks, the JSON body, and the dispatch. The order is fixed: an
 /// unauthenticated request is answered 401 before the path is consulted,
 /// so an unknown path cannot be probed without the token.
-fn handle_request(req: &Request, registry: &Path, token: &str) -> (u16, Value) {
+fn handle_request(req: &Request, registry: &Path, token: &str) -> Response {
     let provided = req
         .header("authorization")
         .strip_prefix("Bearer ")
@@ -228,29 +246,73 @@ fn handle_request(req: &Request, registry: &Path, token: &str) -> (u16, Value) {
     // An empty server token refuses every request: a misconfigured
     // daemon must not open an unauthenticated control API.
     if token.is_empty() || !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
-        return (401, json!({ "error": "unauthorized" }));
+        return json_response(401, &json!({ "error": "unauthorized" }));
     }
     let path = req.target.split('?').next().unwrap_or("");
-    if path != "/api/v1/call" {
-        return (404, json!({ "error": "not found" }));
+    match path {
+        // The two L16b QA feeds, behind the same bearer check: GET only.
+        "/api/v1/feed.atom" | "/api/v1/notifications" if req.method == "GET" => {
+            feed_response(path, registry)
+        }
+        "/api/v1/feed.atom" | "/api/v1/notifications" => {
+            json_response(405, &json!({ "error": "method not allowed" }))
+        }
+        "/api/v1/call" if req.method == "POST" => {
+            let parsed: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return json_response(400, &json!({ "error": format!("bad json: {e}") })),
+            };
+            let method = match parsed.get("method").and_then(Value::as_str) {
+                Some(m) => m,
+                None => return json_response(400, &json!({ "error": "missing method" })),
+            };
+            let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_method(registry, method, &params) {
+                Ok(v) => json_response(200, &v),
+                Err(DispatchError::NotFound(m)) => json_response(404, &json!({ "error": m })),
+                Err(DispatchError::BadRequest(m)) => json_response(400, &json!({ "error": m })),
+            }
+        }
+        "/api/v1/call" => json_response(405, &json!({ "error": "method not allowed" })),
+        _ => json_response(404, &json!({ "error": "not found" })),
     }
-    if req.method != "POST" {
-        return (405, json!({ "error": "method not allowed" }));
-    }
-    let parsed: Value = match serde_json::from_slice(&req.body) {
-        Ok(v) => v,
-        Err(e) => return (400, json!({ "error": format!("bad json: {e}") })),
+}
+
+/// The two L16b QA feeds: the selected project's finished records as an
+/// Atom feed or a CloudEvents batch, re-read per request (specs/qa-http-feeds.md).
+/// A missing registry, selection, config, or qa directory answers 200 with
+/// an empty feed, never an error.
+fn feed_response(path: &str, registry: &Path) -> Response {
+    let (cfg, records) = match crate::qa::feed_source(registry) {
+        Some(source) => source,
+        None => (placeholder_feed_config(), Vec::new()),
     };
-    let method = match parsed.get("method").and_then(Value::as_str) {
-        Some(m) => m,
-        None => return (400, json!({ "error": "missing method" })),
+    let now = crate::qa::now_ms();
+    let (body, content_type) = if path == "/api/v1/feed.atom" {
+        (
+            crate::qa::format_atom_feed(&cfg, &records, now),
+            "application/atom+xml",
+        )
+    } else {
+        (
+            crate::qa::format_cloudevents_feed(&cfg, &records, now),
+            "application/cloudevents-batch+json",
+        )
     };
-    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-    match dispatch_method(registry, method, &params) {
-        Ok(v) => (200, v),
-        Err(DispatchError::NotFound(m)) => (404, json!({ "error": m })),
-        Err(DispatchError::BadRequest(m)) => (400, json!({ "error": m })),
+    Response {
+        status: 200,
+        content_type,
+        body,
     }
+}
+
+/// The `[factory]`-only config the feeds fall back to when the selected
+/// project's config or records cannot be read (the `probe_hardware`
+/// pattern): no secrets to scrub, so the empty feed is scrubbed by
+/// construction.
+fn placeholder_feed_config() -> crate::config::Config {
+    crate::config::Config::from_toml_str("[factory]\nname = \"feed\"\nstate_root = \"state\"\n")
+        .expect("the placeholder feed config is valid")
 }
 
 /// A dispatch failure: `NotFound` answers 404, `BadRequest` answers 400.
@@ -431,18 +493,19 @@ fn dispatch_method(registry: &Path, method: &str, params: &Value) -> Result<Valu
 }
 
 /// One HTTP/1.1 response: the status line, `Content-Type`,
-/// `Content-Length` and `Connection: close`, then the JSON body.
-fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
-    let body = body.to_string();
+/// `Content-Length` and `Connection: close`, then the body.
+fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
     let mut out = String::new();
     out.push_str("HTTP/1.1 ");
-    out.push_str(&status.to_string());
+    out.push_str(&response.status.to_string());
     out.push(' ');
-    out.push_str(reason(status));
-    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ");
-    out.push_str(&body.len().to_string());
+    out.push_str(reason(response.status));
+    out.push_str("\r\nContent-Type: ");
+    out.push_str(response.content_type);
+    out.push_str("\r\nContent-Length: ");
+    out.push_str(&response.body.len().to_string());
     out.push_str("\r\nConnection: close\r\n\r\n");
-    out.push_str(&body);
+    out.push_str(&response.body);
     stream.write_all(out.as_bytes())?;
     stream.flush()
 }
