@@ -414,7 +414,11 @@ failure — the failed tests parsed from it (JUnit: one packet per
 element's `name`, `file` and `line` attributes; TAP: one packet per
 `not ok <n> <description>` line not marked `# SKIP` or `# TODO`
 (case-insensitive), the test the description or `test <n>` when there is
-none, no location), else exactly one packet for the check itself. Each
+none, with `file` and `line` taken from the indented YAML diagnostic
+block between `---` and `...` that follows it (the `file:` / `line:`
+keys, including when nested under `at:`, surrounding quotes stripped;
+null when there is no such block or key), else exactly one packet for
+the check itself. Each
 packet carries `file`, `line` and `test` (null on a `check` packet),
 `kind` (`"test"` for a parsed failed test, `"check"` for the failing
 check itself), `repro_cmd` (the failing check's configured argv, plus
