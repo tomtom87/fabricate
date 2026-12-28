@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::atomic::write_json_atomic;
-use crate::config::{BacklogOrder, Config, MergeMethod, Stage};
+use crate::config::{BacklogOrder, Config, DeployTarget, DeployTargetAdapter, MergeMethod, Stage};
 use crate::event::Event;
 use crate::forge::{
     forge_for, CiCheck, CiCheckOutcome, CiStatus, Forge, ForgeError, ListedIssue, RepoRef,
@@ -1827,6 +1827,21 @@ fn record_close_failed(
     write_json_atomic(&path, &record).map_err(|e| e.to_string())
 }
 
+/// The result of one `[[deploy.targets]]` entry in a deploy run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TargetResult {
+    /// The target's `name`.
+    name: String,
+    /// Whether the target's deploy (and verify, when configured) exited 0.
+    ok: bool,
+    /// Why the target failed; empty when it passed.
+    reason: String,
+    /// The rollback hook's exit code, when the rollback ran; `null` when
+    /// it did not run (the target passed, or it could not start or timed
+    /// out).
+    rollback_exit: Option<u32>,
+}
+
 /// A deploy hook run, kept in `state/merge-train/deploy/<number>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DeployRecord {
@@ -1834,16 +1849,27 @@ struct DeployRecord {
     number: u64,
     /// The head commit, when the approval named one.
     commit: Option<String>,
-    /// Whether the hook exited 0.
+    /// Whether the hook exited 0 (for a `[[deploy.targets]]` run, whether
+    /// no target failed).
     ok: bool,
     /// The hook's exit code; `null` when the command could not start or
-    /// timed out.
+    /// timed out (for a `[[deploy.targets]]` run, the failing step's exit
+    /// code, `null` when there was none or it could not start or timed
+    /// out).
     exit_code: Option<u32>,
-    /// Whether the hook was killed for running past `[deploy] timeout_secs`.
+    /// Whether the hook was killed for running past `[deploy] timeout_secs`
+    /// (for a `[[deploy.targets]]` run, whether the failing step was).
     timed_out: bool,
     /// The hook's stdout and stderr, scrubbed of every secret, at most the
-    /// last 3 KB.
+    /// last 3 KB (for a `[[deploy.targets]]` run, the failing step's).
     output: String,
+    /// The per-target results of a `[[deploy.targets]]` run, in listed
+    /// order; empty for a legacy `[deploy] command` hook run.
+    targets: Vec<TargetResult>,
+    /// The name of the next target that promotion is waiting to run (the
+    /// target that passed has `auto_promote` false), when the run stopped
+    /// there; `null` otherwise.
+    promotion_waiting: Option<String>,
 }
 
 /// A deploy hook run: `<state_root>/state/merge-train/deploy/<number>.json`.
@@ -1868,21 +1894,28 @@ enum DeployOutcome {
     CannotStart { reason: String },
 }
 
-/// Run the `[deploy]` hook for the merged `head`, when one is configured:
-/// an empty `command` runs nothing, records nothing and announces nothing.
-/// Otherwise `command[0]` runs with `command[1..]` as its arguments — as
-/// argv, never through a shell, so an argument containing shell syntax is
-/// passed through literally — in the `[repo]` checkout, and is killed after
-/// `[deploy] timeout_secs`. The combined stdout and stderr, at most the
-/// last 3 KB, is scrubbed of every `[secrets.*]` value (the `[merge] token`
-/// names one of them, so it is included) and recorded in
-/// `state/merge-train/deploy/<number>.json`; `deploy.done` (exit 0) or
-/// `deploy.failed` (a non-zero exit, a timeout, or a command that could not
-/// start, with `reason` `exit <code>`, `timed_out` or `cannot start: ...`
-/// and the scrubbed `output`) is written to the inbox directly with
-/// `ticket`, `number` and `commit`. A failed or timed-out hook never undoes
-/// the merge or stops the train.
+/// Run the post-merge deploy for the merged `head`: when
+/// `[[deploy.targets]]` is non-empty, the targets run in listed order
+/// instead of the legacy hook ([`run_deploy_targets`]); otherwise, when
+/// `[deploy] command` is configured, an empty `command` runs nothing,
+/// records nothing and announces nothing, and `command[0]` runs with
+/// `command[1..]` as its arguments — as argv, never through a shell, so an
+/// argument containing shell syntax is passed through literally — in the
+/// `[repo]` checkout, and is killed after `[deploy] timeout_secs`. The
+/// combined stdout and stderr, at most the last 3 KB, is scrubbed of every
+/// `[secrets.*]` value (the `[merge] token` names one of them, so it is
+/// included) and recorded in `state/merge-train/deploy/<number>.json`;
+/// `deploy.done` (exit 0) or `deploy.failed` (a non-zero exit, a timeout,
+/// or a command that could not start, with `reason` `exit <code>`,
+/// `timed_out` or `cannot start: ...` and the scrubbed `output`) is written
+/// to the inbox directly with `ticket`, `number` and `commit`. A failed or
+/// timed-out hook never undoes the merge or stops the train.
 fn run_deploy_hook(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
+    // `[[deploy.targets]]` runs the named destinations in listed order
+    // instead of the legacy `[deploy] command` hook.
+    if !cfg.deploy.targets.is_empty() {
+        return run_deploy_targets(cfg, head);
+    }
     if cfg.deploy.command.is_empty() {
         return Ok(());
     }
@@ -1934,6 +1967,8 @@ fn run_deploy_hook(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
         exit_code,
         timed_out,
         output: output.clone(),
+        targets: Vec::new(),
+        promotion_waiting: None,
     };
     let path = deploy_record_path(cfg, head.number);
     if let Some(parent) = path.parent() {
@@ -1955,6 +1990,238 @@ fn run_deploy_hook(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
     let ev = Event::new(kind, "worker", payload).map_err(|e| e.to_string())?;
     inbox.emit(&ev).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Run the `[[deploy.targets]]` for the merged `head`, in listed order,
+/// instead of the legacy `[deploy] command` hook. For each target, the
+/// deploy argv — the target's `command` for `local`; the target's
+/// `command` when set, otherwise `eas build --non-interactive` or
+/// `eas update --non-interactive`, for `eas-build` / `eas-update` — runs
+/// as argv, never through a shell, in the `[repo]` checkout, bounded by
+/// `[deploy] timeout_secs`; when it exits 0 and the target's `verify` argv
+/// is non-empty, `verify` runs as one argv in the checkout with
+/// `FABRICATE_DEPLOY_URL` set to the target's `url` when the target has
+/// one. A deploy that fails, times out or cannot start, or a verify that
+/// fails, records the target as failed, writes `deploy.failed` to the
+/// inbox directly with `ticket`, `number`, `commit`, `target`, `reason`
+/// and the scrubbed `output`, runs the target's `rollback` argv when
+/// non-empty (the rollback hook) and records whether it exited 0, and
+/// stops: no later target runs. A target whose deploy and verify pass
+/// records the target as passed, writes `deploy.done` to the inbox
+/// directly with `ticket`, `number`, `commit` and `target`, and continues
+/// to the next target only when the target's `auto_promote` is true; when
+/// it is false and a later target exists, the run stops there and the
+/// record's `promotion_waiting` holds the next target's name — the target
+/// promotion is waiting to run, behind the PM/human gate. The per-target
+/// results are recorded in `state/merge-train/deploy/<number>.json`
+/// alongside the existing fields. A failed deploy or verify never undoes
+/// the merge and never stops the queue.
+fn run_deploy_targets(cfg: &Config, head: &QueueEntry) -> Result<(), String> {
+    let timeout = cfg.deploy.timeout_secs();
+    let mut results: Vec<TargetResult> = Vec::new();
+    // The `deploy.*` events to write to the inbox directly, in run order:
+    // the kind, the target's `name`, and, for `deploy.failed`, the reason
+    // and the scrubbed output.
+    let mut events: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut ok = true;
+    let mut exit_code: Option<u32> = None;
+    let mut timed_out = false;
+    let mut output = String::new();
+    let mut promotion_waiting: Option<String> = None;
+
+    for (i, target) in cfg.deploy.targets.iter().enumerate() {
+        // The deploy argv for the target's adapter.
+        let command = match target.adapter {
+            DeployTargetAdapter::Local => target.command.clone(),
+            DeployTargetAdapter::EasBuild => {
+                if target.command.is_empty() {
+                    vec![
+                        "eas".to_owned(),
+                        "build".to_owned(),
+                        "--non-interactive".to_owned(),
+                    ]
+                } else {
+                    target.command.clone()
+                }
+            }
+            DeployTargetAdapter::EasUpdate => {
+                if target.command.is_empty() {
+                    vec![
+                        "eas".to_owned(),
+                        "update".to_owned(),
+                        "--non-interactive".to_owned(),
+                    ]
+                } else {
+                    target.command.clone()
+                }
+            }
+        };
+        // The failing step, when there is one: the deploy, or the verify
+        // (run only when the deploy exited 0 and `verify` is non-empty),
+        // as (reason, exit code, timed out) with the step's raw output.
+        let (failed, raw): (Option<(String, Option<u32>, bool)>, String) = if command.is_empty() {
+            (
+                Some((
+                    format!(
+                        "cannot start: no `command` is configured for the target `{}`",
+                        target.name
+                    ),
+                    None,
+                    false,
+                )),
+                String::new(),
+            )
+        } else {
+            let deploy = match cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()) {
+                None => WatchedOutcome::CannotStart {
+                    reason: "no `repo.checkout` is configured to run the deploy in".to_owned(),
+                },
+                Some(checkout) => run_watched(&command, checkout, timeout),
+            };
+            match &deploy {
+                WatchedOutcome::Done { .. } if target.verify.is_empty() => (None, String::new()),
+                WatchedOutcome::Done { .. } => {
+                    let env = match &target.url {
+                        Some(url) => {
+                            vec![("FABRICATE_DEPLOY_URL".to_owned(), url.clone())]
+                        }
+                        None => Vec::new(),
+                    };
+                    let verify = match cfg.repo.as_ref().and_then(|r| r.checkout.as_deref()) {
+                        None => WatchedOutcome::CannotStart {
+                            reason: "no `repo.checkout` is configured to run the verify in"
+                                .to_owned(),
+                        },
+                        Some(checkout) => run_watched_env(&target.verify, checkout, timeout, &env),
+                    };
+                    match &verify {
+                        WatchedOutcome::Done { .. } => (None, String::new()),
+                        WatchedOutcome::Failed {
+                            exit_code: code,
+                            output,
+                        } => (
+                            Some((format!("verify: exit {code}"), Some(*code), false)),
+                            output.clone(),
+                        ),
+                        WatchedOutcome::TimedOut { output } => (
+                            Some(("verify: timed_out".to_owned(), None, true)),
+                            output.clone(),
+                        ),
+                        WatchedOutcome::CannotStart { reason } => (
+                            Some((format!("verify: cannot start: {reason}"), None, false)),
+                            String::new(),
+                        ),
+                    }
+                }
+                WatchedOutcome::Failed {
+                    exit_code: code,
+                    output,
+                } => (
+                    Some((format!("exit {code}"), Some(*code), false)),
+                    output.clone(),
+                ),
+                WatchedOutcome::TimedOut { output } => {
+                    (Some(("timed_out".to_owned(), None, true)), output.clone())
+                }
+                WatchedOutcome::CannotStart { reason } => (
+                    Some((format!("cannot start: {reason}"), None, false)),
+                    String::new(),
+                ),
+            }
+        };
+        if let Some((reason, code, to)) = failed {
+            // A deploy that failed, timed out or could not start, or a
+            // verify that failed: record the target as failed, run the
+            // rollback hook, and stop — no later target runs.
+            let scrubbed = tail_3kb(&scrub_secrets(cfg, &raw)).to_owned();
+            let rollback_exit = run_target_rollback(cfg, target, timeout);
+            results.push(TargetResult {
+                name: target.name.clone(),
+                ok: false,
+                reason: reason.clone(),
+                rollback_exit,
+            });
+            events.push((
+                "deploy.failed".to_owned(),
+                target.name.clone(),
+                Some(reason),
+                Some(scrubbed.clone()),
+            ));
+            ok = false;
+            exit_code = code;
+            timed_out = to;
+            output = scrubbed;
+            break;
+        }
+        // The deploy (and verify, when configured) passed.
+        results.push(TargetResult {
+            name: target.name.clone(),
+            ok: true,
+            reason: String::new(),
+            rollback_exit: None,
+        });
+        events.push(("deploy.done".to_owned(), target.name.clone(), None, None));
+        // Continue to the next target only when `auto_promote` is true;
+        // otherwise the promotion waits for the PM/human gate, and the
+        // record names the target the promotion is waiting to run.
+        if !target.auto_promote && i + 1 < cfg.deploy.targets.len() {
+            promotion_waiting = Some(cfg.deploy.targets[i + 1].name.clone());
+            break;
+        }
+    }
+
+    let record = DeployRecord {
+        ticket: head.ticket.clone(),
+        number: head.number,
+        commit: head.commit.clone(),
+        ok,
+        exit_code,
+        timed_out,
+        output,
+        targets: results,
+        promotion_waiting,
+    };
+    let path = deploy_record_path(cfg, head.number);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_json_atomic(&path, &record).map_err(|e| e.to_string())?;
+    let inbox = Inbox::open(&cfg.factory.state_root).map_err(|e| e.to_string())?;
+    for (kind, target_name, reason, output) in events {
+        let mut payload = json!({
+            "ticket": &head.ticket,
+            "number": head.number,
+            "commit": head.commit.as_ref(),
+            "target": &target_name,
+        });
+        if let Some(reason) = &reason {
+            payload["reason"] = json!(reason);
+        }
+        if let Some(output) = &output {
+            payload["output"] = json!(output);
+        }
+        let ev = Event::new(&kind, "worker", payload).map_err(|e| e.to_string())?;
+        inbox.emit(&ev).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Run the target's `rollback` argv (the rollback hook) when non-empty —
+/// as argv, never through a shell, in the `[repo]` checkout, bounded by
+/// `[deploy] timeout_secs` — and return its exit code; `null` when the
+/// rollback did not run (not configured, no checkout) or could not start
+/// or timed out.
+fn run_target_rollback(cfg: &Config, target: &DeployTarget, timeout: u64) -> Option<u32> {
+    if target.rollback.is_empty() {
+        return None;
+    }
+    let checkout = cfg.repo.as_ref().and_then(|r| r.checkout.as_deref())?;
+    match run_watched(&target.rollback, checkout, timeout) {
+        WatchedOutcome::Done { exit_code, .. } | WatchedOutcome::Failed { exit_code, .. } => {
+            Some(exit_code)
+        }
+        WatchedOutcome::TimedOut { .. } | WatchedOutcome::CannotStart { .. } => None,
+    }
 }
 
 /// Sync the `[repo]` checkout to the merged base after a head is merged and

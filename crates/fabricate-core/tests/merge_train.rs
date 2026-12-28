@@ -208,6 +208,85 @@ fn rig_deploy(
     )
 }
 
+/// One of a target's hooks (its deploy, verify or rollback): the script
+/// body (written with `common::script`, harmless to run with no
+/// arguments) and the arguments the target's TOML passes to it.
+struct TargetScript<'a> {
+    body: &'a str,
+    args: &'a [&'a str],
+}
+
+/// One of the rig's `[[deploy.targets]]` entries: the target's `name`, its
+/// deploy hook, the destination `url` (when any), its verify hook (when
+/// any), its `auto_promote`, and its rollback hook (when any).
+struct TargetSpec<'a> {
+    name: &'a str,
+    deploy: TargetScript<'a>,
+    url: Option<&'a str>,
+    verify: Option<TargetScript<'a>>,
+    auto_promote: bool,
+    rollback: Option<TargetScript<'a>>,
+}
+
+/// The rig, with a `[[deploy.targets]]` section holding the given targets
+/// (each `adapter = "local"`): each target's deploy command, its `url`
+/// (when any), its verify command (when any), its `auto_promote` and its
+/// rollback command (when any), the hooks written with `common::script`
+/// (harmless to run with no arguments). The legacy `[deploy] command` hook
+/// is left empty, so only the targets path is configured.
+fn rig_deploy_targets(targets: &[TargetSpec<'_>]) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = script(
+        dir.path(),
+        "gh",
+        "here=$(dirname \"$0\")\necho \"$*\" >> \"$here/gh.log\"\n",
+    );
+    let (tok_toml, token) = token_section(dir.path(), None);
+    let mut toml = String::new();
+    let mut hook: Option<PathBuf> = None;
+    for (i, t) in targets.iter().enumerate() {
+        let deploy = script(dir.path(), &format!("deploy-target-{i}"), t.deploy.body);
+        let command = argv_toml(&deploy, t.deploy.args);
+        if i == 0 {
+            hook = Some(deploy);
+        }
+        let url = match t.url {
+            Some(u) => format!("url = {}\n", toml_basic_string(u)),
+            None => String::new(),
+        };
+        let verify = match &t.verify {
+            Some(v) => {
+                let p = script(dir.path(), &format!("verify-target-{i}"), v.body);
+                format!("verify = [{}]\n", argv_toml(&p, v.args))
+            }
+            None => String::new(),
+        };
+        let rollback = match &t.rollback {
+            Some(rb) => {
+                let p = script(dir.path(), &format!("rollback-target-{i}"), rb.body);
+                format!("rollback = [{}]\n", argv_toml(&p, rb.args))
+            }
+            None => String::new(),
+        };
+        toml.push_str(&format!(
+            "[[deploy.targets]]\nname = \"{}\"\nadapter = \"local\"\ncommand = [{command}]\n{url}{verify}auto_promote = {}\n{rollback}\n",
+            t.name, t.auto_promote
+        ));
+    }
+    finish_rig(
+        dir,
+        gh,
+        "",
+        &tok_toml,
+        token,
+        Some(Deploy {
+            toml,
+            hook: hook.expect("at least one target"),
+        }),
+        false,
+    )
+}
+
 /// The `[secrets.forge_token]` file secret for a named `token`, or empty.
 fn token_section(dir: &Path, token: Option<&str>) -> (String, Option<String>) {
     match token {
@@ -226,6 +305,17 @@ fn token_section(dir: &Path, token: Option<&str>) -> (String, Option<String>) {
 /// `s` as a TOML basic string (backslashes and double quotes escaped).
 fn toml_basic_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The TOML array body (without the brackets) for `script` followed by
+/// `args`, each rendered as a TOML basic string.
+fn argv_toml(script: &Path, args: &[&str]) -> String {
+    let mut v = vec![script.to_string_lossy().into_owned()];
+    v.extend(args.iter().map(|a| a.to_string()));
+    v.iter()
+        .map(|s| toml_basic_string(s))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The optional `[deploy]` section of the rig: the `deploy_toml` to insert
@@ -1854,7 +1944,9 @@ fi
         q.as_array().is_some_and(|a| a.is_empty()),
         "queue at hook run time: {queue}"
     );
-    // The record: ticket, number, commit, ok, exit_code, timed_out, output.
+    // The record: ticket, number, commit, ok, exit_code, timed_out,
+    // output, and no per-target results (the legacy hook is not a
+    // `[[deploy.targets]]` run).
     let rec = r.deploy_record(7).unwrap();
     assert_eq!(rec["ticket"], "T-1");
     assert_eq!(rec["number"], 7);
@@ -1862,6 +1954,7 @@ fi
     assert_eq!(rec["ok"], true);
     assert_eq!(rec["exit_code"], 0);
     assert_eq!(rec["timed_out"], false);
+    assert_eq!(rec["targets"], json!([]));
     // The output is the last 3 KB: the marker (the end) is kept, the first
     // filler line (the beginning) is truncated away.
     let output = rec["output"].as_str().unwrap();
@@ -2691,4 +2784,266 @@ echo "$*" >> "$here/gh.log"
     assert_eq!(reports[0].result, "pr.merged");
     // No `backlog.check` in the inbox.
     assert!(r.backlog_check_events().is_empty());
+}
+
+/// After the merge train merges a head, a `[[deploy.targets]]` `staging`
+/// target (`adapter = "local"`) runs its deploy in the checkout, then runs
+/// its `verify` with `FABRICATE_DEPLOY_URL` set to the target's `url`; when
+/// the verify fails, the target is recorded as failed, `deploy.failed` is
+/// announced with `target`, and the target's `rollback` runs (its exit
+/// recorded) — the merge is not undone and the queue advances.
+#[test]
+fn staging_deploy_runs_verify_against_staging_url_and_failed_verify_rolls_back() {
+    // The deploy writes a marker and exits 0 (harmless to run with no
+    // arguments).
+    let deploy = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "deploy ran"
+echo "deploy-marker" > "$here/deploy-marker.txt"
+"#;
+    // The verify records the `FABRICATE_DEPLOY_URL` it saw, fails when it
+    // is not the expected url (its first argument), and otherwise fails on
+    // purpose (the deploy is up but the health check fails).
+    let verify = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+expected="$1"
+echo "url=$FABRICATE_DEPLOY_URL" > "$here/verify-url.txt"
+if [ "$FABRICATE_DEPLOY_URL" != "$expected" ]; then
+  echo "wrong url: $FABRICATE_DEPLOY_URL (expected $expected)"
+  exit 2
+fi
+echo "verify failed on purpose"
+exit 1
+"#;
+    // The rollback writes a marker and exits 0 (harmless to run with no
+    // arguments).
+    let rollback = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "rollback ran"
+echo "rollback-marker" > "$here/rollback-marker.txt"
+"#;
+    let url = "https://staging.example.com";
+    let r = rig_deploy_targets(&[TargetSpec {
+        name: "staging",
+        deploy: TargetScript {
+            body: deploy,
+            args: &["run"],
+        },
+        url: Some(url),
+        verify: Some(TargetScript {
+            body: verify,
+            args: &[url],
+        }),
+        auto_promote: false,
+        rollback: Some(TargetScript {
+            body: rollback,
+            args: &["run"],
+        }),
+    }]);
+    // Two heads: T-1 (the head, pull request 7) and T-2 (next, pull
+    // request 8).
+    let t1 = r.ticket_worktree("T-1");
+    let t2 = r.ticket_worktree("T-2");
+    // Approving T-1 prepares it (the head) and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &t1);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let t1_sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // Approving T-2 queues it at position 2.
+    let reports = r.pm_approved("T-2", 8, &t2);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "merge.train.queued");
+    assert_eq!(reports[0].detail["position"], 2);
+    // A `ci.passed` for T-1's recorded SHA merges T-1; the staging target's
+    // deploy runs, its verify fails, and the rollback runs. The train
+    // advances to T-2.
+    let reports = r.ci_passed("T-1", 7, &t1_sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The announced result is the next head's `ci.requested`, unchanged by
+    // the failed deploy/verify.
+    assert_eq!(reports[0].result, "ci.requested");
+    assert_eq!(reports[0].detail["ticket"], "T-2");
+    // The staging deploy ran in the checkout.
+    assert!(
+        r.dir.path().join("deploy-marker.txt").exists(),
+        "the staging deploy must run"
+    );
+    // The verify ran against the staging url.
+    let verify_url = std::fs::read_to_string(r.dir.path().join("verify-url.txt")).unwrap();
+    assert_eq!(verify_url.trim(), format!("url={url}"), "{verify_url:?}");
+    // The rollback ran after the failed verify.
+    assert!(
+        r.dir.path().join("rollback-marker.txt").exists(),
+        "the staging rollback must run after the failed verify"
+    );
+    // The record: the run failed, the staging target is failed, the
+    // rollback exit recorded.
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ticket"], "T-1");
+    assert_eq!(rec["number"], 7);
+    assert_eq!(rec["commit"], t1_sha.as_str());
+    assert_eq!(rec["ok"], false);
+    let target = &rec["targets"][0];
+    assert_eq!(target["name"], "staging");
+    assert_eq!(target["ok"], false);
+    assert!(
+        target["reason"].as_str().is_some_and(|s| !s.is_empty()),
+        "{target:?}"
+    );
+    assert_eq!(target["rollback_exit"], 0);
+    // The `deploy.failed` event, with `target`, a reason and the scrubbed
+    // output; no `deploy.done`.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.failed");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], t1_sha.as_str());
+    assert_eq!(evs[0].payload["target"], "staging");
+    assert!(
+        evs[0].payload["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{evs:?}"
+    );
+    // The verify step failed, so the reason is prefixed `verify`.
+    assert!(
+        evs[0].payload["reason"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("verify")),
+        "{evs:?}"
+    );
+    assert!(
+        evs[0].payload["output"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{evs:?}"
+    );
+    // The merge was not undone: the forge merged T-1.
+    let log = r.gh_log();
+    let merges: Vec<&str> = log.lines().filter(|l| l.starts_with("pr merge ")).collect();
+    assert_eq!(merges, vec!["pr merge 7 --repo o/n --rebase"], "{log}");
+    // The queue advanced: T-2 is now the head.
+    let q = r.queue().unwrap();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["number"], 8);
+}
+
+/// After the merge train merges a head, a `[[deploy.targets]]` `staging`
+/// target (`adapter = "local"`, `auto_promote = false`) runs its deploy in
+/// the checkout, then runs its `verify` with `FABRICATE_DEPLOY_URL` set to
+/// the target's `url`; when the verify passes, the target is recorded as
+/// passed and `deploy.done` is announced with `target` `staging`. Because
+/// `auto_promote` is false and a later target exists, the run stops there:
+/// the `production` target does not run, and the record's
+/// `promotion_waiting` holds the next target's name (`production`).
+#[test]
+fn a_passing_staging_deploy_stops_and_records_the_next_target_in_promotion_waiting() {
+    // The staging deploy writes a marker and exits 0 (harmless to run with
+    // no arguments).
+    let deploy = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "staging deploy ran"
+echo "staging-deploy-marker" > "$here/staging-deploy-marker.txt"
+"#;
+    // The staging verify records the `FABRICATE_DEPLOY_URL` it saw and
+    // exits 0 (harmless to run with no arguments).
+    let verify = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "$FABRICATE_DEPLOY_URL" > "$here/staging-verify-url.txt"
+"#;
+    // The production deploy writes a marker and exits 0 (it must not run).
+    let production = r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+echo "production deploy ran"
+echo "production-deploy-marker" > "$here/production-deploy-marker.txt"
+"#;
+    let url = "https://staging.example";
+    let r = rig_deploy_targets(&[
+        TargetSpec {
+            name: "staging",
+            deploy: TargetScript {
+                body: deploy,
+                args: &["run"],
+            },
+            url: Some(url),
+            verify: Some(TargetScript {
+                body: verify,
+                args: &["run"],
+            }),
+            auto_promote: false,
+            rollback: None,
+        },
+        TargetSpec {
+            name: "production",
+            deploy: TargetScript {
+                body: production,
+                args: &["run"],
+            },
+            url: None,
+            verify: None,
+            auto_promote: false,
+            rollback: None,
+        },
+    ]);
+    // The ticket's branch, pushed to origin, so the head can be prepared.
+    let head = r.ticket_worktree("T-1");
+    // Approving the head prepares it and asks for CI.
+    let reports = r.pm_approved("T-1", 7, &head);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].result, "ci.requested");
+    let sha = reports[0].detail["commit"].as_str().unwrap().to_owned();
+    // A `ci.passed` for the head's recorded SHA merges it; the staging
+    // target's deploy and verify pass, and the run stops before production.
+    let reports = r.ci_passed("T-1", 7, &sha);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    // The stage's announced result is unchanged: `pr.merged`.
+    assert_eq!(reports[0].result, "pr.merged");
+    let d = &reports[0].detail;
+    assert_eq!(d["ticket"], "T-1");
+    assert_eq!(d["number"], 7);
+    assert_eq!(d["commit"], sha.as_str());
+    // The staging deploy ran in the checkout.
+    assert!(
+        r.dir.path().join("staging-deploy-marker.txt").exists(),
+        "the staging deploy must run"
+    );
+    // The verify ran against the staging url.
+    let verify_url = std::fs::read_to_string(r.dir.path().join("staging-verify-url.txt")).unwrap();
+    assert_eq!(verify_url.trim(), url, "{verify_url:?}");
+    // The production target did not run: `auto_promote` is false and a
+    // later target exists, so the run stopped at staging.
+    assert!(
+        !r.dir.path().join("production-deploy-marker.txt").exists(),
+        "the production target must not run"
+    );
+    // The record: the run passed, the staging target is passed, and
+    // `promotion_waiting` holds the next target's name (production).
+    let rec = r.deploy_record(7).unwrap();
+    assert_eq!(rec["ticket"], "T-1");
+    assert_eq!(rec["number"], 7);
+    assert_eq!(rec["commit"], sha.as_str());
+    assert_eq!(rec["ok"], true);
+    assert_eq!(rec["promotion_waiting"], "production");
+    let targets = rec["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{rec:?}");
+    let target = &targets[0];
+    assert_eq!(target["name"], "staging");
+    assert_eq!(target["ok"], true);
+    assert_eq!(target["reason"], "");
+    assert_eq!(target["rollback_exit"], serde_json::Value::Null);
+    // The `deploy.done` event names the staging target; no `deploy.failed`.
+    let evs = r.deploy_events();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].kind, "deploy.done");
+    assert_eq!(evs[0].payload["ticket"], "T-1");
+    assert_eq!(evs[0].payload["number"], 7);
+    assert_eq!(evs[0].payload["commit"], sha.as_str());
+    assert_eq!(evs[0].payload["target"], "staging");
 }
