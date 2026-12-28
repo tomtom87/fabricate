@@ -169,6 +169,14 @@ pub struct QaRecord {
     /// `eval` job did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<QaEvalResult>,
+    /// The browser job's result (specs/qa-browser-job.md, GH-117): the
+    /// headless run of every `[[qa.browser]]` suite — `ran` (with the
+    /// suites' results, their viewport visual diffs, and their
+    /// artifacts), `failed` (a suite exited non-zero or was killed, or
+    /// its `visual-diffs.json` is not valid) or `skipped` (with the
+    /// reason); absent when the `browser` job did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<QaBrowserResult>,
 }
 
 /// One deps-job finding (specs/qa-deps-job.md, GH-108): an advisory
@@ -280,6 +288,83 @@ pub struct QaEvalResult {
     pub reason: Option<String>,
 }
 
+/// The result of the browser job (specs/qa-browser-job.md, GH-117): the
+/// headless run of every `[[qa.browser]]` suite — `ran` (with the
+/// suites' results, their viewport visual diffs, and their artifacts),
+/// `failed` (a suite exited non-zero or was killed, or its
+/// `visual-diffs.json` is not valid) or `skipped` (with the reason).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaBrowserResult {
+    /// `"ran"`, `"failed"` or `"skipped"`.
+    pub status: String,
+    /// One entry per `[[qa.browser]]` suite, in config order; absent
+    /// when no `[[qa.browser]]` entry is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suites: Option<Vec<QaBrowserSuiteResult>>,
+    /// The suites' viewport visual diffs concatenated in suite order;
+    /// absent when no `[[qa.browser]]` entry is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_diffs: Option<Vec<QaVisualDiff>>,
+    /// The skip reason, when `status` is `"skipped"`; absent on `ran`
+    /// and `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One `[[qa.browser]]` suite's result (specs/qa-browser-job.md, GH-117):
+/// the suite's headless run — `passed` (exit 0, with the viewport visual
+/// diffs and the other artifact files), `failed` (a non-zero exit, a
+/// kill, or an invalid `visual-diffs.json`) or `skipped` (the command
+/// could not start).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaBrowserSuiteResult {
+    /// The suite's `name`.
+    pub name: String,
+    /// `"passed"`, `"failed"` or `"skipped"`.
+    pub status: String,
+    /// The suite command's exit code; `null` when it was killed or could
+    /// not start.
+    pub exit_code: Option<i32>,
+    /// The viewport visual diffs the suite's `visual-diffs.json`
+    /// carried; `[]` when the file is missing or the suite did not pass.
+    pub visual_diffs: Vec<QaVisualDiff>,
+    /// The other files in the suite's artifact directory (sorted, full
+    /// paths); `[]` when the suite did not run.
+    pub artifacts: Vec<String>,
+    /// The skip or failure reason, when `status` is `"skipped"` or the
+    /// suite failed on an invalid `visual-diffs.json`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One viewport visual diff (specs/qa-browser-job.md, GH-117): one entry
+/// of a suite's `visual-diffs.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaVisualDiff {
+    /// The viewport the diff was captured at (for example `1280x800`).
+    pub viewport: String,
+    /// The browser the diff was captured on (for example `chromium`).
+    pub browser: String,
+    /// The percentage of pixels that differ from the baseline.
+    pub diff_pct: f64,
+    /// The URL of the diff artifact.
+    pub artifact_url: String,
+}
+
+/// The lenient shape of one entry of a suite-written
+/// `visual-diffs.json` (no `deny_unknown_fields`: the file is written by
+/// the suite, and unknown fields must not fail the run).
+#[derive(Debug, Clone, Deserialize)]
+struct VisualDiffEntry {
+    viewport: String,
+    browser: String,
+    diff_pct: f64,
+    artifact_url: String,
+}
+
 /// The result of one check that ran in a local CI run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,6 +448,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         repro_tests: None,
         testgen: None,
         eval: None,
+        browser: None,
     };
     write_record(state_root, &record)?;
     // A background-class request writes its record but emits no inbox
@@ -2348,15 +2434,15 @@ pub fn open_onboarding_pr(
 // removes the scratch worktree. No timers, no polling (docs/RULES.md
 // §1, §5).
 
-/// Run every started `ci`, `impact`, `testgen`, `deps`, `fuzz` or
-/// `eval` run to completion.
+/// Run every started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval`
+/// or `browser` run to completion.
 /// No-op when `cfg.repo` has no `checkout` or `<checkout>/.git` is
 /// missing (today's behaviour); otherwise a progress-bounded loop (no
 /// timers) that finds every record with `state = running`, no
 /// `shared_with`, and `"ci"`, `"impact"`, `"testgen"`, `"deps"`,
-/// `"fuzz"` or `"eval"` in `jobs` (the remaining background jobs are
-/// later slices and are left running), runs each, then re-runs
-/// [`schedule_qa`] with
+/// `"fuzz"`, `"eval"` or `"browser"` in `jobs` (the remaining
+/// background jobs are later slices and are left running), runs each,
+/// then re-runs [`schedule_qa`] with
 /// the same lane-slot budget the qa stage uses so freed slots start
 /// waiting records, repeating until no runnable record is left.
 ///
@@ -2416,6 +2502,7 @@ pub fn run_started(cfg: &crate::config::Config) -> Result<(), String> {
                             || j == "deps"
                             || j == "fuzz"
                             || j == "eval"
+                            || j == "browser"
                     })
             })
             .cloned()
@@ -2786,11 +2873,194 @@ fn run_eval_job(cfg: &crate::config::Config, scratch: &Path) -> QaEvalResult {
     }
 }
 
-/// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz` or `eval`
-/// record to completion and store the result. The record always ends
-/// `passed` or `failed` with its `slot` cleared and one `qa.finished`
-/// emitted, so [`run_started`] always makes progress; only an unexpected
-/// I/O error writing a record returns `Err`.
+/// Run the browser job (specs/qa-browser-job.md, GH-117): every
+/// `[[qa.browser]]` suite once, headless, in the scratch worktree, with
+/// the suite's settings in its environment (`FABRICATE_QA_BROWSER_SUITE`,
+/// `FABRICATE_QA_BROWSERS`, `FABRICATE_QA_VIEWPORTS`,
+/// `FABRICATE_QA_VISUAL_DIFF_BASELINE`, `FABRICATE_QA_ARTIFACT_DIR`),
+/// the artifact directory
+/// `<state_root>/state/qa/<request_id>/browser/<suite name>/` created
+/// first so the suite stores its screenshots and traces there, through
+/// the watchdog process with `cfg.deploy.timeout_secs()` and the output
+/// scrubbed of every secret. After the suite exits, the runner reads
+/// `visual-diffs.json` in that directory (a JSON array of
+/// `{ "viewport", "browser", "diff_pct", "artifact_url" }`) and lists
+/// the other files in it as artifacts. No `[[qa.browser]]` entry
+/// returns `{"status": "skipped", "reason": "no [[qa.browser]]
+/// configured"}`; a suite whose command cannot start records that suite
+/// `skipped` with reason `missing tool: <command[0]>`; a suite that
+/// exits non-zero or is killed records that suite `failed`; a
+/// `visual-diffs.json` that is not valid records that suite `failed`
+/// with reason `invalid visual-diffs.json: <error>`; a missing
+/// `visual-diffs.json` means no visual diffs. Every suite that ran lists
+/// the other files in its artifact directory (sorted, full paths) as
+/// `artifacts`. The job's `status` is `failed` when any suite failed,
+/// `skipped` when every suite was skipped, else `ran`; the job's
+/// `visual_diffs` is the suites' diffs concatenated in suite order; the
+/// job's `reason` is `Some("no [[qa.browser]] configured")` when
+/// unconfigured, `Some("missing tool: <command[0]>")` (the first skipped
+/// suite's `command[0]`) when every suite was skipped, else `None`.
+fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) -> QaBrowserResult {
+    if cfg.qa.browser.is_empty() {
+        return QaBrowserResult {
+            status: "skipped".to_owned(),
+            suites: None,
+            visual_diffs: None,
+            reason: Some("no [[qa.browser]] configured".to_owned()),
+        };
+    }
+    let mut suites: Vec<QaBrowserSuiteResult> = Vec::new();
+    for suite in &cfg.qa.browser {
+        // The artifact directory, created first so the suite stores its
+        // screenshots and traces there.
+        let artifact_dir = cfg
+            .factory
+            .state_root
+            .join("state")
+            .join("qa")
+            .join(&rec.request_id)
+            .join("browser")
+            .join(&suite.name);
+        // The suite's settings, passed in its environment.
+        let env = [
+            ("FABRICATE_QA_BROWSER_SUITE".to_owned(), suite.name.clone()),
+            ("FABRICATE_QA_BROWSERS".to_owned(), suite.browsers.join(",")),
+            (
+                "FABRICATE_QA_VIEWPORTS".to_owned(),
+                suite.viewports.join(","),
+            ),
+            (
+                "FABRICATE_QA_VISUAL_DIFF_BASELINE".to_owned(),
+                suite.visual_diff_baseline.clone().unwrap_or_default(),
+            ),
+            (
+                "FABRICATE_QA_ARTIFACT_DIR".to_owned(),
+                artifact_dir.display().to_string(),
+            ),
+        ];
+        let mut result = QaBrowserSuiteResult {
+            name: suite.name.clone(),
+            status: String::new(),
+            exit_code: None,
+            visual_diffs: Vec::new(),
+            artifacts: Vec::new(),
+            reason: None,
+        };
+        // The suite runs headless in the scratch worktree under the
+        // watchdog process; a missing artifact directory is a
+        // cannot-start (the state root is already writable, so this is
+        // not expected).
+        let outcome = match std::fs::create_dir_all(&artifact_dir) {
+            Ok(()) => crate::worker::run_watched_env(
+                &suite.command,
+                scratch,
+                cfg.deploy.timeout_secs(),
+                &env,
+            ),
+            Err(e) => crate::worker::WatchedOutcome::CannotStart {
+                reason: format!("cannot create the artifact dir: {e}"),
+            },
+        };
+        // The other files in the artifact directory (sorted, full
+        // paths), listed as artifacts for every suite that ran.
+        let mut artifacts: Vec<String> = Vec::new();
+        let list_artifacts = |dir: &Path| -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut files: Vec<String> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name().and_then(|n| n.to_str()) != Some("visual-diffs.json")
+                })
+                .map(|p| p.display().to_string())
+                .collect();
+            files.sort();
+            files
+        };
+        match outcome {
+            crate::worker::WatchedOutcome::CannotStart { .. } => {
+                result.status = "skipped".to_owned();
+                result.reason = Some(format!("missing tool: {}", suite.command[0]));
+            }
+            crate::worker::WatchedOutcome::Failed { exit_code, .. } => {
+                result.status = "failed".to_owned();
+                result.exit_code = Some(i32::try_from(exit_code).unwrap_or(i32::MAX));
+                artifacts = list_artifacts(&artifact_dir);
+            }
+            crate::worker::WatchedOutcome::TimedOut { .. } => {
+                result.status = "failed".to_owned();
+                artifacts = list_artifacts(&artifact_dir);
+            }
+            crate::worker::WatchedOutcome::Done { exit_code, .. } => {
+                result.status = "passed".to_owned();
+                result.exit_code = Some(i32::try_from(exit_code).unwrap_or(i32::MAX));
+                // The viewport visual diffs the suite wrote; a missing
+                // file means no visual diffs, and a file that is not a
+                // valid JSON array of diff entries fails the suite.
+                if let Ok(text) = std::fs::read_to_string(artifact_dir.join("visual-diffs.json")) {
+                    match serde_json::from_str::<Vec<VisualDiffEntry>>(&text) {
+                        Ok(entries) => {
+                            result.visual_diffs = entries
+                                .into_iter()
+                                .map(|e| QaVisualDiff {
+                                    viewport: e.viewport,
+                                    browser: e.browser,
+                                    diff_pct: e.diff_pct,
+                                    artifact_url: e.artifact_url,
+                                })
+                                .collect();
+                        }
+                        Err(e) => {
+                            result.status = "failed".to_owned();
+                            result.reason = Some(format!("invalid visual-diffs.json: {e}"));
+                        }
+                    }
+                }
+                artifacts = list_artifacts(&artifact_dir);
+            }
+        }
+        result.artifacts = artifacts;
+        suites.push(result);
+    }
+    let any_failed = suites.iter().any(|s| s.status == "failed");
+    let all_skipped = suites.iter().all(|s| s.status == "skipped");
+    let status = if any_failed {
+        "failed"
+    } else if all_skipped {
+        "skipped"
+    } else {
+        "ran"
+    }
+    .to_owned();
+    // The job's reason: the unconfigured reason, or the first skipped
+    // suite's `missing tool` reason when every suite was skipped.
+    let reason = if all_skipped {
+        let first = suites
+            .iter()
+            .position(|s| s.status == "skipped")
+            .map(|i| cfg.qa.browser[i].command[0].clone());
+        first.map(|cmd| format!("missing tool: {cmd}"))
+    } else {
+        None
+    };
+    let visual_diffs: Vec<QaVisualDiff> =
+        suites.iter().flat_map(|s| s.visual_diffs.clone()).collect();
+    QaBrowserResult {
+        status,
+        suites: Some(suites),
+        visual_diffs: Some(visual_diffs),
+        reason,
+    }
+}
+
+/// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval` or
+/// `browser` record to completion and store the result. The record
+/// always ends `passed` or `failed` with its `slot` cleared and one
+/// `qa.finished` emitted, so [`run_started`] always makes progress; only
+/// an unexpected I/O error writing a record returns `Err`.
 fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Result<(), String> {
     let scratch = cfg.worktrees_root().join(format!("qa-{}", rec.request_id));
 
@@ -2975,15 +3245,45 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     let has_eval = rec.request.jobs.iter().any(|j| j == "eval");
     let eval = has_eval.then(|| run_eval_job(cfg, &scratch));
 
+    // The browser job (specs/qa-browser-job.md, GH-117): every
+    // `[[qa.browser]]` suite once, headless, in the scratch worktree,
+    // with the suite's settings in its environment and the artifact
+    // directory
+    // `<state_root>/state/qa/<request_id>/browser/<suite name>/` created
+    // first, through the watchdog process with the output scrubbed of
+    // every secret; after the suite exits, the runner reads
+    // `visual-diffs.json` in that directory and lists the other files
+    // in it as artifacts. A failed browser job (any suite failed) fails
+    // a record without a `ci` job and never changes the verdict of a
+    // record with `ci`; skipped suites never fail the run.
+    let has_browser = rec.request.jobs.iter().any(|j| j == "browser");
+    let browser = has_browser.then(|| run_browser_job(cfg, &scratch, rec));
+
     // Without a `ci` job the run stores no checks: a fuzz crash ends it
     // `failed` with verdict `fail` and an excerpt naming the crash
-    // input; a fuzz pass or skip keeps it `passed` with verdict `pass`
-    // and the impact, when computed. A testgen or eval result never
-    // changes the verdict.
+    // input; a failed browser job (any suite failed) ends it `failed`
+    // with verdict `fail` and an excerpt naming the first failed suite;
+    // a fuzz pass or skip and a non-failed browser job keep it `passed`
+    // with verdict `pass` and the impact, when computed. A testgen or
+    // eval result never changes the verdict.
     if !has_ci {
         let (state, excerpt) = match fuzz.as_ref().and_then(|f| f.crash_input.clone()) {
             Some(path) => (QaState::Failed, Some(format!("fuzz crash: {path}"))),
-            None => (QaState::Passed, None),
+            None => match browser
+                .as_ref()
+                .and_then(|b| b.suites.as_deref())
+                .and_then(|suites| {
+                    suites
+                        .iter()
+                        .find(|s| s.status == "failed")
+                        .map(|s| s.name.clone())
+                }) {
+                Some(name) => (
+                    QaState::Failed,
+                    Some(format!("browser suite failed: {name}")),
+                ),
+                None => (QaState::Passed, None),
+            },
         };
         return finish_run(
             cfg,
@@ -3001,6 +3301,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 repro_tests,
                 testgen,
                 eval,
+                browser,
             },
         );
     }
@@ -3078,6 +3379,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             repro_tests,
             testgen,
             eval,
+            browser,
         },
     )
 }
@@ -3198,6 +3500,7 @@ fn fail_run(
             repro_tests: None,
             testgen: None,
             eval: None,
+            browser: None,
         },
     )
 }
@@ -3230,6 +3533,9 @@ struct RunOutcome {
     testgen: Option<QaTestgenResult>,
     /// The eval job's result; absent when the `eval` job did not run.
     eval: Option<QaEvalResult>,
+    /// The browser job's result; absent when the `browser` job did not
+    /// run.
+    browser: Option<QaBrowserResult>,
 }
 
 /// Store the finished run's result on `rec` and on every record whose
@@ -3276,6 +3582,7 @@ fn finish_run(
         done.repro_tests = outcome.repro_tests.clone();
         done.testgen = outcome.testgen.clone();
         done.eval = outcome.eval.clone();
+        done.browser = outcome.browser.clone();
         done.excerpt = outcome.excerpt.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
