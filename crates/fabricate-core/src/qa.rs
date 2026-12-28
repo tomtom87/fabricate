@@ -41,6 +41,11 @@ pub const LAND_PASSED: &str = "land.passed";
 /// directly to the inbox, once per finished run.
 pub const LAND_FAILED: &str = "land.failed";
 
+/// The marker that identifies the `github_pr` reporter's comment on a
+/// pull request; the reporter keeps exactly one comment per PR, found by
+/// this marker and updated in place.
+pub const QA_REPORT_MARKER: &str = "<!-- fabricate-qa-report -->";
+
 /// The jobs a QA run may request.
 pub const KNOWN_JOBS: &[&str] = &[
     "ci", "impact", "testgen", "fuzz", "deps", "eval", "browser", "grinder",
@@ -1293,6 +1298,9 @@ pub struct QaBrowser {
 pub enum QaReporterKind {
     /// A comment on the pull request.
     GithubPr,
+    /// A plain-text summary to `FABRICATE_QA_EMAIL_TO` via sendmail (or
+    /// SMTP when `FABRICATE_QA_SMTP_URL` is set).
+    Email,
     /// A webhook POST. Needs a non-blank `url_env`.
     Webhook,
 }
@@ -4192,8 +4200,11 @@ struct RunOutcome {
 /// inbox, once per finished run (sharers emit none): [`LAND_PASSED`] for a
 /// pass verdict, [`LAND_FAILED`] for a fail verdict. A `mode=check` run
 /// emits neither. [`QA_FINISHED`] and the qa stage announcement are
-/// unchanged. The scratch worktree is removed (also on failure), never
-/// touching the checkout's own working tree or current branch.
+/// unchanged. The `[[qa.reporters]]` entries then fire once (L16a,
+/// [`dispatch_reporters`]): a reporter failure is logged, scrubbed, and
+/// never changes the verdict or fails the run. The scratch worktree is
+/// removed (also on failure), never touching the checkout's own working
+/// tree or current branch.
 fn finish_run(
     cfg: &crate::config::Config,
     checkout: &Path,
@@ -4202,12 +4213,6 @@ fn finish_run(
     outcome: &RunOutcome,
 ) -> Result<(), String> {
     let state_root = &cfg.factory.state_root;
-    let verdict = if outcome.state == QaState::Passed {
-        "pass"
-    } else {
-        "fail"
-    }
-    .to_owned();
     // The result, stored atomically: `state`, `verdict`, `commit`,
     // `checks` (absent without a `ci` job), `impact` (absent without the
     // `impact` job), `deps` (absent without the `deps` job), `fuzz`
@@ -4216,43 +4221,19 @@ fn finish_run(
     // `eval` (absent without the `eval` job), `excerpt` (absent on
     // pass), and the slot cleared, so a finished record no longer
     // occupies its slot.
-    let store = |record: &QaRecord| -> Result<(), String> {
-        let mut done = record.clone();
-        done.state = outcome.state;
-        done.verdict = Some(verdict.clone());
-        done.commit = outcome.commit.clone();
-        done.checks = outcome.checks.clone();
-        done.impact = outcome.impact.clone();
-        done.deps = outcome.deps.clone();
-        done.fuzz = outcome.fuzz.clone();
-        done.repro_tests = outcome.repro_tests.clone();
-        done.testgen = outcome.testgen.clone();
-        done.eval = outcome.eval.clone();
-        done.browser = outcome.browser.clone();
-        done.excerpt = outcome.excerpt.clone();
-        done.failures = outcome.failures.clone();
-        done.slot = None;
-        write_record(state_root, &done).map_err(|e| e.to_string())
-    };
-    store(rec)?;
+    let done = finished_record(rec, outcome);
+    write_record(state_root, &done).map_err(|e| e.to_string())?;
     // Every record that shares this run gets the same result.
     let records = read_all_records(state_root).map_err(|e| e.to_string())?;
     for record in &records {
         if record.shared_with.as_deref() == Some(rec.request_id.as_str()) {
-            store(record)?;
+            let shared = finished_record(record, outcome);
+            write_record(state_root, &shared).map_err(|e| e.to_string())?;
         }
     }
     // `qa.finished`, once per finished run, written to the inbox
     // directly.
-    let mut payload = json!({
-        "request_id": rec.request_id,
-        "verdict": verdict,
-        "commit": outcome.commit.as_ref(),
-        "mode": rec.request.mode,
-    });
-    if let Some(excerpt) = &outcome.excerpt {
-        payload["excerpt"] = json!(excerpt);
-    }
+    let payload = qa_finished_payload(rec, outcome);
     let inbox = Inbox::open(state_root).map_err(|e| e.to_string())?;
     let ev = Event::new(QA_FINISHED, "worker", payload).map_err(|e| e.to_string())?;
     inbox.emit(&ev).map_err(|e| e.to_string())?;
@@ -4277,6 +4258,11 @@ fn finish_run(
         let ev = Event::new(kind, "worker", land_payload).map_err(|e| e.to_string())?;
         inbox.emit(&ev).map_err(|e| e.to_string())?;
     }
+    // The reporters (L16a), once per finished run, after the events above
+    // (sharers report nothing), with the finished record; a reporter
+    // failure is logged, scrubbed, and never changes the verdict or
+    // fails the run.
+    dispatch_reporters(cfg, &done, outcome);
     // Remove the scratch worktree (also on failure); the checkout's own
     // working tree and current branch are never touched.
     let scratch_path = scratch.display().to_string();
@@ -4284,6 +4270,524 @@ fn finish_run(
     crate::worker::git_in(cfg, checkout, &remove);
     crate::worker::git_in(cfg, checkout, &["worktree", "prune"]);
     Ok(())
+}
+
+/// `rec` with the finished run's result stored on it: `state`,
+/// `verdict`, `commit`, `checks`, `impact`, `deps`, `fuzz`,
+/// `repro_tests`, `testgen`, `eval`, `browser`, `excerpt`, `failures`,
+/// and the slot cleared, so a finished record no longer occupies its
+/// slot.
+fn finished_record(rec: &QaRecord, outcome: &RunOutcome) -> QaRecord {
+    let verdict = if outcome.state == QaState::Passed {
+        "pass"
+    } else {
+        "fail"
+    };
+    let mut done = rec.clone();
+    done.state = outcome.state;
+    done.verdict = Some(verdict.to_owned());
+    done.commit = outcome.commit.clone();
+    done.checks = outcome.checks.clone();
+    done.impact = outcome.impact.clone();
+    done.deps = outcome.deps.clone();
+    done.fuzz = outcome.fuzz.clone();
+    done.repro_tests = outcome.repro_tests.clone();
+    done.testgen = outcome.testgen.clone();
+    done.eval = outcome.eval.clone();
+    done.browser = outcome.browser.clone();
+    done.excerpt = outcome.excerpt.clone();
+    done.failures = outcome.failures.clone();
+    done.slot = None;
+    done
+}
+
+/// The payload of the [`QA_FINISHED`] event and of the reporters'
+/// `data`: the finished run's identity and verdict, with the failing
+/// check's scrubbed excerpt on a fail.
+fn qa_finished_payload(rec: &QaRecord, outcome: &RunOutcome) -> serde_json::Value {
+    let verdict = if outcome.state == QaState::Passed {
+        "pass"
+    } else {
+        "fail"
+    };
+    let mut payload = json!({
+        "request_id": rec.request_id,
+        "verdict": verdict,
+        "commit": outcome.commit.as_ref(),
+        "mode": rec.request.mode,
+    });
+    if let Some(excerpt) = &outcome.excerpt {
+        payload["excerpt"] = json!(excerpt);
+    }
+    payload
+}
+
+/// Fire each `[[qa.reporters]]` entry once per finished run, in config
+/// order (sharers report nothing: `finish_run` runs once per run). A
+/// reporter fires when its `on` list is empty or names an emitted event
+/// ([`QA_FINISHED`], plus [`LAND_PASSED`]/[`LAND_FAILED`] for a
+/// `mode=land` run). A reporter failure is logged, scrubbed of secrets,
+/// and never changes the verdict or fails the run.
+fn dispatch_reporters(cfg: &crate::config::Config, rec: &QaRecord, outcome: &RunOutcome) {
+    // The verdict event of a finished `mode=land` run, the only other
+    // event a reporter may fire on.
+    let land_event = (rec.request.mode == QaMode::Land).then(|| {
+        if outcome.state == QaState::Passed {
+            LAND_PASSED
+        } else {
+            LAND_FAILED
+        }
+    });
+    for reporter in &cfg.qa.reporters {
+        let fires = reporter.on.is_empty()
+            || reporter
+                .on
+                .iter()
+                .any(|e| e.as_str() == QA_FINISHED || land_event.is_some_and(|le| e == le));
+        if !fires {
+            continue;
+        }
+        let err = match reporter.kind {
+            QaReporterKind::GithubPr => report_github_pr(cfg, rec, outcome),
+            QaReporterKind::Email => report_email(cfg, rec),
+            QaReporterKind::Webhook => report_webhook(cfg, reporter, rec, outcome),
+        };
+        if let Err(e) = err {
+            eprintln!(
+                "qa reporter {:?} failed for {}: {}",
+                reporter.kind,
+                rec.request_id,
+                crate::worker::scrub_secrets(cfg, &e)
+            );
+        }
+    }
+}
+
+/// The `github_pr` reporter: keep exactly one comment per pull request,
+/// found by [`QA_REPORT_MARKER`] and updated in place, and set the commit
+/// status of the checked commit.
+fn report_github_pr(
+    cfg: &crate::config::Config,
+    rec: &QaRecord,
+    outcome: &RunOutcome,
+) -> Result<(), String> {
+    let repo = crate::forge::RepoRef::from_config(cfg)
+        .ok_or_else(|| "no [repo] is configured".to_owned())?;
+    let head = rec
+        .request
+        .r#ref
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(|| "the request has no ref to find a pull request on".to_owned())?;
+    let forge = crate::forge::forge_for(cfg).map_err(|e| e.to_string())?;
+    let pr = forge
+        .find_open(&repo, head)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no open pull request from head `{head}`"))?;
+    let number = pr
+        .number
+        .ok_or_else(|| "the open pull request has no number".to_owned())?;
+    let body = github_pr_body(cfg, rec, outcome);
+    let existing = forge
+        .list_comments(&repo, number)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|c| c.body.contains(QA_REPORT_MARKER));
+    match existing {
+        Some(c) => forge
+            .edit_comment(&repo, c.id, &body)
+            .map_err(|e| e.to_string())?,
+        None => forge
+            .comment(&repo, number, &body)
+            .map_err(|e| e.to_string())?,
+    }
+    if let Some(sha) = &outcome.commit {
+        let state = if outcome.state == QaState::Passed {
+            "success"
+        } else {
+            "failure"
+        };
+        forge
+            .set_commit_status(
+                &repo,
+                sha,
+                state,
+                &github_pr_status_description(cfg, outcome),
+                "fabricate/qa",
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The body of the `github_pr` reporter's comment: the marker, the
+/// verdict, the run's identity, and — on a fail — the scrubbed excerpt.
+fn github_pr_body(cfg: &crate::config::Config, rec: &QaRecord, outcome: &RunOutcome) -> String {
+    let verdict = if outcome.state == QaState::Passed {
+        "pass"
+    } else {
+        "fail"
+    };
+    let mut body = String::new();
+    body.push_str(QA_REPORT_MARKER);
+    body.push_str("\n\n");
+    body.push_str(&format!("**QA verdict:** {verdict}\n"));
+    body.push_str(&format!("- request: `{}`\n", rec.request_id));
+    if let Some(sha) = &outcome.commit {
+        body.push_str(&format!("- commit: `{sha}`\n"));
+    }
+    body.push_str(&format!("- mode: {}\n", mode_name(rec.request.mode)));
+    if let Some(r) = rec
+        .request
+        .r#ref
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        body.push_str(&format!("- ref: `{r}`\n"));
+    }
+    if let Some(excerpt) = &outcome.excerpt {
+        body.push_str("\n```\n");
+        body.push_str(&crate::worker::scrub_secrets(cfg, excerpt));
+        if !excerpt.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str("```\n");
+    }
+    body
+}
+
+/// The commit status description: the verdict, and on a fail the
+/// scrubbed excerpt trimmed to 140 chars.
+fn github_pr_status_description(cfg: &crate::config::Config, outcome: &RunOutcome) -> String {
+    let verdict = if outcome.state == QaState::Passed {
+        "pass"
+    } else {
+        "fail"
+    };
+    match &outcome.excerpt {
+        Some(excerpt) => {
+            let scrubbed = crate::worker::scrub_secrets(cfg, excerpt);
+            format!("{verdict}: {}", trim_to_chars(&scrubbed, 140))
+        }
+        None => verdict.to_owned(),
+    }
+}
+
+/// `s` truncated to at most `max` chars.
+fn trim_to_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// The `email` reporter's plain-text summary of a finished record: the
+/// request's identity, its verdict, and — on a fail — the scrubbed
+/// excerpt. Never the request's patch, never a secret.
+pub fn format_email_summary(cfg: &crate::config::Config, rec: &QaRecord) -> String {
+    let verdict = rec.verdict.clone().unwrap_or_else(|| "unknown".to_owned());
+    let mut s = String::new();
+    s.push_str(&format!("Fabricate QA: {} ({verdict})\n", rec.request_id));
+    if let Some(sha) = &rec.commit {
+        s.push_str(&format!("commit: {sha}\n"));
+    }
+    s.push_str(&format!("mode: {}\n", mode_name(rec.request.mode)));
+    if let Some(r) = rec
+        .request
+        .r#ref
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        s.push_str(&format!("ref: {r}\n"));
+    }
+    if let Some(excerpt) = &rec.excerpt {
+        s.push('\n');
+        s.push_str(excerpt);
+        if !excerpt.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+    crate::worker::scrub_secrets(cfg, &s)
+}
+
+/// The `email` reporter: the scrubbed summary to `FABRICATE_QA_EMAIL_TO`,
+/// via localhost sendmail, or via SMTP with `curl` when
+/// `FABRICATE_QA_SMTP_URL` is set (`smtp://` or `smtps://`).
+fn report_email(cfg: &crate::config::Config, rec: &QaRecord) -> Result<(), String> {
+    let to = std::env::var("FABRICATE_QA_EMAIL_TO")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "FABRICATE_QA_EMAIL_TO is not set".to_owned())?;
+    let summary = format_email_summary(cfg, rec);
+    match std::env::var("FABRICATE_QA_SMTP_URL") {
+        Ok(url) if !url.trim().is_empty() => send_smtp(&url, &to, &summary),
+        _ => send_sendmail(&to, &summary),
+    }
+}
+
+/// `sendmail <to>` with the summary on stdin.
+fn send_sendmail(to: &str, summary: &str) -> Result<(), String> {
+    run_with_stdin("sendmail", &[to.to_owned()], summary)?;
+    Ok(())
+}
+
+/// `curl --mail-from <to> --mail-rcpt <to> <smtp-url>` with the summary
+/// on stdin; `--ssl-reqd` for a plain `smtp://` URL.
+fn send_smtp(url: &str, to: &str, summary: &str) -> Result<(), String> {
+    let (scheme, _) = url
+        .split_once("://")
+        .ok_or_else(|| format!("invalid SMTP URL `{url}`"))?;
+    let mut args: Vec<String> = vec![
+        "--silent".to_owned(),
+        "--show-error".to_owned(),
+        "--mail-from".to_owned(),
+        to.to_owned(),
+        "--mail-rcpt".to_owned(),
+        to.to_owned(),
+    ];
+    match scheme {
+        "smtp" => args.push("--ssl-reqd".to_owned()),
+        "smtps" => {}
+        other => {
+            return Err(format!(
+                "unsupported SMTP URL scheme `{other}` (want smtp or smtps)"
+            ))
+        }
+    }
+    args.push(url.to_owned());
+    run_with_stdin("curl", &args, summary)?;
+    Ok(())
+}
+
+/// The `webhook` reporter: a CloudEvents 1.0 JSON POST of the finished
+/// run to the URL in the env var named by the reporter's `url_env`, via
+/// `curl`. The payload is scrubbed of secrets; it never carries the
+/// request's patch.
+fn report_webhook(
+    cfg: &crate::config::Config,
+    reporter: &QaReporter,
+    rec: &QaRecord,
+    outcome: &RunOutcome,
+) -> Result<(), String> {
+    let url_env = reporter
+        .url_env
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .ok_or_else(|| "the webhook reporter has no `url_env`".to_owned())?;
+    let url = std::env::var(url_env)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("`{url_env}` is not set"))?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("`{url_env}` must be an http(s) URL"));
+    }
+    let event = json!({
+        "specversion": "1.0",
+        "id": rec.request_id,
+        "source": "/fabricate/qa",
+        "type": QA_FINISHED,
+        "time": iso8601_utc(now_ms()),
+        "datacontenttype": "application/json",
+        "data": qa_finished_payload(rec, outcome),
+    });
+    let payload = crate::worker::scrub_secrets(cfg, &event.to_string());
+    let args = vec![
+        "-sS".to_owned(),
+        "--fail".to_owned(),
+        "--connect-timeout".to_owned(),
+        "5".to_owned(),
+        "--max-time".to_owned(),
+        "30".to_owned(),
+        "-X".to_owned(),
+        "POST".to_owned(),
+        "-H".to_owned(),
+        "Content-Type: application/json".to_owned(),
+        "--data-raw".to_owned(),
+        payload,
+        url,
+    ];
+    run_with_stdin("curl", &args, "")?;
+    Ok(())
+}
+
+/// Run `program` with `args` and `input` on stdin; the combined output
+/// on success, an error message otherwise.
+fn run_with_stdin(program: &str, args: &[String], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("cannot write to {program}: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot wait on {program}: {e}"))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(format!("{program} failed ({})", out.status));
+    }
+    Ok(s)
+}
+
+/// Now, in milliseconds since the Unix epoch (the `Event` convention).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `ms` since the Unix epoch as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC).
+fn iso8601_utc(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let millis = (ms % 1000) as u32;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y, mo, d, h, m, s, millis
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to
+/// (year, month, day).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The text of a feed entry: the record's identity and verdict, and — on
+/// a fail — the scrubbed excerpt. Never the request's patch.
+fn feed_summary(cfg: &crate::config::Config, rec: &QaRecord) -> String {
+    let verdict = rec.verdict.clone().unwrap_or_else(|| "unknown".to_owned());
+    let mut s = format!("{}: {verdict}", rec.request_id);
+    if let Some(sha) = &rec.commit {
+        s.push_str(&format!(", commit {sha}"));
+    }
+    s.push_str(&format!(", mode {}", mode_name(rec.request.mode)));
+    if let Some(r) = rec
+        .request
+        .r#ref
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        s.push_str(&format!(", ref {r}"));
+    }
+    if let Some(excerpt) = &rec.excerpt {
+        s.push_str(&format!("\n{}", crate::worker::scrub_secrets(cfg, excerpt)));
+    }
+    s
+}
+
+/// The Atom feed of the finished records (L16b serves it over HTTP): one
+/// `<entry>` per record with a verdict, in input order. Verdicts and
+/// scrubbed excerpts only — never the request's patch, never a secret.
+pub fn format_atom_feed(cfg: &crate::config::Config, records: &[QaRecord], now_ms: u64) -> String {
+    let updated = iso8601_utc(now_ms);
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    s.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n");
+    s.push_str("<id>urn:fabricate:qa</id>\n");
+    s.push_str("<title>Fabricate QA results</title>\n");
+    s.push_str(&format!("<updated>{updated}</updated>\n"));
+    for rec in records.iter().filter(|r| r.verdict.is_some()) {
+        let verdict = rec.verdict.clone().unwrap_or_else(|| "unknown".to_owned());
+        s.push_str("<entry>\n");
+        s.push_str(&format!(
+            "<id>urn:fabricate:qa:{}</id>\n",
+            xml_escape(&rec.request_id)
+        ));
+        s.push_str(&format!(
+            "<title>{}</title>\n",
+            xml_escape(&format!("{}: {verdict}", rec.request_id))
+        ));
+        s.push_str(&format!("<updated>{updated}</updated>\n"));
+        s.push_str(&format!(
+            "<summary>{}</summary>\n",
+            xml_escape(&feed_summary(cfg, rec))
+        ));
+        s.push_str("</entry>\n");
+    }
+    s.push_str("</feed>\n");
+    s
+}
+
+/// The CloudEvents feed of the finished records (L16b serves it over
+/// HTTP): a JSON array with one CloudEvents 1.0 event per record with a
+/// verdict, in input order. Verdicts and scrubbed excerpts only — never
+/// the request's patch, never a secret.
+pub fn format_cloudevents_feed(
+    cfg: &crate::config::Config,
+    records: &[QaRecord],
+    now_ms: u64,
+) -> String {
+    let events: Vec<serde_json::Value> = records
+        .iter()
+        .filter(|r| r.verdict.is_some())
+        .map(|rec| {
+            let verdict = rec.verdict.clone().unwrap_or_else(|| "unknown".to_owned());
+            let mut data = json!({
+                "request_id": rec.request_id,
+                "verdict": verdict,
+                "commit": rec.commit.as_ref(),
+                "mode": rec.request.mode,
+            });
+            if let Some(excerpt) = &rec.excerpt {
+                data["excerpt"] = json!(crate::worker::scrub_secrets(cfg, excerpt));
+            }
+            json!({
+                "specversion": "1.0",
+                "id": rec.request_id,
+                "source": "/fabricate/qa",
+                "type": QA_FINISHED,
+                "time": iso8601_utc(now_ms),
+                "datacontenttype": "application/json",
+                "data": data,
+            })
+        })
+        .collect();
+    crate::worker::scrub_secrets(cfg, &serde_json::to_string(&events).unwrap_or_default())
+}
+
+/// Escape `&`, `<` and `>` for an XML text node.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `land` or `check`, the wire form of [`QaMode`].
+fn mode_name(mode: QaMode) -> &'static str {
+    if mode == QaMode::Land {
+        "land"
+    } else {
+        "check"
+    }
 }
 
 /// `git apply` in `dir` with `patch` on stdin; (ok, combined output).

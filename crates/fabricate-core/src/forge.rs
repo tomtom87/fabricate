@@ -50,6 +50,14 @@ pub struct PullRequest {
     pub url: String,
 }
 
+/// A comment on an issue or pull request, as read from the forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrComment {
+    pub id: u64,
+    /// The comment's body; empty when the forge reports `null`.
+    pub body: String,
+}
+
 /// An issue, as read from the forge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
@@ -167,6 +175,43 @@ pub trait Forge {
     fn comment(&self, _repo: &RepoRef, _number: u64, _body: &str) -> Result<(), ForgeError> {
         Err(ForgeError::Unsupported(
             "this forge cannot post comments".into(),
+        ))
+    }
+    /// The comments of issue or pull request `number` in `repo`, in the
+    /// forge's order. Forges that cannot list comments keep the default,
+    /// which reports it.
+    fn list_comments(&self, _repo: &RepoRef, _number: u64) -> Result<Vec<PrComment>, ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot list comments".into(),
+        ))
+    }
+    /// Replace the body of comment `comment_id` in `repo` with `body`.
+    /// Forges that cannot edit comments keep the default, which reports
+    /// it.
+    fn edit_comment(
+        &self,
+        _repo: &RepoRef,
+        _comment_id: u64,
+        _body: &str,
+    ) -> Result<(), ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot edit comments".into(),
+        ))
+    }
+    /// Set the commit status of commit `sha` in `repo`: `state`
+    /// (`success`, `failure` or `pending`), its `description` and its
+    /// `context`. Forges that cannot write commit statuses keep the
+    /// default, which reports it.
+    fn set_commit_status(
+        &self,
+        _repo: &RepoRef,
+        _sha: &str,
+        _state: &str,
+        _description: &str,
+        _context: &str,
+    ) -> Result<(), ForgeError> {
+        Err(ForgeError::Unsupported(
+            "this forge cannot write commit statuses".into(),
         ))
     }
     /// Close issue `number` in `repo`. Forges that cannot close issues keep
@@ -447,6 +492,56 @@ impl Forge for GithubCli {
         Ok(())
     }
 
+    fn list_comments(&self, repo: &RepoRef, number: u64) -> Result<Vec<PrComment>, ForgeError> {
+        let out = self.run(&[
+            "api",
+            &format!("repos/{}/issues/{}/comments", slug(repo), number),
+        ])?;
+        let v: Vec<PrCommentView> = serde_json::from_str(out.trim())
+            .map_err(|e| ForgeError::Failed(format!("unreadable `gh api` comments: {e}")))?;
+        Ok(v.into_iter()
+            .map(|v| PrComment {
+                id: v.id,
+                body: v.body.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    fn edit_comment(&self, repo: &RepoRef, comment_id: u64, body: &str) -> Result<(), ForgeError> {
+        self.run(&[
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{}/issues/comments/{}", slug(repo), comment_id),
+            "-f",
+            &format!("body={body}"),
+        ])?;
+        Ok(())
+    }
+
+    fn set_commit_status(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+        state: &str,
+        description: &str,
+        context: &str,
+    ) -> Result<(), ForgeError> {
+        self.run(&[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{}/statuses/{}", slug(repo), sha),
+            "-f",
+            &format!("state={state}"),
+            "-f",
+            &format!("description={description}"),
+            "-f",
+            &format!("context={context}"),
+        ])?;
+        Ok(())
+    }
+
     fn close_issue(&self, repo: &RepoRef, number: u64) -> Result<(), ForgeError> {
         self.run(&["issue", "close", &number.to_string(), "--repo", &slug(repo)])?;
         Ok(())
@@ -572,6 +667,16 @@ struct IssueView {
 #[derive(Deserialize)]
 struct Label {
     name: String,
+}
+
+/// The shape of `gh api repos/{o}/{n}/issues/{number}/comments`; the body
+/// is `null` for a deleted comment, which we read as empty.
+#[derive(Deserialize)]
+struct PrCommentView {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// The shape of `gh issue list --json number,title,labels,createdAt,milestone`.

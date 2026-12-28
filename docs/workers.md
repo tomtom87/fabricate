@@ -407,6 +407,53 @@ before any check runs (an unresolvable ref, a failed `git worktree add`,
 a failed `git apply`, or a failed `[qa.env] setup`), store no
 `failures`.
 
+**Reporters & feeds (L16a).** When a QA run finishes, `qa::finish_run`
+dispatches each `[[qa.reporters]]` entry once per finished run, after the
+`qa.finished` (and, for a `mode=land` run, `land.passed` or
+`land.failed`) events are written to the inbox. Shared records report
+nothing: only the record that owns the run fires its reporters. A
+reporter fires only when its `on` list is empty or contains an event the
+run emitted — always `qa.finished`, plus `land.passed` or `land.failed`
+for a `mode=land` run. A reporter failure is logged (scrubbed of
+secrets) to stderr and never changes the verdict or fails the run.
+
+- **`github_pr`** keeps exactly one comment per pull request, found by
+  the marker `<!-- fabricate-qa-report -->` and updated in place (a
+  `PATCH` of the existing comment rather than a second create). The
+  comment carries the marker, the verdict, the request id, the commit
+  SHA, the mode, the ref, and — on a fail — the scrubbed excerpt. It
+  also sets the commit status of the checked commit: `success` on a
+  pass, `failure` on a fail, with context `fabricate/qa` and a
+  description of the verdict (plus the scrubbed excerpt trimmed to 140
+  chars on a fail). The reporter needs a `[repo]` configured with
+  `forge = "github"` and a request with a non-blank `ref` (the head the
+  open pull request is found on).
+
+- **`email`** sends a scrubbed plain-text summary of the finished record
+  to the address in `FABRICATE_QA_EMAIL_TO`, via localhost `sendmail`
+  (the summary on stdin), or via SMTP with `curl` when
+  `FABRICATE_QA_SMTP_URL` is set (an `smtp://` or `smtps://` URL; a
+  plain `smtp://` URL gets `--ssl-reqd`). The summary carries the
+  request's identity, its verdict, the commit, the mode, the ref, and —
+  on a fail — the scrubbed excerpt. It never carries the request's
+  patch or a secret's value.
+
+- **`webhook`** POSTs a scrubbed CloudEvents 1.0 JSON payload to the URL
+  in the environment variable named by the reporter's `url_env`, via
+  `curl` (`-X POST`, `Content-Type: application/json`, `--data-raw`).
+  The payload has `specversion` `1.0`, `id` the request id, `source`
+  `/fabricate/qa`, `type` `qa.finished`, `time` the current UTC time in
+  ISO 8601, `datacontenttype` `application/json`, and `data` the
+  `qa.finished` payload (request id, verdict, commit, mode, and the
+  scrubbed excerpt on a fail). It never carries the request's patch or a
+  secret's value.
+
+The feed builders `qa::format_atom_feed` and
+`qa::format_cloudevents_feed` render the finished records (those with a
+verdict) as an Atom 1.0 XML feed or a CloudEvents 1.0 JSON array,
+respectively: verdicts and scrubbed excerpts only, never the request's
+patch, never a secret. They are pure and are served over HTTP by L16b.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,
