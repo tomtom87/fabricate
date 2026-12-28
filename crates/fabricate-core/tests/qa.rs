@@ -249,6 +249,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         commit: None,
         checks: None,
         excerpt: None,
+        failures: None,
         impact: None,
         deps: None,
         fuzz: None,
@@ -1505,6 +1506,434 @@ fn passing_commit_stores_pass_verdict_and_removes_the_scratch_worktree() {
         "the scratch worktree was not removed: {}",
         wt.display()
     );
+}
+
+/// L14 baseline and flake tracker (specs/qa-baseline-flake.md, GH-123):
+/// a `ci` run with a failing `[[qa.checks]]` check stores one structured
+/// `failures` packet per failed test parsed from that check's scrubbed
+/// output (or one packet for the check itself when no test failure is
+/// parsed), tags each packet `new_vs_main` against the main baseline,
+/// reruns a suspicious (new-versus-main) failing check right away up to
+/// `[qa] flake_retries` times, and tags a flaky pass `flaky`. Four
+/// scenarios, each in its own temp dir, in the local CI runner fixture
+/// style (a real git checkout, `submit`, `settle`, and the raw record
+/// JSON):
+///
+/// 1. A pre-existing main failure — the Day-0 baseline's failing `test`
+///    check's excerpt names the test — is tagged `new_vs_main = false`,
+///    is not rerun (the script runs exactly once), and ends the run
+///    `failed`.
+/// 2. An intermittent failure that passes on the rerun (no baseline, so
+///    `new_vs_main = true`) ends the run `passed` with the check entry
+///    replaced by the passing rerun, the script runs exactly twice, and
+///    the packet is tagged `flaky = true`.
+/// 3. A new failure that keeps failing (no baseline, `flake_retries = 1`)
+///    ends the run `failed`, the script runs exactly twice, and the
+///    packet is a `check` packet tagged `new_vs_main = true`,
+///    `flaky = false`.
+/// 4. A passing `ci` run stores `failures` as `[]`.
+#[test]
+fn baseline_and_flake_tracker_tags_failures_and_emits_failure_packets() {
+    // Scenario 1: a pre-existing main failure is tagged
+    // `new_vs_main = false` and is not rerun.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // A real git checkout whose check always fails, printing
+        // libtest-style output, and counting its runs in a file outside
+        // the checkout.
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        git_run(&checkout, &["init", "-q", "-b", "main"]);
+        let count = root.join("runs-old.txt");
+        std::fs::write(
+            checkout.join("run_test.sh"),
+            format!(
+                "#!/bin/sh\nn=$(cat '{c}' 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > '{c}'\necho 'test tests::old_case ... FAILED'\necho \"thread 'tests::old_case' panicked at src/lib.rs:12:5:\"\nexit 1\n",
+                c = count.display(),
+            ),
+        )
+        .unwrap();
+        git_run(&checkout, &["add", "."]);
+        git_run(&checkout, &["commit", "-q", "-m", "old failing test"]);
+        git_run(&checkout, &["branch", "old-fail-branch"]);
+        let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+        let state_root = root.join("state");
+        // The Day-0 baseline: the `test` check failed on main, and its
+        // excerpt names the failing test, so the packet is pre-existing.
+        let onboarding = state_root.join("onboarding");
+        std::fs::create_dir_all(&onboarding).unwrap();
+        let baseline = json!({
+            "commit": sha,
+            "profile": "qa-only",
+            "checks": [
+                {
+                    "name": "test",
+                    "path": null,
+                    "command": ["sh", "run_test.sh"],
+                    "status": "failed",
+                    "exit_code": 1,
+                    "excerpt": "test tests::old_case ... FAILED",
+                }
+            ],
+        });
+        std::fs::write(
+            onboarding.join("baseline.json"),
+            serde_json::to_string(&baseline).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = runner_config(root, &checkout, 2);
+        let disp = Dispatcher::open(&cfg).unwrap();
+
+        let request = QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("old-fail-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-ci-runner".to_owned(),
+        };
+        let request_id = submit(&state_root, &request).unwrap();
+        let _reports = settle(&cfg, &disp);
+
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{request_id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("failed"),
+            "scenario 1: the record is not `failed`: {record:?}"
+        );
+        assert_eq!(record["verdict"], json!("fail"));
+        assert_eq!(record["commit"], json!(sha));
+
+        // One failing check.
+        let checks = record["checks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("scenario 1: no `checks` on the record: {record:?}"));
+        assert_eq!(
+            checks.len(),
+            1,
+            "scenario 1: expected one check, got {checks:?}"
+        );
+        assert_eq!(checks[0]["name"], json!("test"));
+        assert_eq!(checks[0]["status"], json!("fail"));
+
+        // A pre-existing failure is not rerun: the script ran exactly
+        // once.
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().trim(),
+            "1",
+            "scenario 1: a pre-existing failure must not be rerun"
+        );
+
+        // One failure packet, tagged pre-existing and not flaky, with the
+        // parsed test, file, line and the repro command.
+        let failures = record["failures"]
+            .as_array()
+            .unwrap_or_else(|| panic!("scenario 1: no `failures` on the record: {record:?}"));
+        assert_eq!(
+            failures.len(),
+            1,
+            "scenario 1: expected one packet, got {failures:?}"
+        );
+        let f = &failures[0];
+        assert_eq!(f["test"], json!("tests::old_case"));
+        assert_eq!(f["file"], json!("src/lib.rs"));
+        assert_eq!(f["line"], json!(12));
+        assert_eq!(f["kind"], json!("test"));
+        assert_eq!(
+            f["repro_cmd"],
+            json!(["sh", "run_test.sh", "tests::old_case"])
+        );
+        assert_eq!(f["new_vs_main"], json!(false));
+        assert_eq!(f["flaky"], json!(false));
+    }
+
+    // Scenario 2: an intermittent failure that passes on the rerun is
+    // tagged `flaky = true`, the run ends `passed`, and the check entry
+    // is replaced by the passing rerun.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // A real git checkout whose check fails on its first run and
+        // passes on its second, counting runs in a file outside the
+        // checkout.
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        git_run(&checkout, &["init", "-q", "-b", "main"]);
+        let count = root.join("runs-flaky.txt");
+        std::fs::write(
+            checkout.join("run_test.sh"),
+            format!(
+                "#!/bin/sh\nn=$(cat '{c}' 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > '{c}'\nif [ \"$n\" -eq 1 ]; then\n  echo 'test tests::flaky_case ... FAILED'\n  echo \"thread 'tests::flaky_case' panicked at src/lib.rs:7:9:\"\n  exit 1\nfi\necho ok\nexit 0\n",
+                c = count.display(),
+            ),
+        )
+        .unwrap();
+        git_run(&checkout, &["add", "."]);
+        git_run(&checkout, &["commit", "-q", "-m", "flaky test"]);
+        git_run(&checkout, &["branch", "flaky-branch"]);
+        let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+        let state_root = root.join("state");
+        // No baseline: the failure is new versus main.
+
+        let cfg = runner_config(root, &checkout, 2);
+        let disp = Dispatcher::open(&cfg).unwrap();
+
+        let request = QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("flaky-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-ci-runner".to_owned(),
+        };
+        let request_id = submit(&state_root, &request).unwrap();
+        let _reports = settle(&cfg, &disp);
+
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{request_id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("passed"),
+            "scenario 2: the record is not `passed`: {record:?}"
+        );
+        assert_eq!(record["verdict"], json!("pass"));
+        assert_eq!(record["commit"], json!(sha));
+
+        // The check entry is replaced by the passing rerun.
+        let checks = record["checks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("scenario 2: no `checks` on the record: {record:?}"));
+        assert_eq!(
+            checks.len(),
+            1,
+            "scenario 2: expected one check, got {checks:?}"
+        );
+        assert_eq!(checks[0]["name"], json!("test"));
+        assert_eq!(checks[0]["status"], json!("pass"));
+
+        // The script ran exactly twice: the original run and the one
+        // flake rerun.
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().trim(),
+            "2",
+            "scenario 2: the flaky check must be rerun exactly once"
+        );
+
+        // One failure packet, tagged new-versus-main and flaky, with the
+        // parsed test, file, line and the repro command.
+        let failures = record["failures"]
+            .as_array()
+            .unwrap_or_else(|| panic!("scenario 2: no `failures` on the record: {record:?}"));
+        assert_eq!(
+            failures.len(),
+            1,
+            "scenario 2: expected one packet, got {failures:?}"
+        );
+        let f = &failures[0];
+        assert_eq!(f["test"], json!("tests::flaky_case"));
+        assert_eq!(f["file"], json!("src/lib.rs"));
+        assert_eq!(f["line"], json!(7));
+        assert_eq!(f["kind"], json!("test"));
+        assert_eq!(
+            f["repro_cmd"],
+            json!(["sh", "run_test.sh", "tests::flaky_case"])
+        );
+        assert_eq!(f["new_vs_main"], json!(true));
+        assert_eq!(f["flaky"], json!(true));
+    }
+
+    // Scenario 3: a new failure that keeps failing is rerun once
+    // (`flake_retries = 1`) and still fails, so the run ends `failed`
+    // with a `check` packet tagged `new_vs_main = true`, `flaky = false`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // A real git checkout whose check always fails with no test
+        // lines, counting runs in a file outside the checkout.
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        git_run(&checkout, &["init", "-q", "-b", "main"]);
+        let count = root.join("runs-new.txt");
+        std::fs::write(
+            checkout.join("run_test.sh"),
+            format!(
+                "#!/bin/sh\nn=$(cat '{c}' 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > '{c}'\necho 'boom: no test lines'\nexit 1\n",
+                c = count.display(),
+            ),
+        )
+        .unwrap();
+        git_run(&checkout, &["add", "."]);
+        git_run(&checkout, &["commit", "-q", "-m", "new failing test"]);
+        git_run(&checkout, &["branch", "new-fail-branch"]);
+        let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+        let state_root = root.join("state");
+        // No baseline: the failure is new versus main.
+
+        // The config sets `flake_retries = 1` explicitly.
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+flake_retries = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+            root = root.display(),
+            co = checkout.display(),
+        ))
+        .unwrap();
+        let disp = Dispatcher::open(&cfg).unwrap();
+
+        let request = QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("new-fail-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-ci-runner".to_owned(),
+        };
+        let request_id = submit(&state_root, &request).unwrap();
+        let _reports = settle(&cfg, &disp);
+
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{request_id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("failed"),
+            "scenario 3: the record is not `failed`: {record:?}"
+        );
+        assert_eq!(record["verdict"], json!("fail"));
+        assert_eq!(record["commit"], json!(sha));
+
+        // The script ran exactly twice: the original run and the one
+        // flake rerun, which also failed.
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().trim(),
+            "2",
+            "scenario 3: the new failure must be rerun exactly once"
+        );
+
+        // One `check` packet (no test lines to parse), tagged
+        // new-versus-main and not flaky, with the repro command as
+        // configured (no test name appended).
+        let failures = record["failures"]
+            .as_array()
+            .unwrap_or_else(|| panic!("scenario 3: no `failures` on the record: {record:?}"));
+        assert_eq!(
+            failures.len(),
+            1,
+            "scenario 3: expected one packet, got {failures:?}"
+        );
+        let f = &failures[0];
+        assert_eq!(f["kind"], json!("check"));
+        assert!(f["test"].is_null(), "scenario 3: test must be null: {f:?}");
+        assert!(f["file"].is_null(), "scenario 3: file must be null: {f:?}");
+        assert!(f["line"].is_null(), "scenario 3: line must be null: {f:?}");
+        assert_eq!(f["repro_cmd"], json!(["sh", "run_test.sh"]));
+        assert_eq!(f["new_vs_main"], json!(true));
+        assert_eq!(f["flaky"], json!(false));
+    }
+
+    // Scenario 4: a passing `ci` run stores `failures` as `[]`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // A real git checkout whose check passes.
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        git_run(&checkout, &["init", "-q", "-b", "main"]);
+        std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+        git_run(&checkout, &["add", "."]);
+        git_run(&checkout, &["commit", "-q", "-m", "passing test"]);
+        git_run(&checkout, &["branch", "passing-branch"]);
+        let sha = git_run(&checkout, &["rev-parse", "HEAD"]);
+
+        let state_root = root.join("state");
+        let cfg = runner_config(root, &checkout, 2);
+        let disp = Dispatcher::open(&cfg).unwrap();
+
+        let request = QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("passing-branch".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-ci-runner".to_owned(),
+        };
+        let request_id = submit(&state_root, &request).unwrap();
+        let _reports = settle(&cfg, &disp);
+
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{request_id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("passed"),
+            "scenario 4: the record is not `passed`: {record:?}"
+        );
+        assert_eq!(record["verdict"], json!("pass"));
+        assert_eq!(record["commit"], json!(sha));
+
+        // A finished `ci` run with no failures stores `failures` as `[]`.
+        assert_eq!(
+            record["failures"],
+            json!([]),
+            "scenario 4: a passing `ci` run must store `failures` as `[]`: {record:?}"
+        );
+    }
 }
 
 /// Local CI runner (specs/qa-local-ci-runner.md, GH-95): a check's output

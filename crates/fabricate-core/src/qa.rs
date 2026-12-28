@@ -130,6 +130,15 @@ pub struct QaRecord {
     /// The failing check's scrubbed excerpt; absent on pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    /// The failing checks' failure packets (specs/qa-baseline-flake.md,
+    /// GH-123): one packet per failed test parsed from the first
+    /// failing check's scrubbed output (or one packet for the check
+    /// itself when no test failure is parsed), tagged against the main
+    /// baseline and the flake rerun; `[]` on a finished `ci` run with
+    /// no failures, absent without a `ci` job or when the run fails
+    /// before any check runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures: Option<Vec<QaFailure>>,
     /// The impact job's result (specs/qa-impact-job.md, GH-106): the
     /// blast radius of the files the run changes and the untested
     /// direct dependants; absent when the `impact` job did not run.
@@ -381,6 +390,34 @@ pub struct QaCheckResult {
     pub excerpt: String,
 }
 
+/// One failure packet (specs/qa-baseline-flake.md, GH-123): a
+/// structured failure of one failed test parsed from the failing
+/// check's scrubbed output (or of the failing check itself when no test
+/// failure is parsed), tagged against the main baseline and the flake
+/// rerun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QaFailure {
+    /// The file the test failed in; `null` when unknown.
+    pub file: Option<String>,
+    /// The line the test failed on; `null` when unknown.
+    pub line: Option<u32>,
+    /// The failed test's name; `null` on a `check` packet.
+    pub test: Option<String>,
+    /// `"test"` (a parsed failed test) or `"check"` (the failing check
+    /// itself, when no test failure is parsed).
+    pub kind: String,
+    /// The repro command: the failing check's configured argv, plus the
+    /// test name as one extra final argument when `test` is not `null`
+    /// and the argv's first element is not `cargo`.
+    pub repro_cmd: Vec<String>,
+    /// `true` when the main baseline does not already carry this
+    /// failure.
+    pub new_vs_main: bool,
+    /// `true` when a flake rerun of the failing check passed.
+    pub flaky: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum QaError {
     /// The request failed validation: nothing was written, nothing emitted.
@@ -442,6 +479,7 @@ pub fn submit(state_root: &Path, request: &QaRequest) -> Result<String, QaError>
         commit: None,
         checks: None,
         excerpt: None,
+        failures: None,
         impact: None,
         deps: None,
         fuzz: None,
@@ -3202,6 +3240,17 @@ fn fold_teardown(
     (state, excerpt)
 }
 
+/// One check to run in a `ci` run: its name, its `path` (when
+/// configured), its command argv, and its `results` file and format
+/// (when configured).
+type CheckSpec = (
+    String,
+    Option<String>,
+    Vec<String>,
+    Option<String>,
+    Option<QaResultFormat>,
+);
+
 /// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval` or
 /// `browser` record to completion and store the result. The record
 /// always ends `passed` or `failed` with its `slot` cleared and one
@@ -3336,6 +3385,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 commit: Some(sha),
                 checks: has_ci.then(Vec::new),
                 excerpt: Some(format!("qa.env setup failed: {entry}")),
+                failures: None,
                 impact: None,
                 deps: None,
                 fuzz: None,
@@ -3507,6 +3557,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 commit: Some(sha),
                 checks: None,
                 excerpt,
+                failures: None,
                 impact,
                 deps,
                 fuzz,
@@ -3522,53 +3573,132 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // checks for the scratch worktree), then the `command`-kind gate
     // checks when `[[gates.checks]]` is configured (the built-in default
     // gate checks need a ticket spec and are not run; other gate kinds
-    // are skipped). Each check carries its `path`, when configured.
-    let mut checks: Vec<(String, Option<String>, Vec<String>)> = if cfg.qa.checks.is_empty() {
+    // are skipped). Each check carries its `path`, when configured, and
+    // its `results` file and format, when configured.
+    let mut checks: Vec<CheckSpec> = if cfg.qa.checks.is_empty() {
         propose_checks(&scratch, cfg)
             .into_iter()
-            .map(|c| (c.name, c.path, c.command))
+            .map(|c| (c.name, c.path, c.command, c.results, c.format))
             .collect()
     } else {
         cfg.qa
             .checks
             .iter()
-            .map(|c| (c.name.clone(), c.path.clone(), c.command.clone()))
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    c.path.clone(),
+                    c.command.clone(),
+                    c.results.clone(),
+                    c.format,
+                )
+            })
             .collect()
     };
     if !cfg.gates.checks.is_empty() {
         for g in &cfg.gates.checks {
             if g.kind == crate::config::GateKind::Command {
-                checks.push((g.name(), None, g.command.clone()));
+                checks.push((g.name(), None, g.command.clone(), None, None));
             }
         }
     }
 
+    // The main baseline, read once per run (specs/qa-baseline-flake.md,
+    // GH-123): `<state_root>/state/qa/baseline.json` when that file
+    // exists, else the Day-0 snapshot at
+    // `<state_root>/onboarding/baseline.json`; a missing, unreadable or
+    // malformed file means no baseline.
+    let baseline = load_baseline(&cfg.factory.state_root);
+
     // Each check as argv in the scratch worktree — a check with a `path`
     // runs with its working directory at `<scratch worktree>/<path>` —
-    // stopping at the first failing check; with no checks at all the run
-    // fails with an excerpt saying no checks are configured or detected.
+    // stopping at the first failing check that does not turn out flaky;
+    // with no checks at all the run fails with an excerpt saying no
+    // checks are configured or detected. A failing check's failure
+    // packets (specs/qa-baseline-flake.md, GH-123) are parsed from its
+    // full scrubbed output (before the 3 KB tail cut) and tagged
+    // against the main baseline; a suspicious failure (at least one
+    // packet new versus main) is rerun right away, in the same scratch
+    // worktree, with the same path and slot environment, up to
+    // `[qa] flake_retries` times, stopping at the first rerun that
+    // passes: a passing rerun replaces the check's stored entry with
+    // the rerun's passing result, tags the packets `flaky`, and the run
+    // continues with the next check as if the check had passed (the
+    // flaky packets stay in `failures`); every rerun failing (or no
+    // rerun, when the failure is not suspicious or `flake_retries` is
+    // 0) tags the packets `flaky = false` and the check fails the run
+    // as before.
     let mut results: Vec<QaCheckResult> = Vec::new();
+    let mut failures: Vec<QaFailure> = Vec::new();
     let mut failing: Option<String> = None;
     if checks.is_empty() {
         failing = Some("no checks are configured or detected".to_owned());
     }
-    for (name, path, command) in checks {
+    for (name, path, command, results_file, format) in checks {
         let (ran, exit_code, scrubbed, _cannot_start) =
             run_check(cfg, &scratch, &name, &path, &command, &slot_env);
-        // The check's excerpt: the combined stdout+stderr scrubbed of
-        // every secret, cut to at most the last 3 KB on a char boundary.
-        let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
         let passed = ran && exit_code == Some(0);
+        if passed {
+            // The check's excerpt: the combined stdout+stderr scrubbed
+            // of every secret, cut to at most the last 3 KB on a char
+            // boundary.
+            let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
+            results.push(QaCheckResult {
+                name,
+                status: "pass".to_owned(),
+                exit_code,
+                excerpt,
+            });
+            continue;
+        }
+        // The failing check's packets, from its full scrubbed output,
+        // tagged against the main baseline.
+        let mut packets = build_failure_packets(
+            &scrubbed,
+            &command,
+            results_file.as_deref(),
+            format,
+            &scratch,
+            &path,
+        );
+        for p in &mut packets {
+            p.new_vs_main = !pre_existing_on_main(baseline.as_ref(), &name, &p.test);
+        }
+        let mut flaky_pass: Option<QaCheckResult> = None;
+        if packets.iter().any(|p| p.new_vs_main) {
+            for _ in 0..cfg.qa.flake_retries() {
+                let (r, e, s, _) = run_check(cfg, &scratch, &name, &path, &command, &slot_env);
+                if r && e == Some(0) {
+                    flaky_pass = Some(QaCheckResult {
+                        name: name.clone(),
+                        status: "pass".to_owned(),
+                        exit_code: e,
+                        excerpt: crate::worker::tail_3kb(&s).to_owned(),
+                    });
+                    break;
+                }
+            }
+        }
+        let flaky = flaky_pass.is_some();
+        for p in &mut packets {
+            p.flaky = flaky;
+        }
+        failures.extend(packets);
+        if let Some(entry) = flaky_pass {
+            results.push(entry);
+            continue;
+        }
+        // The check fails the run as before: the original failing entry
+        // and excerpt.
+        let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
         results.push(QaCheckResult {
             name,
-            status: if passed { "pass" } else { "fail" }.to_owned(),
+            status: "fail".to_owned(),
             exit_code,
             excerpt: excerpt.clone(),
         });
-        if !passed {
-            failing = Some(excerpt);
-            break;
-        }
+        failing = Some(excerpt);
+        break;
     }
 
     let state = match &failing {
@@ -3592,6 +3722,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             commit: Some(sha),
             checks: Some(results),
             excerpt,
+            failures: Some(failures),
             impact,
             deps,
             fuzz,
@@ -3601,6 +3732,297 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             browser,
         },
     )
+}
+
+// ----------------------------------------------------------------------
+// The L14 baseline and flake tracker (specs/qa-baseline-flake.md,
+// GH-123): the failing check's structured failure packets, the main
+// baseline comparison, and the flake rerun's packet tagging.
+
+/// The run's main baseline, read once (specs/qa-baseline-flake.md,
+/// GH-123): `<state_root>/state/qa/baseline.json` when that file
+/// exists, else the Day-0 snapshot at
+/// `<state_root>/onboarding/baseline.json`, parsed with the
+/// [`Day0Baseline`] shape; a missing, unreadable or malformed file
+/// means no baseline.
+fn load_baseline(state_root: &Path) -> Option<Day0Baseline> {
+    let qa_baseline = state_root.join("state").join("qa").join("baseline.json");
+    let path = if qa_baseline.is_file() {
+        qa_baseline
+    } else {
+        state_root.join("onboarding").join("baseline.json")
+    };
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Whether the main baseline already carries the failure (specs/qa-
+/// baseline-flake.md, GH-123): the baseline has a check with the same
+/// name as the failing check whose `status` is `"failed"`, and the
+/// packet's `test` is `None` or that baseline check's `excerpt`
+/// contains the test string.
+fn pre_existing_on_main(
+    baseline: Option<&Day0Baseline>,
+    check_name: &str,
+    test: &Option<String>,
+) -> bool {
+    let Some(baseline) = baseline else {
+        return false;
+    };
+    baseline.checks.iter().any(|c| {
+        c.name == check_name
+            && c.status == "failed"
+            && (test.is_none() || c.excerpt.contains(test.as_deref().unwrap_or_default()))
+    })
+}
+
+/// The failure packet's repro command (specs/qa-baseline-flake.md,
+/// GH-123): the failing check's configured argv, plus the test name as
+/// one extra final argument when `test` is not `None` and the argv's
+/// first element is not `cargo` (cargo test selection needs `--`, so
+/// cargo commands stay as configured).
+fn repro_cmd(command: &[String], test: Option<&str>) -> Vec<String> {
+    let mut cmd = command.to_vec();
+    if let Some(test) = test {
+        if command.first().is_some_and(|c| c != "cargo") {
+            cmd.push(test.to_owned());
+        }
+    }
+    cmd
+}
+
+/// The failing check's failure packets (specs/qa-baseline-flake.md,
+/// GH-123), parsed from its full scrubbed output (before the 3 KB tail
+/// cut): the libtest failed tests, else the check's `results` file
+/// (when it has `format = "junit"` or `"tap"` and exists in the
+/// check's working directory after the failure) parsed as JUnit or
+/// TAP, else exactly one packet for the check itself. `new_vs_main`
+/// and `flaky` start `false`; the runner tags them.
+fn build_failure_packets(
+    scrubbed: &str,
+    command: &[String],
+    results_file: Option<&str>,
+    format: Option<QaResultFormat>,
+    scratch: &Path,
+    path: &Option<String>,
+) -> Vec<QaFailure> {
+    let mut parsed: Vec<(Option<String>, Option<String>, Option<u32>)> =
+        parse_libtest_failures(scrubbed);
+    if parsed.is_empty() {
+        if let (Some(file), Some(fmt)) = (results_file, format) {
+            // The check's working directory, as `run_check` honours
+            // its `path`.
+            let check_dir = match path {
+                Some(p) if !p.is_empty() && p != "." => scratch.join(p),
+                _ => scratch.to_path_buf(),
+            };
+            if let Ok(text) = std::fs::read_to_string(check_dir.join(file)) {
+                parsed = match fmt {
+                    QaResultFormat::Junit => parse_junit_failures(&text),
+                    QaResultFormat::Tap => parse_tap_failures(&text),
+                };
+            }
+        }
+    }
+    if parsed.is_empty() {
+        return vec![QaFailure {
+            file: None,
+            line: None,
+            test: None,
+            kind: "check".to_owned(),
+            repro_cmd: repro_cmd(command, None),
+            new_vs_main: false,
+            flaky: false,
+        }];
+    }
+    parsed
+        .into_iter()
+        .map(|(test, file, line)| QaFailure {
+            file,
+            line,
+            kind: "test".to_owned(),
+            repro_cmd: repro_cmd(command, test.as_deref()),
+            test,
+            new_vs_main: false,
+            flaky: false,
+        })
+        .collect()
+}
+
+/// The failed tests parsed from a failing check's scrubbed output in
+/// the cargo/libtest form: one entry per line matching
+/// `test <name> ... FAILED`, with the location from the matching
+/// `thread '<name>' panicked at ...` line — the current libtest form
+/// `<file>:<line>:<col>:` or the older two-line form
+/// `'<message>', <file>:<line>:<col>` — and `file` and `line` `None`
+/// when no location is found.
+fn parse_libtest_failures(scrubbed: &str) -> Vec<(Option<String>, Option<String>, Option<u32>)> {
+    let mut out = Vec::new();
+    for line in scrubbed.lines() {
+        let Some(after) = line.strip_prefix("test ") else {
+            continue;
+        };
+        let Some((name, _)) = after.split_once(" ... FAILED") else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let prefix = format!("thread '{name}' panicked at ");
+        let (file, line) = scrubbed
+            .lines()
+            .find(|l| l.starts_with(prefix.as_str()))
+            .and_then(|l| panic_location(&l[prefix.len()..]))
+            .map(|(file, line)| (Some(file), Some(line)))
+            .unwrap_or((None, None));
+        out.push((Some(name.to_owned()), file, line));
+    }
+    out
+}
+
+/// The location at the end of the remainder of a
+/// `thread '<name>' panicked at ...` line: the current libtest form
+/// `<file>:<line>:<col>:` or the older form
+/// `'<message>', <file>:<line>:<col>`; `None` when the remainder
+/// carries no such trailing location.
+fn panic_location(remainder: &str) -> Option<(String, u32)> {
+    let rest = remainder.strip_suffix(':').unwrap_or(remainder);
+    let (before_col, col) = rest.rsplit_once(':')?;
+    let (file_raw, line_no) = before_col.rsplit_once(':')?;
+    if col.is_empty()
+        || line_no.is_empty()
+        || !col.bytes().all(|b| b.is_ascii_digit())
+        || !line_no.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // The older form carries `'<message>', ` before the location: the
+    // file is the part after the last `', ` of a quoted remainder.
+    let file = if file_raw.starts_with('\'') {
+        match file_raw.rsplit_once("', ") {
+            Some((_, f)) => f,
+            None => return None,
+        }
+    } else {
+        file_raw
+    };
+    if file.is_empty() {
+        return None;
+    }
+    Some((file.to_owned(), line_no.parse::<u32>().ok()?))
+}
+
+/// The failed tests parsed from a JUnit XML report: one entry per
+/// `<testcase>` element that carries a `<failure` or `<error` child
+/// (the element's attributes in any order; `file` and `line`
+/// optional), with the element's `name`, `file` and `line`
+/// attributes.
+fn parse_junit_failures(xml: &str) -> Vec<(Option<String>, Option<String>, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = xml[pos..].find("<testcase") {
+        let start = pos + rel;
+        let after = &xml[start + "<testcase".len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let tag_end = start + "<testcase".len() + gt;
+        let tag = &xml[start + "<testcase".len()..tag_end];
+        let self_closed = tag.ends_with('/');
+        let name = attr_value(tag, "name");
+        let file = attr_value(tag, "file");
+        let line = attr_value(tag, "line").and_then(|l| l.parse::<u32>().ok());
+        if !self_closed {
+            let body = match xml[tag_end..].find("</testcase>") {
+                Some(c) => &xml[tag_end..tag_end + c],
+                None => &xml[tag_end..],
+            };
+            if body.contains("<failure") || body.contains("<error") {
+                out.push((name, file, line));
+            }
+        }
+        pos = tag_end + 1;
+    }
+    out
+}
+
+/// The value of the `key` attribute of an XML opening tag, with the
+/// attributes in any order and the value in single or double quotes;
+/// the key must start at the tag's beginning or after whitespace, so
+/// `name` never matches inside `classname`.
+fn attr_value(tag: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let mut from = 0usize;
+    while let Some(rel) = tag[from..].find(needle.as_str()) {
+        let at = from + rel;
+        let preceded = if at == 0 {
+            true
+        } else {
+            tag[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+        };
+        if !preceded {
+            from = at + 1;
+            continue;
+        }
+        let after = &tag[at + needle.len()..];
+        let Some(quote) = after.chars().next() else {
+            break;
+        };
+        if quote != '"' && quote != '\'' {
+            from = at + 1;
+            continue;
+        }
+        let body = &after[1..];
+        let Some(end) = body.find(quote) else {
+            break;
+        };
+        return Some(body[..end].to_owned());
+    }
+    None
+}
+
+/// The failed tests parsed from a TAP report: one entry per line
+/// `not ok <n> <description>` not marked `# SKIP` or `# TODO`
+/// (case-insensitive), with the test the description or `test <n>`
+/// when there is none, and no location.
+fn parse_tap_failures(tap: &str) -> Vec<(Option<String>, Option<String>, Option<u32>)> {
+    let mut out = Vec::new();
+    for line in tap.lines() {
+        let Some(after) = line.strip_prefix("not ok") else {
+            continue;
+        };
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = after.trim_start();
+        let (num, desc) = match rest.split_once(char::is_whitespace) {
+            Some((n, d)) => (n, d.trim()),
+            None => (rest, ""),
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if tap_skipped(line) {
+            continue;
+        }
+        let test = if desc.is_empty() {
+            format!("test {num}")
+        } else {
+            desc.to_owned()
+        };
+        out.push((Some(test), None, None));
+    }
+    out
+}
+
+/// Whether a TAP line carries a `# SKIP` or `# TODO` directive
+/// (case-insensitive).
+fn tap_skipped(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("# skip") || lower.contains("# todo")
 }
 
 /// The files the record changes in the scratch worktree (the impact
@@ -3713,6 +4135,7 @@ fn fail_run(
             commit: sha,
             checks: Some(Vec::new()),
             excerpt: Some(reason),
+            failures: None,
             impact: None,
             deps: None,
             fuzz: None,
@@ -3737,6 +4160,10 @@ struct RunOutcome {
     checks: Option<Vec<QaCheckResult>>,
     /// The failing check's scrubbed excerpt; absent on pass.
     excerpt: Option<String>,
+    /// The failing checks' failure packets (specs/qa-baseline-flake.md,
+    /// GH-123); `[]` on a finished `ci` run with no failures, absent
+    /// without a `ci` job or when the run fails before any check runs.
+    failures: Option<Vec<QaFailure>>,
     /// The impact job's result; absent when the `impact` job did not
     /// run.
     impact: Option<crate::code_graph::Impact>,
@@ -3803,6 +4230,7 @@ fn finish_run(
         done.eval = outcome.eval.clone();
         done.browser = outcome.browser.clone();
         done.excerpt = outcome.excerpt.clone();
+        done.failures = outcome.failures.clone();
         done.slot = None;
         write_record(state_root, &done).map_err(|e| e.to_string())
     };

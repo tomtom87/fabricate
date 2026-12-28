@@ -361,6 +361,52 @@ record without a `ci` job and without a failed browser suite ends
 `passed` with verdict `pass`; records whose jobs do not include
 `browser` carry no `browser` field.
 
+**Baseline & flake tracker (L14).** When a started `ci` run's checks
+fail, the runner parses the failing check's full scrubbed output
+(before the 3 KB tail cut) into structured failure packets stored on
+the record's `failures` array (and on every record that shares the run):
+one packet per failed test parsed from the output in the cargo/libtest
+form (a line `test <name> ... FAILED`, with `file` and `line` from the
+matching `thread '<name>' panicked at <file>:<line>:<col>:` line, or the
+older `thread '<name>' panicked at '<message>', <file>:<line>:<col>`
+form, and `file` and `line` null when no location is found), else — when
+the check configures a `results` file with `format = "junit"` or
+`"tap"` and that file exists in the check's working directory after the
+failure — the failed tests parsed from it (JUnit: one packet per
+`<testcase>` element carrying a `<failure` or `<error` child, with the
+element's `name`, `file` and `line` attributes; TAP: one packet per
+`not ok <n> <description>` line not marked `# SKIP` or `# TODO`
+(case-insensitive), the test the description or `test <n>` when there is
+none, no location), else exactly one packet for the check itself. Each
+packet carries `file`, `line` and `test` (null on a `check` packet),
+`kind` (`"test"` for a parsed failed test, `"check"` for the failing
+check itself), `repro_cmd` (the failing check's configured argv, plus
+the test name as one extra final argument when `test` is not null and
+the argv's first element is not `cargo`, since cargo test selection
+needs `--`), `new_vs_main` and `flaky`. `new_vs_main` is false when the
+main baseline already carries the failure — the baseline at
+`<state_root>/state/qa/baseline.json` when that file exists, else the
+Day-0 snapshot at `<state_root>/onboarding/baseline.json` (a missing,
+unreadable or malformed file means no baseline) — has a check with the
+same name whose `status` is `"failed"` and the packet's `test` is null
+or that baseline check's `excerpt` contains the test string; otherwise
+it is true. A suspicious failure (at least one packet `new_vs_main`) is
+rerun right away, in the same scratch worktree with the same `path` and
+slot environment, up to `[qa] flake_retries` times (default 1), stopping
+at the first rerun that passes: a passing rerun replaces the check's
+stored entry with the rerun's passing result, tags the packets
+`flaky = true`, and the run continues with the next check as if the
+check had passed (the flaky packets stay in `failures`); every rerun
+failing (or no rerun, when the failure is not suspicious or
+`flake_retries` is 0) tags the packets `flaky = false` and the check
+fails the run as before. The run stops at the first non-flaky failing
+check, whose packets (together with the packets of any earlier flaky
+checks) make up `failures`; a finished `ci` run with no failures stores
+`failures` as `[]`, and records without a `ci` job, and runs that fail
+before any check runs (an unresolvable ref, a failed `git worktree add`,
+a failed `git apply`, or a failed `[qa.env] setup`), store no
+`failures`.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,
