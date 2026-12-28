@@ -2,12 +2,15 @@
 //! `qa::submit` validates the request, allocates a `qa-NNNNNN` id, writes
 //! the queued record, and wakes the factory with exactly one inbox event.
 
+mod common;
+
 use fabricate_core::config::{Config, ConfigError};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{
-    init_config, probe_onboarding, propose_checks, propose_onboarding, run_started, schedule_qa,
-    submit, QaConfigMode, QaMode, QaRecord, QaRequest, QaResultFormat, QaState,
+    format_atom_feed, format_cloudevents_feed, format_email_summary, init_config, probe_onboarding,
+    propose_checks, propose_onboarding, run_started, schedule_qa, submit, QaConfigMode, QaMode,
+    QaRecord, QaRequest, QaResultFormat, QaState,
 };
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
@@ -1506,6 +1509,1048 @@ fn passing_commit_stores_pass_verdict_and_removes_the_scratch_worktree() {
         "the scratch worktree was not removed: {}",
         wt.display()
     );
+}
+
+/// L16a pluggable reporting (specs/qa-reporters.md, GH-127): a
+/// `[[qa.reporters]]` entry with `kind = "github_pr"` keeps exactly one
+/// pull-request comment per PR — found by the
+/// `<!-- fabricate-qa-report -->` marker and updated in place — and writes
+/// a commit status for each checked commit. Two `mode=land` `ci` runs on
+/// the same branch (the second after one more commit) create the marker
+/// comment once, on the first run, and patch it in place on the second,
+/// and set one `success` status with context `fabricate/qa` per checked
+/// commit. A reporter never changes the verdict: both records end
+/// `passed`/`pass`, and the inbox still carries exactly one `qa.finished`
+/// plus one `land.passed` per run, with unchanged payloads.
+#[test]
+fn github_pr_reporter_updates_one_comment_in_place_and_sets_commit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A real git checkout holding a tiny project whose check passes.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "first"]);
+    git_run(&checkout, &["branch", "pr-branch"]);
+    let sha1 = git_run(&checkout, &["rev-parse", "pr-branch"]);
+
+    // A fake `gh` that appends each call's argv to `gh.log` and answers the
+    // PR list, the comment list/create, the comment edit and the commit
+    // status write the `github_pr` reporter uses.
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let gh = common::script(
+        &bin,
+        "gh",
+        r#"
+here=$(dirname "$0")
+echo "$*" >> "$here/gh.log"
+[ "$#" -eq 0 ] && exit 0
+case "$1" in
+pr)
+  echo '[{"number":123,"url":"https://github.com/o/n/pull/123"}]'
+  ;;
+issue)
+  touch "$here/comment-created"
+  echo "https://github.com/o/n/pull/123#issuecomment-456"
+  ;;
+api)
+  for a in "$@"; do
+    case "$a" in
+      repos/o/n/issues/123/comments)
+        if [ -f "$here/comment-created" ]; then
+          echo '[{"id":456,"body":"<!-- fabricate-qa-report --> stale"}]'
+        else
+          echo '[]'
+        fi
+        ;;
+      repos/o/n/issues/comments/456)
+        touch "$here/comment-patched"
+        ;;
+      repos/o/n/statuses/*)
+        touch "$here/status-set"
+        ;;
+    esac
+  done
+  ;;
+esac
+exit 0
+"#,
+    );
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-reporters"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[tools]
+gh = "{gh}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+
+[[qa.reporters]]
+kind = "github_pr"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+        gh = gh.display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // Run 1: a `mode=land` `ci` run for the branch, settled.
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("pr-branch".to_owned()),
+        patch: None,
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-reporters".to_owned(),
+    };
+    let request_id1 = submit(&state_root, &request).unwrap();
+    settle(&cfg, &disp);
+
+    // Run 2: one more commit on the branch, then another `ci` run.
+    git_run(&checkout, &["checkout", "-q", "pr-branch"]);
+    std::fs::write(
+        checkout.join("run_test.sh"),
+        "#!/bin/sh\necho ok2\nexit 0\n",
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "second"]);
+    let sha2 = git_run(&checkout, &["rev-parse", "pr-branch"]);
+
+    let request_id2 = submit(&state_root, &request).unwrap();
+    settle(&cfg, &disp);
+
+    // A reporter never changes the verdict: both records end `passed`/`pass`
+    // with their checked commit.
+    for (id, sha) in [
+        (request_id1.as_str(), sha1.as_str()),
+        (request_id2.as_str(), sha2.as_str()),
+    ] {
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("passed"),
+            "record {id} is not `passed`: {record:?}"
+        );
+        assert_eq!(
+            record["verdict"],
+            json!("pass"),
+            "record {id} is not `pass`: {record:?}"
+        );
+        assert_eq!(
+            record["commit"],
+            json!(sha),
+            "record {id} has the wrong commit: {record:?}"
+        );
+    }
+
+    // The inbox still carries exactly one `qa.finished` and one
+    // `land.passed` per run, with the unchanged payloads.
+    let finished = find_inbox_events(&state_root, "qa.finished");
+    assert_eq!(
+        finished.len(),
+        2,
+        "expected two `qa.finished` events, got {finished:?}"
+    );
+    let land_passed = find_inbox_events(&state_root, "land.passed");
+    assert_eq!(
+        land_passed.len(),
+        2,
+        "expected two `land.passed` events, got {land_passed:?}"
+    );
+    for (id, sha) in [
+        (request_id1.as_str(), sha1.as_str()),
+        (request_id2.as_str(), sha2.as_str()),
+    ] {
+        let ev = finished
+            .iter()
+            .find(|e| e["payload"]["request_id"] == json!(id))
+            .unwrap_or_else(|| panic!("no `qa.finished` for {id}: {finished:?}"));
+        assert_eq!(ev["payload"]["verdict"], json!("pass"));
+        assert_eq!(ev["payload"]["commit"], json!(sha));
+        assert_eq!(ev["payload"]["mode"], json!("land"));
+        assert!(
+            ev["payload"].get("excerpt").is_none(),
+            "a pass carries no `qa.finished` excerpt: {ev:?}"
+        );
+        let land = land_passed
+            .iter()
+            .find(|e| e["payload"]["request_id"] == json!(id))
+            .unwrap_or_else(|| panic!("no `land.passed` for {id}: {land_passed:?}"));
+        assert_eq!(land["payload"]["commit"], json!(sha));
+        assert_eq!(land["payload"]["ref"], json!("pr-branch"));
+    }
+
+    // The `gh` log: across both runs, exactly one comment create, exactly
+    // one in-place patch of that comment, and one status per checked commit.
+    let log = std::fs::read_to_string(bin.join("gh.log")).unwrap_or_default();
+
+    // Exactly one `issue comment 123` (create) across both runs; its body
+    // carries the marker, the verdict and sha1.
+    let creates: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("issue comment 123"))
+        .collect();
+    assert_eq!(
+        creates.len(),
+        1,
+        "expected exactly one `issue comment 123` across both runs, got {creates:?}:\n{log}"
+    );
+    let created = &log[log.find("issue comment 123").unwrap()..];
+    assert!(
+        created.contains("<!-- fabricate-qa-report -->"),
+        "the created comment body lacks the marker:\n{created}"
+    );
+    assert!(
+        created.contains("pass"),
+        "the created comment body lacks the verdict:\n{created}"
+    );
+    assert!(
+        created.contains(sha1.as_str()),
+        "the created comment body lacks sha1:\n{created}"
+    );
+
+    // Run 2 updated the one comment in place: exactly one `api` PATCH of
+    // comment 456, and no second create.
+    let patches: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("PATCH") && l.contains("repos/o/n/issues/comments/456"))
+        .collect();
+    assert_eq!(
+        patches.len(),
+        1,
+        "expected exactly one PATCH of comment 456, got {patches:?}:\n{log}"
+    );
+
+    // One commit status per checked commit, each `success` with context
+    // `fabricate/qa`.
+    for sha in [sha1.as_str(), sha2.as_str()] {
+        let path = format!("repos/o/n/statuses/{sha}");
+        let statuses: Vec<&str> = log
+            .lines()
+            .filter(|l| {
+                l.contains("POST")
+                    && l.contains(path.as_str())
+                    && l.contains("state=success")
+                    && l.contains("context=fabricate/qa")
+            })
+            .collect();
+        assert_eq!(
+            statuses.len(),
+            1,
+            "expected exactly one status POST for {sha}, got {statuses:?}:\n{log}"
+        );
+    }
+}
+
+/// L16a pluggable reporting (specs/qa-reporters.md, GH-127): the
+/// `[[qa.reporters]]` entry with `kind = "email"` sends a plain-text
+/// summary of the finished record to `FABRICATE_QA_EMAIL_TO` via
+/// localhost sendmail. The summary carries the request's identity, its
+/// verdict and — on a fail — the scrubbed excerpt, and never the
+/// request's patch or a secret's value. A reporter failure never changes
+/// the verdict: with `FABRICATE_QA_EMAIL_TO` unset the run still ends
+/// `failed`/`fail`.
+#[test]
+fn email_reporter_formats_scrubbed_summary_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secret = "s3cr3t-email-value";
+    std::fs::write(root.join("secret.txt"), format!("{secret}\n")).unwrap();
+
+    // A finished failing record whose excerpt carries the secret and
+    // whose request carries a patch.
+    let rec = QaRecord {
+        request_id: "qa-000123".to_owned(),
+        state: QaState::Failed,
+        request: QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("email-branch".to_owned()),
+            patch: Some("MARKER-EMAIL-PATCH-TEXT".to_owned()),
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-reporters".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("fail".to_owned()),
+        commit: Some("e15m0c0mm17".to_owned()),
+        checks: None,
+        excerpt: Some(format!("boom: token={secret}")),
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+
+    // The summary carries the identity, the verdict and the scrubbed
+    // excerpt, and never the patch or the raw secret.
+    let fmt_cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-reporters"
+state_root = "{root}/state"
+
+[secrets.report_secret]
+file = "{sec}"
+"#,
+        root = root.display(),
+        sec = root.join("secret.txt").display(),
+    ))
+    .unwrap();
+    let summary = format_email_summary(&fmt_cfg, &rec);
+    assert!(
+        summary.contains("qa-000123"),
+        "the summary lacks the request id: {summary}"
+    );
+    assert!(
+        summary.contains("fail"),
+        "the summary lacks the verdict: {summary}"
+    );
+    assert!(
+        summary.contains("e15m0c0mm17"),
+        "the summary lacks the commit: {summary}"
+    );
+    assert!(
+        summary.contains("[redacted]"),
+        "the summary does not carry `[redacted]`: {summary}"
+    );
+    assert!(
+        !summary.contains(secret),
+        "the summary carries the raw secret: {summary}"
+    );
+    assert!(
+        !summary.contains("MARKER-EMAIL-PATCH-TEXT"),
+        "the summary carries the patch: {summary}"
+    );
+
+    // Delivery: a `mode=land` `ci` run whose check fails printing the
+    // secret, with a fake sendmail on PATH that appends its stdin to
+    // `mail.txt`.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        checkout.join("run_test.sh"),
+        format!("#!/bin/sh\necho 'token={secret}'\nexit 1\n"),
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "leaky test"]);
+    git_run(&checkout, &["branch", "email-branch"]);
+
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let _sendmail = common::script(
+        &bin,
+        "sendmail",
+        r#"
+here=$(dirname "$0")
+[ "$#" -eq 0 ] && exit 0
+cat >> "$here/mail.txt"
+"#,
+    );
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-reporters"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[secrets.report_secret]
+file = "{sec}"
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+
+[[qa.reporters]]
+kind = "email"
+"#,
+        root = root.display(),
+        co = checkout.display(),
+        sec = root.join("secret.txt").display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    // The request carries a valid diff patch; the summary must never
+    // carry it.
+    let patch = "diff --git a/patched.txt b/patched.txt\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+MARKER-EMAIL-PATCH-DELIVERY\n";
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("email-branch".to_owned()),
+        patch: Some(patch.to_owned()),
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-reporters".to_owned(),
+    };
+
+    // The fake sendmail is first on PATH, and the recipient is set.
+    let old_path = std::env::var_os("PATH");
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.display(),
+            old_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    );
+    std::env::set_var("FABRICATE_QA_EMAIL_TO", "qa@example.test");
+
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    std::env::remove_var("FABRICATE_QA_EMAIL_TO");
+    std::env::set_var("PATH", old_path.unwrap_or_default());
+
+    // The run ends failed/fail, and the mail carries the identity, the
+    // verdict and the scrubbed excerpt, and never the patch or the raw
+    // secret.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the record is not `failed`: {record:?}"
+    );
+    assert_eq!(
+        record["verdict"],
+        json!("fail"),
+        "the record is not `fail`: {record:?}"
+    );
+    let mail = std::fs::read_to_string(bin.join("mail.txt")).unwrap_or_default();
+    assert!(
+        mail.contains(request_id.as_str()),
+        "the mail does not carry the request id:\n{mail}"
+    );
+    assert!(
+        mail.contains("fail"),
+        "the mail does not carry the verdict:\n{mail}"
+    );
+    assert!(
+        mail.contains("[redacted]"),
+        "the mail does not carry `[redacted]`:\n{mail}"
+    );
+    assert!(
+        !mail.contains(secret),
+        "the mail carries the raw secret:\n{mail}"
+    );
+    assert!(
+        !mail.contains("MARKER-EMAIL-PATCH-DELIVERY"),
+        "the mail carries the patch:\n{mail}"
+    );
+
+    // A reporter failure never changes the verdict: with
+    // `FABRICATE_QA_EMAIL_TO` unset the run still ends `failed`/`fail`.
+    let request_id2 = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id2}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the record is not `failed`: {record:?}"
+    );
+    assert_eq!(
+        record["verdict"],
+        json!("fail"),
+        "the record is not `fail`: {record:?}"
+    );
+}
+
+/// L16a pluggable reporting (specs/qa-reporters.md, GH-127): the
+/// `[[qa.reporters]]` entry with `kind = "webhook"` POSTs a CloudEvents
+/// 1.0 JSON payload of the finished run to the URL in the env var named
+/// by the reporter's `url_env`. A reporter fires only when its `on` list
+/// is empty or names an emitted event: for a failing `mode=land` run, a
+/// reporter with no `on` and one with `on = ["land.failed"]` fire, and
+/// one with `on = ["land.passed"]` does not. The payload carries the
+/// run's identity, verdict, commit, mode and scrubbed excerpt, and never
+/// the request's patch or a secret's value.
+#[test]
+fn webhook_reporter_posts_cloudevents_payload_and_respects_on_filter() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secret = "s3cr3t-webhook-value";
+    std::fs::write(root.join("secret.txt"), format!("{secret}\n")).unwrap();
+
+    // A real git checkout whose check fails printing the secret.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        checkout.join("run_test.sh"),
+        format!("#!/bin/sh\necho 'token={secret}'\nexit 1\n"),
+    )
+    .unwrap();
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "leaky test"]);
+    git_run(&checkout, &["branch", "webhook-branch"]);
+
+    // A local server that accepts exactly two connections and records
+    // each request's path and body.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let server = {
+        let received = received.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (path, body) = read_webhook_request(&mut stream);
+                received.lock().unwrap().push((path, body));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        })
+    };
+
+    let state_root = root.join("state");
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-reporters"
+state_root = "{root}/state"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+
+[secrets.webhook_secret]
+file = "{sec}"
+
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+
+[[qa.reporters]]
+kind = "webhook"
+url_env = "FABRICATE_TEST_QA_WEBHOOK_A"
+
+[[qa.reporters]]
+kind = "webhook"
+url_env = "FABRICATE_TEST_QA_WEBHOOK_B"
+on = ["land.passed"]
+
+[[qa.reporters]]
+kind = "webhook"
+url_env = "FABRICATE_TEST_QA_WEBHOOK_C"
+on = ["land.failed"]
+"#,
+        root = root.display(),
+        co = checkout.display(),
+        sec = root.join("secret.txt").display(),
+    ))
+    .unwrap();
+    let disp = Dispatcher::open(&cfg).unwrap();
+
+    std::env::set_var(
+        "FABRICATE_TEST_QA_WEBHOOK_A",
+        format!("http://{addr}/hook-a"),
+    );
+    std::env::set_var(
+        "FABRICATE_TEST_QA_WEBHOOK_B",
+        format!("http://{addr}/hook-b"),
+    );
+    std::env::set_var(
+        "FABRICATE_TEST_QA_WEBHOOK_C",
+        format!("http://{addr}/hook-c"),
+    );
+
+    // One failing `mode=land` `ci` run, carrying a valid diff patch the
+    // payload must never carry.
+    let patch = "diff --git a/patched.txt b/patched.txt\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+MARKER-WEBHOOK-PATCH-TEXT\n";
+    let request = QaRequest {
+        mode: QaMode::Land,
+        r#ref: Some("webhook-branch".to_owned()),
+        patch: Some(patch.to_owned()),
+        jobs: vec!["ci".to_owned()],
+        targets: vec![],
+        project: "qa-reporters".to_owned(),
+    };
+    let request_id = submit(&state_root, &request).unwrap();
+    let _reports = settle(&cfg, &disp);
+
+    std::env::remove_var("FABRICATE_TEST_QA_WEBHOOK_A");
+    std::env::remove_var("FABRICATE_TEST_QA_WEBHOOK_B");
+    std::env::remove_var("FABRICATE_TEST_QA_WEBHOOK_C");
+
+    // The run ends failed/fail.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{request_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("failed"),
+        "the record is not `failed`: {record:?}"
+    );
+    assert_eq!(
+        record["verdict"],
+        json!("fail"),
+        "the record is not `fail`: {record:?}"
+    );
+
+    // Both firing reporters were answered, so the server has finished.
+    server.join().unwrap();
+
+    // Exactly the two reporters that fire on a failing `mode=land` run:
+    // the one with no `on` and the one with `on = ["land.failed"]`.
+    let received = received.lock().unwrap().clone();
+    let paths: Vec<&str> = received.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["/hook-a", "/hook-c"],
+        "expected exactly /hook-a and /hook-c, got {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"/hook-b"),
+        "the `land.passed`-only reporter must not fire on a fail: {paths:?}"
+    );
+
+    // Each payload is a CloudEvents 1.0 event carrying the run's
+    // identity, verdict, commit, mode and scrubbed excerpt, and never the
+    // patch or the raw secret.
+    for (_, body) in &received {
+        let v: serde_json::Value =
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON: {e}: {body}"));
+        assert_eq!(v["specversion"], json!("1.0"), "payload: {v:?}");
+        assert_eq!(v["id"], json!(request_id), "payload: {v:?}");
+        assert_eq!(v["type"], json!("qa.finished"), "payload: {v:?}");
+        let time = v["time"].as_str().unwrap_or_default();
+        assert!(
+            is_iso8601(time),
+            "the `time` is not `YYYY-MM-DDTHH:MM:SS.mmmZ`: {time:?}"
+        );
+        assert_eq!(
+            v["datacontenttype"],
+            json!("application/json"),
+            "payload: {v:?}"
+        );
+        assert_eq!(v["data"]["request_id"], json!(request_id), "payload: {v:?}");
+        assert_eq!(v["data"]["verdict"], json!("fail"), "payload: {v:?}");
+        assert!(
+            v["data"]["commit"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "the `data.commit` is empty: {v:?}"
+        );
+        assert_eq!(v["data"]["mode"], json!("land"), "payload: {v:?}");
+        let excerpt = v["data"]["excerpt"].as_str().unwrap_or_default();
+        assert!(
+            excerpt.contains("[redacted]"),
+            "the excerpt does not carry `[redacted]`: {excerpt:?}"
+        );
+        assert!(
+            !excerpt.contains(secret),
+            "the excerpt carries the raw secret: {excerpt:?}"
+        );
+        assert!(
+            !body.contains("MARKER-WEBHOOK-PATCH-TEXT"),
+            "the payload carries the patch: {body}"
+        );
+        assert!(
+            !body.contains(secret),
+            "the payload carries the raw secret: {body}"
+        );
+    }
+}
+
+/// L16a pluggable reporting (specs/qa-reporters.md, GH-127):
+/// `qa::format_atom_feed` and `qa::format_cloudevents_feed` build a
+/// scrubbed Atom XML feed and a CloudEvents JSON feed from the finished
+/// records: one entry per record with a verdict, in input order, carrying
+/// the verdicts and scrubbed excerpts only — never the request's patch,
+/// never a secret's value. A record without a verdict is omitted.
+#[test]
+fn atom_and_cloudevents_feed_builders_emit_scrubbed_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let secret = "s3cr3t-feed-value";
+    std::fs::write(root.join("secret.txt"), format!("{secret}\n")).unwrap();
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-reporters"
+state_root = "{root}/state"
+
+[secrets.feed_secret]
+file = "{sec}"
+"#,
+        root = root.display(),
+        sec = root.join("secret.txt").display(),
+    ))
+    .unwrap();
+
+    // A finished pass, a finished fail whose excerpt carries the secret
+    // and whose request carries a patch, and a queued record with no
+    // verdict.
+    let rec_pass = QaRecord {
+        request_id: "qa-000001".to_owned(),
+        state: QaState::Passed,
+        request: QaRequest {
+            mode: QaMode::Land,
+            r#ref: Some("feed-pass".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-reporters".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("pass".to_owned()),
+        commit: Some("aaa111".to_owned()),
+        checks: None,
+        excerpt: None,
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    let rec_fail = QaRecord {
+        request_id: "qa-000002".to_owned(),
+        state: QaState::Failed,
+        request: QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("feed-fail".to_owned()),
+            patch: Some("MARKER-PATCH-TEXT".to_owned()),
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-reporters".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: Some("fail".to_owned()),
+        commit: Some("bbb222".to_owned()),
+        checks: None,
+        excerpt: Some(format!("boom: token={secret} & more")),
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    let rec_queued = QaRecord {
+        request_id: "qa-000003".to_owned(),
+        state: QaState::Queued,
+        request: QaRequest {
+            mode: QaMode::Check,
+            r#ref: Some("feed-queued".to_owned()),
+            patch: None,
+            jobs: vec!["ci".to_owned()],
+            targets: vec![],
+            project: "qa-reporters".to_owned(),
+        },
+        slot: None,
+        shared_with: None,
+        verdict: None,
+        commit: None,
+        checks: None,
+        excerpt: None,
+        failures: None,
+        impact: None,
+        deps: None,
+        fuzz: None,
+        repro_tests: None,
+        testgen: None,
+        eval: None,
+        browser: None,
+    };
+    let records = vec![rec_pass, rec_fail, rec_queued];
+    let now_ms = 1_700_000_000_000;
+
+    // The Atom feed: one entry per finished record, in input order,
+    // scrubbed, with the `&` in the fail excerpt escaped.
+    let atom = format_atom_feed(&cfg, &records, now_ms);
+    assert!(
+        atom.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\">"),
+        "the feed lacks the Atom root:\n{atom}"
+    );
+    assert_eq!(
+        atom.matches("<entry>").count(),
+        2,
+        "expected two entries:\n{atom}"
+    );
+    assert!(
+        atom.contains("qa-000001"),
+        "the feed lacks the pass record:\n{atom}"
+    );
+    assert!(
+        atom.contains("qa-000002"),
+        "the feed lacks the fail record:\n{atom}"
+    );
+    assert!(
+        !atom.contains("qa-000003"),
+        "the feed carries the verdict-less record:\n{atom}"
+    );
+    assert!(
+        atom.contains("qa-000001: pass"),
+        "the feed lacks the pass title:\n{atom}"
+    );
+    assert!(
+        atom.contains("qa-000002: fail"),
+        "the feed lacks the fail title:\n{atom}"
+    );
+    assert!(
+        atom.contains("[redacted]"),
+        "the feed does not carry `[redacted]`:\n{atom}"
+    );
+    assert!(
+        atom.contains("&amp;"),
+        "the feed does not escape `&`:\n{atom}"
+    );
+    assert!(
+        !atom.contains(secret),
+        "the feed carries the raw secret:\n{atom}"
+    );
+    assert!(
+        !atom.contains("MARKER-PATCH-TEXT"),
+        "the feed carries the patch:\n{atom}"
+    );
+
+    // The CloudEvents feed: a JSON array with one event per finished
+    // record, in input order, scrubbed.
+    let feed = format_cloudevents_feed(&cfg, &records, now_ms);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(&feed).unwrap_or_else(|e| panic!("not a JSON array: {e}: {feed}"));
+    assert_eq!(events.len(), 2, "expected two events: {feed}");
+    for ev in &events {
+        assert_eq!(ev["specversion"], json!("1.0"), "event: {ev:?}");
+        assert_eq!(ev["type"], json!("qa.finished"), "event: {ev:?}");
+        assert!(
+            ev["id"]
+                .as_str()
+                .map(|s| s.starts_with("qa-"))
+                .unwrap_or(false),
+            "the `id` is not a request id: {ev:?}"
+        );
+        assert!(
+            ev["data"]["verdict"].as_str().is_some(),
+            "the `data.verdict` is missing: {ev:?}"
+        );
+        assert!(
+            ev["data"]["commit"].as_str().is_some(),
+            "the `data.commit` is missing: {ev:?}"
+        );
+        assert!(
+            ev["data"]["mode"].as_str().is_some(),
+            "the `data.mode` is missing: {ev:?}"
+        );
+    }
+    let fail_ev = events
+        .iter()
+        .find(|e| e["id"] == json!("qa-000002"))
+        .unwrap_or_else(|| panic!("no event for qa-000002: {feed}"));
+    assert_eq!(
+        fail_ev["data"]["verdict"],
+        json!("fail"),
+        "event: {fail_ev:?}"
+    );
+    assert_eq!(
+        fail_ev["data"]["mode"],
+        json!("check"),
+        "event: {fail_ev:?}"
+    );
+    let excerpt = fail_ev["data"]["excerpt"].as_str().unwrap_or_default();
+    assert!(
+        excerpt.contains("[redacted]"),
+        "the excerpt does not carry `[redacted]`: {excerpt:?}"
+    );
+    assert!(
+        !feed.contains(secret),
+        "the feed carries the raw secret:\n{feed}"
+    );
+    assert!(
+        !feed.contains("MARKER-PATCH-TEXT"),
+        "the feed carries the patch:\n{feed}"
+    );
+}
+
+/// Read one HTTP request (request line, headers, body) from `stream`;
+/// return (path, body).
+fn read_webhook_request(stream: &mut std::net::TcpStream) -> (String, String) {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        let n = stream.read(&mut tmp).unwrap();
+        assert!(n > 0, "the client closed the connection");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut body = buf[head_end..].to_vec();
+    let content_length = head
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    let path = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_owned();
+    (path, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// `t` is a `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamp.
+fn is_iso8601(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() != 24 {
+        return false;
+    }
+    let is_digit =
+        |i: usize| matches!(i, 0..=3 | 5..=6 | 8..=9 | 11..=12 | 14..=15 | 17..=18 | 20..=22);
+    b.iter().enumerate().all(|(i, c)| {
+        if is_digit(i) {
+            c.is_ascii_digit()
+        } else {
+            true
+        }
+    }) && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[23] == b'Z'
 }
 
 /// L14 baseline and flake tracker (specs/qa-baseline-flake.md, GH-123):
