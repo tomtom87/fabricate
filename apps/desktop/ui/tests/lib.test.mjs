@@ -52,6 +52,10 @@ import {
   remoteEnvVarNameErrors,
   remoteTestErrorHint,
   networkProbeModel,
+  parseSseFrames,
+  reduceSseEvent,
+  reconnectState,
+  streamTarget,
 } from "../lib.js";
 
 const fixture = (name) =>
@@ -2004,4 +2008,211 @@ test("mergeTrainModel: an empty queue with a null deploy gives the empty-queue a
 test("mergeTrainModel: null and undefined input give the empty model without throwing", () => {
   assert.deepEqual(mergeTrainModel(null), EMPTY_MERGE_TRAIN);
   assert.deepEqual(mergeTrainModel(undefined), EMPTY_MERGE_TRAIN);
+});
+
+// ---- SSE live updates (sse-desktop-live-updates, GH-139) ----
+
+// One parsed SSE frame, shaped as parseSseFrames returns it.
+const sseFrame = (id, kind, data) => ({ id, event: kind, data });
+// A scrubbed data payload as the 1A SSE endpoint emits it.
+const sseData = (over = {}) => ({
+  project: "alpha",
+  kind: "ticket.updated",
+  ticket: "GH-1",
+  ts_ms: 1000,
+  summary: "{}",
+  ...over,
+});
+
+test("parseSseFrames: a complete frame with id, event and JSON data parses to its fields", () => {
+  const buffer = [
+    ": keep-alive comment lines are ignored",
+    "id: 00000000-0000-4000-8000-000000000042",
+    "event: qa.finished",
+    'data: {"project":"alpha","kind":"qa.finished","ticket":"GH-139","ts_ms":1234,"summary":"{}","request_id":"qa-000001"}',
+    "",
+  ].join("\n") + "\n";
+  const { frames, rest } = parseSseFrames(buffer);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].id, "00000000-0000-4000-8000-000000000042");
+  assert.equal(frames[0].event, "qa.finished");
+  assert.deepEqual(frames[0].data, {
+    project: "alpha",
+    kind: "qa.finished",
+    ticket: "GH-139",
+    ts_ms: 1234,
+    summary: "{}",
+    request_id: "qa-000001",
+  });
+  assert.equal(rest, "");
+});
+
+test("parseSseFrames: an incomplete trailing frame stays in rest for the next chunk", () => {
+  const buffer = 'id: 1\nevent: a\ndata: {"x":1}\n\nid: 2\nevent: b\ndata: {"y":2}\n';
+  const first = parseSseFrames(buffer);
+  assert.equal(first.frames.length, 1);
+  assert.equal(first.frames[0].id, "1");
+  assert.equal(first.frames[0].event, "a");
+  assert.deepEqual(first.frames[0].data, { x: 1 });
+  // The trailing incomplete frame is kept verbatim for the next chunk.
+  assert.equal(first.rest, 'id: 2\nevent: b\ndata: {"y":2}\n');
+  // The next chunk completes frame 2 with its terminating blank line.
+  const second = parseSseFrames(first.rest + "\n");
+  assert.equal(second.frames.length, 1);
+  assert.equal(second.frames[0].id, "2");
+  assert.equal(second.frames[0].event, "b");
+  assert.deepEqual(second.frames[0].data, { y: 2 });
+  assert.equal(second.rest, "");
+});
+
+test("parseSseFrames: several frames in one buffer and chunked splits across calls", () => {
+  const buffer = [
+    "id: 1",
+    "event: a",
+    'data: {"x":1}',
+    "",
+    "id: 2",
+    "event: b",
+    "data: line one",
+    "data: line two",
+    "",
+    "id: 3",
+    "event: c",
+    "data: not-json",
+    "",
+  ].join("\n") + "\n";
+  const { frames, rest } = parseSseFrames(buffer);
+  assert.equal(frames.length, 3);
+  assert.deepEqual(frames.map((f) => f.id), ["1", "2", "3"]);
+  assert.deepEqual(frames[0].data, { x: 1 });
+  // Multi-line data: the data: fields are joined with a newline.
+  assert.equal(frames[1].data, "line one\nline two");
+  // Data that is not JSON stays the raw string.
+  assert.equal(frames[2].data, "not-json");
+  assert.equal(rest, "");
+
+  // The same buffer delivered in awkward chunks yields the same frames.
+  let pending = "";
+  const collected = [];
+  for (const chunk of [buffer.slice(0, 9), buffer.slice(9, 33), buffer.slice(33)]) {
+    pending += chunk;
+    const r = parseSseFrames(pending);
+    collected.push(...r.frames);
+    pending = r.rest;
+  }
+  assert.deepEqual(collected.map((f) => f.id), ["1", "2", "3"]);
+  assert.equal(collected[1].data, "line one\nline two");
+  assert.equal(pending, "");
+});
+
+test("reduceSseEvent: records the latest event and keeps the recent list bounded to the last 50", () => {
+  let state = { latest: null, recent: [] };
+  for (let i = 1; i <= 55; i++) {
+    state = reduceSseEvent(
+      state,
+      sseFrame(String(i), "ticket.updated", sseData({ ticket: `GH-${i}`, ts_ms: i })),
+    );
+  }
+  assert.equal(state.latest.id, "55");
+  assert.equal(state.latest.kind, "ticket.updated");
+  assert.equal(state.latest.project, "alpha");
+  assert.equal(state.latest.ticket, "GH-55");
+  assert.equal(state.latest.ts_ms, 55);
+  assert.equal(state.recent.length, 50);
+  assert.equal(state.recent[0].id, "6");
+  assert.equal(state.recent[49].id, "55");
+});
+
+test("reduceSseEvent: a duplicate id is ignored", () => {
+  let state = { latest: null, recent: [] };
+  state = reduceSseEvent(state, sseFrame("1", "a", sseData({ kind: "a", ts_ms: 1 })));
+  state = reduceSseEvent(state, sseFrame("2", "b", sseData({ kind: "b", ts_ms: 2 })));
+  const before = state;
+  // Replaying the id that is already the latest is ignored.
+  const afterLatest = reduceSseEvent(
+    before,
+    sseFrame("2", "b", sseData({ kind: "b", ts_ms: 2 })),
+  );
+  assert.deepEqual(afterLatest, before);
+  // Replaying an id that is only in the recent list is ignored too.
+  const afterRecent = reduceSseEvent(
+    before,
+    sseFrame("1", "a", sseData({ kind: "a", ts_ms: 1 })),
+  );
+  assert.deepEqual(afterRecent, before);
+  assert.equal(afterRecent.recent.length, 2);
+});
+
+test("reduceSseEvent: the input state is not mutated", () => {
+  const event1 = {
+    id: "1",
+    kind: "a",
+    project: "alpha",
+    ticket: "GH-1",
+    request_id: null,
+    ts_ms: 1,
+    summary: "{}",
+  };
+  const state = { latest: event1, recent: [event1] };
+  const snapshot = JSON.parse(JSON.stringify(state));
+  const next = reduceSseEvent(
+    state,
+    sseFrame("2", "b", sseData({ kind: "b", ticket: "GH-2", ts_ms: 2 })),
+  );
+  // The input state is untouched.
+  assert.deepEqual(state, snapshot);
+  assert.equal(state.latest.id, "1");
+  assert.equal(state.recent.length, 1);
+  // A new state is returned carrying the new latest event.
+  assert.notEqual(next, state);
+  assert.equal(next.latest.id, "2");
+  assert.equal(next.recent.length, 2);
+});
+
+test("reconnectState: the backoff grows exponentially up to the cap and resets after a successful connection", () => {
+  let s = reconnectState(null, "error");
+  const base = s.delayMs;
+  assert.ok(base > 0, "the base delay is positive");
+  // Each failure doubles the delay.
+  s = reconnectState(s, "error");
+  assert.equal(s.delayMs, base * 2);
+  s = reconnectState(s, "error");
+  assert.equal(s.delayMs, base * 4);
+  // It keeps growing until it reaches the cap, where it stays pinned.
+  for (let i = 0; i < 30; i++) s = reconnectState(s, "error");
+  const capped = s.delayMs;
+  s = reconnectState(s, "error");
+  assert.equal(s.delayMs, capped, "the delay stays pinned at the cap");
+  // A successful connection resets to the base.
+  s = reconnectState(s, "connected");
+  assert.equal(s.delayMs, base);
+  // The next failure after the reset starts at the base again.
+  s = reconnectState(s, "error");
+  assert.equal(s.delayMs, base);
+});
+
+test("streamTarget: a named remote with an active project streams that project, and the local host with no selected project streams *", () => {
+  const remotes = [{ name: "prod" }, { name: "staging" }];
+  // A named remote with an active project streams that project.
+  assert.deepEqual(streamTarget("prod", remotes, "alpha"), {
+    remote: "prod",
+    project: "alpha",
+  });
+  // The local host (null) with no selected project streams *.
+  assert.deepEqual(streamTarget(null, remotes, null), { remote: "", project: "*" });
+  // The local host (empty string) with no selected project streams *.
+  assert.deepEqual(streamTarget("", remotes, ""), { remote: "", project: "*" });
+  // A named remote that is not in the remotes list falls back to the local host.
+  assert.deepEqual(streamTarget("ghost", remotes, "alpha"), {
+    remote: "",
+    project: "alpha",
+  });
+});
+
+test("the sse helpers use no setInterval", () => {
+  const src = readFileSync(new URL("../lib.js", import.meta.url), "utf8");
+  for (const name of ["parseSseFrames", "reduceSseEvent", "reconnectState", "streamTarget"]) {
+    const body = functionBody(src, name);
+    assert.ok(!body.includes("setInterval"), `${name} must not use setInterval`);
+  }
 });

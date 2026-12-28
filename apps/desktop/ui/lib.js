@@ -1345,6 +1345,11 @@ export const LOCAL_ONLY_COMMANDS = new Set([
   "gui_remote_call",
   "gui_open_external_url",
   "gui_registry_path",
+  // The live SSE stream bridge: the stream is read on the Rust side for
+  // the active host, so these must never be rewritten to gui_remote_call
+  // (the remote dispatch table has no events method).
+  "gui_events_subscribe",
+  "gui_events_unsubscribe",
 ]);
 
 /**
@@ -1382,6 +1387,155 @@ export function resetProjectScopedState(state) {
     state.review = null;
   }
   return state;
+}
+
+// ---------------------------------------------------------------------------
+// SSE live updates (sse-desktop-live-updates)
+// ---------------------------------------------------------------------------
+
+/** How many recent live events reduceSseEvent keeps. */
+const SSE_RECENT_LIMIT = 50;
+
+/** The base delay of the reconnect backoff, in milliseconds. */
+export const SSE_RECONNECT_BASE_MS = 1000;
+
+/** The cap of the reconnect backoff delay, in milliseconds. */
+export const SSE_RECONNECT_CAP_MS = 60000;
+
+/** Parse one joined data payload as JSON, keeping the raw string on failure. */
+function parseSseData(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Split a text buffer of SSE data into the complete frames — the ones
+ * terminated by a blank line — and the trailing incomplete frame kept
+ * verbatim for the next chunk. `:`-prefixed comment lines are ignored,
+ * multi-line `data:` fields are joined with a newline, and `data` is
+ * parsed as JSON when possible (the raw string otherwise).
+ */
+export function parseSseFrames(buffer) {
+  const text = typeof buffer === "string" ? buffer : "";
+  const cut = text.lastIndexOf("\n\n");
+  const complete = cut === -1 ? "" : text.slice(0, cut + 2);
+  const rest = cut === -1 ? text : text.slice(cut + 2);
+  const frames = [];
+  for (const block of complete.split("\n\n")) {
+    const frame = { id: null, event: null, data: null };
+    const dataLines = [];
+    let hasField = false;
+    for (const line of block.split("\n")) {
+      if (line === "" || line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      if (colon === -1) continue;
+      const field = line.slice(0, colon);
+      let value = line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      hasField = true;
+      if (field === "id") frame.id = value;
+      else if (field === "event") frame.event = value;
+      else if (field === "data") dataLines.push(value);
+    }
+    if (!hasField) continue;
+    if (dataLines.length > 0) frame.data = parseSseData(dataLines.join("\n"));
+    frames.push(frame);
+  }
+  return { frames, rest };
+}
+
+/**
+ * Fold one parsed SSE frame into the live-update state, returning a
+ * new state — the input is never mutated. `latest` records the newest
+ * applied event (id, kind, project, ticket, request_id when present,
+ * ts_ms, summary) and `recent` keeps the last SSE_RECENT_LIMIT events.
+ * A frame whose id was already applied — already the latest or present
+ * in the recent list — is ignored and the same state returned.
+ */
+export function reduceSseEvent(state, frame) {
+  const s = state !== null && typeof state === "object" ? state : {};
+  const latest = s.latest !== null && typeof s.latest === "object" ? s.latest : null;
+  const recent = Array.isArray(s.recent) ? s.recent : [];
+  const f = frame !== null && typeof frame === "object" ? frame : {};
+  const id = f.id === null || f.id === undefined ? null : String(f.id);
+  if (id !== null) {
+    if (latest !== null && latest.id === id) return state;
+    if (recent.some((e) => e !== null && typeof e === "object" && e.id === id)) {
+      return state;
+    }
+  }
+  const data =
+    f.data !== null && typeof f.data === "object" && !Array.isArray(f.data)
+      ? f.data
+      : {};
+  const event = {
+    id,
+    kind:
+      typeof data.kind === "string" && data.kind !== ""
+        ? data.kind
+        : f.event === null || f.event === undefined
+          ? null
+          : String(f.event),
+    project: typeof data.project === "string" ? data.project : null,
+    ticket: typeof data.ticket === "string" ? data.ticket : null,
+    ts_ms: typeof data.ts_ms === "number" ? data.ts_ms : null,
+    summary: typeof data.summary === "string" ? data.summary : null,
+  };
+  if (data.request_id !== undefined && data.request_id !== null) {
+    event.request_id = data.request_id;
+  }
+  return {
+    latest: event,
+    recent: [...recent, event].slice(-SSE_RECENT_LIMIT),
+  };
+}
+
+/**
+ * The next pure backoff state after one stream outcome: on "error" the
+ * attempt grows and the delay doubles from the base up to the cap,
+ * where it stays pinned; on "connected" it resets to the base. This
+ * only computes the next state — it never schedules anything.
+ */
+export function reconnectState(prev, outcome) {
+  const attempt =
+    prev !== null &&
+    typeof prev === "object" &&
+    typeof prev.attempt === "number" &&
+    Number.isFinite(prev.attempt) &&
+    prev.attempt > 0
+      ? Math.floor(prev.attempt)
+      : 0;
+  if (outcome === "connected") {
+    return { attempt: 0, delayMs: SSE_RECONNECT_BASE_MS };
+  }
+  const next = attempt + 1;
+  const delayMs = Math.min(
+    SSE_RECONNECT_BASE_MS * 2 ** (next - 1),
+    SSE_RECONNECT_CAP_MS,
+  );
+  return { attempt: next, delayMs };
+}
+
+/**
+ * The stream parameters for the live SSE subscription: the remote name
+ * (the local host — the empty string — when activeRemote is null or
+ * empty, a named remote only when it is in the remotes list) and the
+ * project (the active project name, or "*" when none is selected).
+ */
+export function streamTarget(activeRemote, remotes, activeProject) {
+  let remote = "";
+  if (typeof activeRemote === "string" && activeRemote !== "") {
+    const list = Array.isArray(remotes) ? remotes : [];
+    if (list.some((r) => r !== null && typeof r === "object" && r.name === activeRemote)) {
+      remote = activeRemote;
+    }
+  }
+  const project =
+    typeof activeProject === "string" && activeProject !== "" ? activeProject : "*";
+  return { remote, project };
 }
 
 // ---------------------------------------------------------------------------
