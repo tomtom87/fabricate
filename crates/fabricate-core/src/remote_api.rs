@@ -141,8 +141,9 @@ fn authenticate<'a>(provided: &str, principals: &'a [Principal]) -> Option<&'a P
     match_idx.map(|i| &principals[i])
 }
 
-/// Whether `role` may call `method`: cumulative tiers. The stream and
-/// the two feeds are open to every role, so they take no role check.
+/// Whether `role` may call `method`: cumulative tiers. The stream, the
+/// two feeds and the two probes are open to every role, so they take no
+/// role check.
 fn role_allows(role: RemoteRole, method: &str) -> bool {
     match role {
         RemoteRole::Viewer => matches!(
@@ -229,9 +230,9 @@ fn method_resolves_project(method: &str) -> bool {
 /// explicit project when given (a call's `params.project`, the
 /// stream's `?project=`, possibly `*`), else what the request resolves
 /// to — the selected project for a call that resolves one and for the
-/// feeds, the selected project or every registered project for a
-/// stream with no `?project=`. Empty when the request resolves no
-/// project at all.
+/// feeds and the probes, the selected project or every registered
+/// project for a stream with no `?project=`. Empty when the request
+/// resolves no project at all.
 fn effective_targets(
     registry: &Path,
     is_call: bool,
@@ -370,13 +371,12 @@ fn role_str(role: RemoteRole) -> &'static str {
     }
 }
 
-/// The audit log, beside the registry: the registry's parent directory
-/// (when non-empty) joined with `remote-audit.jsonl`, else
-/// `remote-audit.jsonl`.
-fn audit_log_path(registry: &Path) -> PathBuf {
+/// One JSONL log, beside the registry: the registry's parent directory
+/// (when non-empty) joined with `file`, else `file` itself.
+fn jsonl_log_path(registry: &Path, file: &str) -> PathBuf {
     match registry.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join("remote-audit.jsonl"),
-        _ => PathBuf::from("remote-audit.jsonl"),
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(file),
+        _ => PathBuf::from(file),
     }
 }
 
@@ -387,11 +387,10 @@ fn project_config(registry: &Path, project: &str) -> Option<crate::config::Confi
     crate::config::Config::load_resolved(&p.config).ok()
 }
 
-/// Append one audit entry (scrubbed of the project's secret values) to
-/// the audit log. The entry carries only the ip, principal name, role,
-/// method, project, ts and kind, never a token. A write failure is
-/// ignored: the audit never breaks the request.
-fn audit(registry: &Path, project: Option<&str>, entry: &Value) {
+/// Append one scrubbed JSON line to the named JSONL log beside the
+/// registry. The line is scrubbed of the project's secret values. A
+/// write failure is ignored: the log never breaks the request.
+fn append_jsonl(registry: &Path, file: &str, project: Option<&str>, entry: &Value) {
     let cfg = match project {
         Some(name) => project_config(registry, name).unwrap_or_else(placeholder_feed_config),
         None => placeholder_feed_config(),
@@ -400,10 +399,44 @@ fn audit(registry: &Path, project: Option<&str>, entry: &Value) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(audit_log_path(registry))
+        .open(jsonl_log_path(registry, file))
     {
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// Append one audit entry (scrubbed of the project's secret values) to
+/// the audit log. The entry carries only the ip, principal name, role,
+/// method, project, ts and kind, never a token. A write failure is
+/// ignored: the audit never breaks the request.
+fn audit(registry: &Path, project: Option<&str>, entry: &Value) {
+    append_jsonl(registry, "remote-audit.jsonl", project, entry)
+}
+
+/// Append one telemetry line — ts, endpoint, principal, role, project,
+/// ok and the fault reason when a derivation failed — to the
+/// `remote-telemetry.jsonl` log beside the audit log (specs/health-observability.md).
+/// A write failure is ignored: telemetry never breaks the request.
+fn telemetry(
+    registry: &Path,
+    project: Option<&str>,
+    endpoint: &str,
+    principal: &Principal,
+    ok: bool,
+    fault: Option<&str>,
+) {
+    let mut entry = json!({
+        "ts": now_secs(),
+        "endpoint": endpoint,
+        "principal": principal.name,
+        "role": role_str(principal.role),
+        "project": project,
+        "ok": ok,
+    });
+    if let Some(fault) = fault {
+        entry["fault"] = json!(fault);
+    }
+    append_jsonl(registry, "remote-telemetry.jsonl", project, &entry)
 }
 
 /// Fail-closed bind check (GH-147): refuse a non-loopback bind when auth
@@ -867,6 +900,7 @@ fn handle_request(
     let is_stream = path == "/api/v1/events/stream" && req.method == "GET";
     let is_feed =
         matches!(path, "/api/v1/feed.atom" | "/api/v1/notifications") && req.method == "GET";
+    let is_probe = matches!(path, "/healthz" | "/metrics") && req.method == "GET";
     // A call: parse the body and extract the method first, so bad json
     // and a missing method are answered 400 before the role and scope
     // checks run.
@@ -926,20 +960,20 @@ fn handle_request(
         );
         return Outcome::Response(json_response(403, &json!({ "error": "forbidden" })));
     }
-    // The scope check applies to the stream, the feeds and to a call
-    // for a known method: a scoped principal is refused before the
-    // project's existence is resolved, so the body never reveals
-    // whether it exists. When the project is omitted, the effective
-    // targets are what the request resolves to — the selected project
-    // for a call that resolves one and for the feeds, the selected
-    // project (or every registered one) for the stream — and any of
-    // them outside the scope is refused.
-    let targets = if is_stream || is_feed || known_method {
+    // The scope check applies to the stream, the feeds, the probes and
+    // to a call for a known method: a scoped principal is refused
+    // before the project's existence is resolved, so the body never
+    // reveals whether it exists. When the project is omitted, the
+    // effective targets are what the request resolves to — the selected
+    // project for a call that resolves one and for the feeds and the
+    // probes, the selected project (or every registered one) for the
+    // stream — and any of them outside the scope is refused.
+    let targets = if is_stream || is_feed || is_probe || known_method {
         effective_targets(
             registry,
             is_call,
             is_stream,
-            is_feed,
+            is_feed || is_probe,
             &method,
             target_project.as_deref(),
         )
@@ -962,7 +996,7 @@ fn handle_request(
                 "role": role_str(principal.role),
                 "method": if is_stream {
                     "events/stream"
-                } else if is_feed {
+                } else if is_feed || is_probe {
                     path
                 } else {
                     method.as_str()
@@ -979,6 +1013,15 @@ fn handle_request(
             Outcome::Response(feed_response(path, registry))
         }
         "/api/v1/feed.atom" | "/api/v1/notifications" => Outcome::Response(json_response(
+            405,
+            &json!({ "error": "method not allowed" }),
+        )),
+        // The health and metrics probes (specs/health-observability.md),
+        // behind the same bearer check: GET only.
+        "/healthz" | "/metrics" if req.method == "GET" => {
+            Outcome::Response(probe_response(path, registry, principal))
+        }
+        "/healthz" | "/metrics" => Outcome::Response(json_response(
             405,
             &json!({ "error": "method not allowed" }),
         )),
@@ -1287,6 +1330,393 @@ fn feed_response(path: &str, registry: &Path) -> Response {
 fn placeholder_feed_config() -> crate::config::Config {
     crate::config::Config::from_toml_str("[factory]\nname = \"feed\"\nstate_root = \"state\"\n")
         .expect("the placeholder feed config is valid")
+}
+
+/// The selected project's name, resolved config and state root, re-read
+/// per request: `None` when the registry, the selection or the config
+/// cannot be loaded.
+fn selected_probe_source(registry: &Path) -> Option<(String, crate::config::Config, PathBuf)> {
+    let reg = crate::projects::load(registry).ok()?;
+    let name = reg.selected.clone()?;
+    let config_path = crate::projects::resolve(&reg, None).ok()?;
+    let cfg = crate::config::Config::load_resolved(&config_path).ok()?;
+    let state_root = cfg.factory.state_root.clone();
+    Some((name, cfg, state_root))
+}
+
+/// The health and metrics probes (specs/health-observability.md):
+/// `GET /healthz` answers the daemon status, the system state, the
+/// runner state and the recent error-class events as scrubbed JSON, and
+/// `GET /metrics` answers the Prometheus text exposition derived only
+/// from recorded state. Both sit behind the same bearer, role and
+/// project-scope checks as the feeds (the selected project), are open
+/// to every authenticated role, and are disabled to the uniform 404 by
+/// the selected project's `[remote] healthz_enabled` /
+/// `metrics_enabled` (absent or `true` serves). Every request appends
+/// one telemetry line; a telemetry write failure never fails the
+/// request.
+fn probe_response(path: &str, registry: &Path, principal: &Principal) -> Response {
+    let (project, cfg, state_root) = match selected_probe_source(registry) {
+        Some(source) => source,
+        None => (
+            String::new(),
+            placeholder_feed_config(),
+            registry.parent().map(Path::to_path_buf).unwrap_or_default(),
+        ),
+    };
+    let enabled = match path {
+        "/healthz" => cfg.remote.healthz_enabled.unwrap_or(true),
+        _ => cfg.remote.metrics_enabled.unwrap_or(true),
+    };
+    if !enabled {
+        telemetry(
+            registry,
+            Some(project.as_str()),
+            path,
+            principal,
+            false,
+            Some("disabled"),
+        );
+        return json_response(404, &json!({ "error": "not found" }));
+    }
+    let (body, fault) = if path == "/healthz" {
+        (healthz_value(&state_root, registry).to_string(), None)
+    } else {
+        metrics_text(&state_root, registry, &cfg)
+    };
+    let body = crate::worker::scrub_secrets(&cfg, &body);
+    telemetry(
+        registry,
+        Some(project.as_str()),
+        path,
+        principal,
+        true,
+        fault.as_deref(),
+    );
+    Response {
+        status: 200,
+        content_type: if path == "/healthz" {
+            "application/json"
+        } else {
+            "text/plain; version=0.0.4; charset=utf-8"
+        },
+        body,
+    }
+}
+
+/// The `/healthz` body: the daemon `ok` and `version`, the system state
+/// on the state root, the runner state of the selected project's QA
+/// records, and the recent error-class inbox events (capped).
+fn healthz_value(state_root: &Path, registry: &Path) -> Value {
+    let system = crate::hardware::system_state(state_root);
+    let records = crate::qa::feed_source(registry)
+        .map(|(_, records)| records)
+        .unwrap_or_default();
+    let runners: Vec<Value> = records
+        .iter()
+        .map(|rec| {
+            json!({
+                "request_id": rec.request_id,
+                "state": rec.state,
+                "mode": rec.request.mode,
+                "verdict": rec.verdict,
+            })
+        })
+        .collect();
+    let events = Inbox::attach(state_root).history().unwrap_or_default();
+    let errors: Vec<&Event> = events.iter().filter(|e| is_error_event(e)).collect();
+    const MAX_RECENT_ERRORS: usize = 20;
+    let start = errors.len().saturating_sub(MAX_RECENT_ERRORS);
+    let recent_errors: Vec<Value> = errors[start..]
+        .iter()
+        .map(|e| {
+            json!({
+                "kind": e.kind,
+                "ticket": e
+                    .payload
+                    .get("ticket")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "ts_ms": e.emitted_at_ms,
+                "summary": e.payload,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "system": system,
+        "runners": runners,
+        "recent_errors": recent_errors,
+    })
+}
+
+/// Whether the event is one of the error classes the health probe
+/// reports: the failed deploys, gates, code runs and plan rounds, and
+/// the non-ok job finishes.
+fn is_error_event(e: &Event) -> bool {
+    matches!(
+        e.kind.as_str(),
+        "deploy.failed" | "gate.failed" | "code.failed" | "plan.revise" | "plan.escalated"
+    ) || (e.kind == "job.finished" && e.payload.get("status") != Some(&json!("ok")))
+}
+
+/// The `/metrics` body: the Prometheus text exposition derived only from
+/// recorded state — the system gauges, the project coverage percent,
+/// the advisories by severity, the deploy outcomes and rollbacks, the
+/// per-lane cycle times and the grill round counts with the rejection
+/// rate. The second return is the fault reason when a derivation
+/// failed.
+fn metrics_text(
+    state_root: &Path,
+    registry: &Path,
+    cfg: &crate::config::Config,
+) -> (String, Option<String>) {
+    let mut fault = None;
+    let mut out = String::new();
+    prom_gauge(
+        &mut out,
+        "fabricate_up",
+        "Whether the fabricate daemon is up.",
+        1.0,
+    );
+
+    let system = crate::hardware::system_state(state_root);
+    prom_gauge(
+        &mut out,
+        "fabricate_system_cpu_logical_cores",
+        "The logical CPU cores.",
+        system.cpu.logical_cores as f64,
+    );
+    if let Some(cores) = system.cpu.physical_cores {
+        prom_gauge(
+            &mut out,
+            "fabricate_system_cpu_physical_cores",
+            "The physical CPU cores.",
+            cores as f64,
+        );
+    }
+    if let Some(total) = system.ram.total_mib {
+        prom_gauge(
+            &mut out,
+            "fabricate_system_ram_total_mib",
+            "The total RAM in MiB.",
+            total as f64,
+        );
+    }
+    if let Some(available) = system.ram.available_mib {
+        prom_gauge(
+            &mut out,
+            "fabricate_system_ram_available_mib",
+            "The available RAM in MiB.",
+            available as f64,
+        );
+    }
+    if let Some(total) = system.disk.total_gib {
+        prom_gauge(
+            &mut out,
+            "fabricate_system_disk_total_gib",
+            "The total disk GiB where the state root lives.",
+            total as f64,
+        );
+    }
+    if let Some(free) = system.disk.free_gib {
+        prom_gauge(
+            &mut out,
+            "fabricate_system_disk_free_gib",
+            "The free disk GiB where the state root lives.",
+            free as f64,
+        );
+    }
+
+    // The coverage percent, from the project status when it derives.
+    match crate::project_view::project_status(cfg) {
+        Ok(status) => {
+            if let Some(percent) = status["coverage"]["project"]["percent"].as_f64() {
+                prom_gauge(
+                    &mut out,
+                    "fabricate_coverage_percent",
+                    "The project coverage percent.",
+                    percent,
+                );
+            }
+        }
+        Err(e) => fault = Some(format!("coverage: {e}")),
+    }
+
+    // The recorded state: the inbox history once, the metrics and the
+    // deploy and grill counts all derive from it.
+    let inbox = Inbox::attach(state_root);
+    let events = inbox.history().unwrap_or_default();
+    let m = crate::metrics::summarize(&events, inbox.rejected_count() as u64, None);
+
+    // The advisories by severity, from the QA records' deps findings.
+    let records = crate::qa::feed_source(registry)
+        .map(|(_, records)| records)
+        .unwrap_or_default();
+    let mut severities: std::collections::BTreeMap<&'static str, u64> =
+        std::collections::BTreeMap::new();
+    for rec in &records {
+        for finding in rec.deps.as_deref().unwrap_or_default() {
+            if finding.status == "finding" {
+                let severity = finding
+                    .message
+                    .as_deref()
+                    .map(advisory_severity)
+                    .unwrap_or("unknown");
+                *severities.entry(severity).or_default() += 1;
+            }
+        }
+    }
+    if !severities.is_empty() {
+        out.push_str(
+            "# HELP fabricate_advisories_total The dependency and security advisories by severity.\n",
+        );
+        out.push_str("# TYPE fabricate_advisories_total counter\n");
+        for (severity, count) in &severities {
+            out.push_str(&format!(
+                "fabricate_advisories_total{{severity=\"{severity}\"}} {count}\n"
+            ));
+        }
+    }
+
+    // The deploy outcomes from the events, the rollbacks from the
+    // merge-train deploy records.
+    let deploy_pass = events.iter().filter(|e| e.kind == "deploy.done").count();
+    let deploy_fail = events.iter().filter(|e| e.kind == "deploy.failed").count();
+    let rollbacks = count_rollbacks(state_root);
+    out.push_str("# HELP fabricate_deploys_total The deploy outcomes.\n");
+    out.push_str("# TYPE fabricate_deploys_total counter\n");
+    out.push_str(&format!(
+        "fabricate_deploys_total{{result=\"pass\"}} {deploy_pass}\n"
+    ));
+    out.push_str(&format!(
+        "fabricate_deploys_total{{result=\"fail\"}} {deploy_fail}\n"
+    ));
+    out.push_str("# HELP fabricate_rollbacks_total The deploys that ran a rollback.\n");
+    out.push_str("# TYPE fabricate_rollbacks_total counter\n");
+    out.push_str(&format!("fabricate_rollbacks_total {rollbacks}\n"));
+
+    // The per-lane cycle times, from the claimed-to-finished durations.
+    if !m.lanes.is_empty() {
+        out.push_str(
+            "# HELP fabricate_lane_cycle_time_ms The job cycle time per lane, in milliseconds.\n",
+        );
+        out.push_str("# TYPE fabricate_lane_cycle_time_ms gauge\n");
+        for (lane, lm) in &m.lanes {
+            let d = &lm.durations;
+            let line = |stat: &str, value: f64| {
+                format!(
+                    "fabricate_lane_cycle_time_ms{{lane=\"{}\",stat=\"{stat}\"}} {value}\n",
+                    prom_label(lane)
+                )
+            };
+            out.push_str(&line("count", d.count as f64));
+            out.push_str(&line("total_ms", d.total_ms as f64));
+            if let Some(v) = d.min_ms {
+                out.push_str(&line("min_ms", v as f64));
+            }
+            if let Some(v) = d.max_ms {
+                out.push_str(&line("max_ms", v as f64));
+            }
+            if let Some(v) = d.mean_ms {
+                out.push_str(&line("mean_ms", v as f64));
+            }
+        }
+    }
+
+    // The grill rounds: the rejected ones (the revise events plus one
+    // per escalation, its final failed round) and the approved ones,
+    // with the rejection rate over the decided rounds.
+    let rejected = events
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "plan.revise" | "plan.escalated"))
+        .count();
+    let approved = events.iter().filter(|e| e.kind == "plan.approved").count();
+    out.push_str("# HELP fabricate_grill_rounds_total The grill plan rounds by outcome.\n");
+    out.push_str("# TYPE fabricate_grill_rounds_total counter\n");
+    out.push_str(&format!(
+        "fabricate_grill_rounds_total{{result=\"rejected\"}} {rejected}\n"
+    ));
+    out.push_str(&format!(
+        "fabricate_grill_rounds_total{{result=\"approved\"}} {approved}\n"
+    ));
+    let decided = rejected + approved;
+    let rate = if decided > 0 {
+        rejected as f64 / decided as f64
+    } else {
+        0.0
+    };
+    out.push_str(
+        "# HELP fabricate_grill_rejection_rate The rejected grill rounds over the decided rounds.\n",
+    );
+    out.push_str("# TYPE fabricate_grill_rejection_rate gauge\n");
+    out.push_str(&format!("fabricate_grill_rejection_rate {rate}\n"));
+    (out, fault)
+}
+
+/// The rollbacks counted from the merge-train deploy records: one per
+/// `targets` entry with a non-null `rollback_exit`. A missing,
+/// unreadable or malformed record counts nothing.
+fn count_rollbacks(state_root: &Path) -> u64 {
+    let dir = state_root.join("state").join("merge-train").join("deploy");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut rollbacks = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(targets) = record.get("targets").and_then(Value::as_array) {
+            for target in targets {
+                if target.get("rollback_exit").is_some_and(|v| !v.is_null()) {
+                    rollbacks += 1;
+                }
+            }
+        }
+    }
+    rollbacks
+}
+
+/// The keyword class of one deps finding: `critical`, `high`, `medium`
+/// or `low` when the message names it, `unknown` otherwise.
+fn advisory_severity(message: &str) -> &'static str {
+    let m = message.to_ascii_lowercase();
+    if m.contains("critical") {
+        "critical"
+    } else if m.contains("high") {
+        "high"
+    } else if m.contains("medium") {
+        "medium"
+    } else if m.contains("low") {
+        "low"
+    } else {
+        "unknown"
+    }
+}
+
+/// One unlabelled `# HELP`/`# TYPE` gauge pair and its value line.
+fn prom_gauge(out: &mut String, name: &str, help: &str, value: f64) {
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+    ));
+}
+
+/// Escape a Prometheus label value: the backslash, the double quote and
+/// the newline.
+fn prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// A dispatch failure: `NotFound` answers 404, `BadRequest` answers 400.

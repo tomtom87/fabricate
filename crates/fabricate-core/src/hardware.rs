@@ -166,6 +166,76 @@ pub fn parse_df(text: &str) -> Option<(u64, u64)> {
     })
 }
 
+// ---- the non-benchmarking probe (GH-149) ------------------------------
+
+/// The CPU capacity, without a benchmark: the model name and the core
+/// counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemCpu {
+    pub model: Option<String>,
+    pub logical_cores: usize,
+    pub physical_cores: Option<usize>,
+}
+
+/// The RAM capacity, without a benchmark: total and available in MiB.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemRam {
+    pub total_mib: Option<u64>,
+    pub available_mib: Option<u64>,
+}
+
+/// The disk capacity of the filesystem holding the probed directory,
+/// without a benchmark: total and free in GiB.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemDisk {
+    pub total_gib: Option<u64>,
+    pub free_gib: Option<u64>,
+}
+
+/// The system state the health probe reports
+/// (specs/health-observability.md): the CPU, RAM and disk capacity, read
+/// without any benchmark and without any clock, so the `no_timers` guard
+/// stays green.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemState {
+    pub cpu: SystemCpu,
+    pub ram: SystemRam,
+    pub disk: SystemDisk,
+}
+
+/// The system state on the machine serving `dir`: the model and the core
+/// counts from `/proc/cpuinfo`, the RAM from `/proc/meminfo`, and the
+/// disk of the filesystem holding `dir` from `df -Pk`. A missing or
+/// unreadable source leaves its fields `None` (the logical core count
+/// falls back to 1), never an error.
+pub fn system_state(dir: &Path) -> SystemState {
+    let (model, physical) = fs::read_to_string("/proc/cpuinfo")
+        .map(|t| parse_cpuinfo(&t))
+        .unwrap_or((None, None));
+    let logical = std::thread::available_parallelism().map_or(1, usize::from);
+    let (total, available) = fs::read_to_string("/proc/meminfo")
+        .map(|t| parse_meminfo(&t))
+        .unwrap_or((None, None));
+    let space = stdout_of("df", &["-Pk", &dir.to_string_lossy()])
+        .and_then(|t| parse_df(&t))
+        .map(|(t, a)| (t / (1024 * 1024), a / (1024 * 1024)));
+    SystemState {
+        cpu: SystemCpu {
+            model,
+            logical_cores: logical,
+            physical_cores: physical,
+        },
+        ram: SystemRam {
+            total_mib: total,
+            available_mib: available,
+        },
+        disk: SystemDisk {
+            total_gib: space.map(|s| s.0),
+            free_gib: space.map(|s| s.1),
+        },
+    }
+}
+
 // ---- LAN interfaces (s51) --------------------------------------------
 
 /// A dotted-quad IPv4 address to its 32-bit value.
