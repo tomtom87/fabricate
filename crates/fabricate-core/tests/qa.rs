@@ -6,8 +6,8 @@ use fabricate_core::config::{Config, ConfigError};
 use fabricate_core::dispatcher::Dispatcher;
 use fabricate_core::inbox::Inbox;
 use fabricate_core::qa::{
-    probe_onboarding, propose_checks, propose_onboarding, run_started, schedule_qa, submit,
-    QaConfigMode, QaMode, QaRecord, QaRequest, QaResultFormat, QaState,
+    init_config, probe_onboarding, propose_checks, propose_onboarding, run_started, schedule_qa,
+    submit, QaConfigMode, QaMode, QaRecord, QaRequest, QaResultFormat, QaState,
 };
 use fabricate_core::worker::{self, WorkReport};
 use serde_json::json;
@@ -4053,6 +4053,505 @@ viewports = ["1280x800"]
         record_g2.get("browser").is_none(),
         "the `ci`-only record carries a `browser` field: {record_g2:?}"
     );
+}
+
+/// `qa::init_config` (specs/qa-init-config.md, GH-119): the minimal
+/// drop-in `fabricate.toml` for the repo at `root` — the `[factory]`
+/// placeholders, a `[qa]` section with `enabled = true` and
+/// `mode = "qa-only"`, and one `[[qa.checks]]` per `propose_checks`
+/// proposal. Pure: the repo's tree is unchanged after the call. The
+/// text loads with `Config::load_resolved` as a `qa-only` config whose
+/// checks are exactly the proposed ones.
+#[test]
+fn init_config_is_minimal_and_loads_as_qa_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // A minimal Rust repo: the `Cargo.toml` language marker, a
+    // `rustfmt.toml` (the fmt marker) and a `clippy.toml` (the clippy
+    // marker) — `propose_checks` proposes `fmt`, `clippy` and `test`.
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rustfmt.toml"), "hard_max_width = 100\n").unwrap();
+    std::fs::write(root.join("clippy.toml"), "msrv = \"1.75\"\n").unwrap();
+
+    let before = snapshot_tree(root);
+
+    let text = init_config(root);
+
+    // Pure: the repo's tree is unchanged.
+    assert_eq!(snapshot_tree(root), before);
+
+    // The minimal text: the `[factory]` placeholders, `[qa]` enabled in
+    // `qa-only` mode, one `[[qa.checks]]` per proposal.
+    assert!(text.contains("[factory]"), "no `[factory]`:\n{text}");
+    assert!(
+        text.contains("enabled = true"),
+        "no `enabled = true`:\n{text}"
+    );
+    assert!(
+        text.contains("mode = \"qa-only\""),
+        "no `mode = \"qa-only\"`:\n{text}"
+    );
+    assert_eq!(
+        text.matches("[[qa.checks]]").count(),
+        3,
+        "not one `[[qa.checks]]` per proposal:\n{text}"
+    );
+    for name in ["fmt", "clippy", "test"] {
+        assert!(
+            text.contains(&format!("name = \"{name}\"")),
+            "no `{name}` check:\n{text}"
+        );
+    }
+
+    // The text loads as a `qa-only` config whose checks are exactly the
+    // proposed ones.
+    let out = tempfile::tempdir().unwrap();
+    let cfg_path = out.path().join("fabricate.toml");
+    std::fs::write(&cfg_path, &text).unwrap();
+    let loaded = Config::load_resolved(&cfg_path).unwrap();
+    assert!(loaded.qa.enabled, "the loaded config is not enabled");
+    assert_eq!(
+        loaded.qa.mode,
+        QaConfigMode::QaOnly,
+        "the loaded config is not `qa-only`"
+    );
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-init-config"
+state_root = "{root}/state"
+"#,
+        root = root.display(),
+    ))
+    .unwrap();
+    let proposed = propose_checks(root, &cfg);
+    assert_eq!(loaded.qa.checks, proposed);
+}
+
+/// `[qa.env]` slot environment (specs/qa-init-config.md, GH-119): every
+/// QA run is wrapped in the `[qa.env]` slot environment —
+/// `FABRICATE_SLOT_PORT = 20000 + <the record's 0-based slot>` (0 when
+/// absent) and `FABRICATE_WORKTREE = <the absolute scratch worktree>` —
+/// set on the `[qa.env] setup` entries, the `[qa.env] teardown`
+/// entries, the `[[qa.checks]]` checks and the jobs. With `[qa] slots =
+/// 2`, two `Land` records on two branches land on slots 0 and 1, and
+/// their setup, teardown and check each see the distinct ports `20000`
+/// and `20001` and their own absolute scratch worktree, and both
+/// records pass with their teardown run. A failing setup entry fails
+/// the run with an excerpt `qa.env setup failed: <entry>` (the failed
+/// entry's argv, space-joined), skips the checks and jobs, and every
+/// teardown entry still runs — the setup excerpt is kept when the
+/// teardown fails too. A run whose only failure is a failing teardown
+/// entry fails with an excerpt `qa.env teardown failed: <entry>`.
+#[test]
+fn qa_env_slots_get_distinct_ports_and_always_run_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The slot env the scripts record, outside the checkout and the
+    // scratch worktrees (the worktrees are removed after the run): one
+    // file per script per record, `<prefix>-<scratch worktree dir>`,
+    // where the scratch worktree dir is `qa-<request_id>`. The prefix
+    // is scenario-unique, so the files never collide across scenarios
+    // (each state root numbers its first record `qa-000001`).
+    let records_dir = root.join("records");
+    std::fs::create_dir_all(&records_dir).unwrap();
+
+    // A git checkout holding, per scenario, the fast passing check and
+    // the setup and teardown scripts. Each script records
+    // `FABRICATE_SLOT_PORT` and `FABRICATE_WORKTREE` to its own file
+    // before it exits.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    write_slot_env_script(&checkout, "qa-check-a.sh", &records_dir, "a-check", 0);
+    write_slot_env_script(&checkout, "qa-setup-a.sh", &records_dir, "a-setup", 0);
+    write_slot_env_script(&checkout, "qa-teardown-a.sh", &records_dir, "a-teardown", 0);
+    write_slot_env_script(&checkout, "qa-check-b.sh", &records_dir, "b-check", 0);
+    write_slot_env_script(
+        &checkout,
+        "qa-setup-fail-b.sh",
+        &records_dir,
+        "b-setupfail",
+        1,
+    );
+    write_slot_env_script(
+        &checkout,
+        "qa-teardown-fail-b.sh",
+        &records_dir,
+        "b-teardownfail",
+        1,
+    );
+    write_slot_env_script(&checkout, "qa-teardown-b.sh", &records_dir, "b-teardown", 0);
+    write_slot_env_script(&checkout, "qa-check-c.sh", &records_dir, "c-check", 0);
+    write_slot_env_script(&checkout, "qa-setup-c.sh", &records_dir, "c-setup", 0);
+    write_slot_env_script(
+        &checkout,
+        "qa-teardown-fail-c.sh",
+        &records_dir,
+        "c-teardownfail",
+        1,
+    );
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "first-branch"]);
+    git_run(&checkout, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    git_run(&checkout, &["branch", "second-branch"]);
+
+    // Submit a `Land` request for `ref` on `state_root` and return its
+    // request id.
+    let submit_land = |state_root: &std::path::Path, r#ref: &str| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Land,
+                r#ref: Some(r#ref.to_owned()),
+                patch: None,
+                jobs: vec!["ci".to_owned()],
+                targets: vec![],
+                project: "qa-env-slots".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // Scenario A: `[qa] slots = 2`, two `Land` records on two branches:
+    // the records land on slots 0 and 1, and their setup, teardown and
+    // check each see the distinct ports `20000` and `20001` and their
+    // own absolute scratch worktree, and both records pass with their
+    // teardown run.
+    let state_root = root.join("state");
+    let cfg = env_slots_config(
+        &state_root,
+        &checkout,
+        "qa-check-a.sh",
+        r#"
+[qa.env]
+setup = [["sh", "qa-setup-a.sh"]]
+teardown = [["sh", "qa-teardown-a.sh"]]
+"#,
+    );
+    let disp = Dispatcher::open(&cfg).unwrap();
+    let first_id = submit_land(&state_root, "first-branch");
+    let second_id = submit_land(&state_root, "second-branch");
+    let _reports = settle(&cfg, &disp);
+
+    // The records land on slots 0 and 1, oldest first: the first record
+    // on the non-reserved slot 0 (port 20000), the second on the
+    // reserved slot 1 (port 20001).
+    let scratch_a = cfg.worktrees_root().join(format!("qa-{first_id}"));
+    let scratch_b = cfg.worktrees_root().join(format!("qa-{second_id}"));
+    assert!(
+        scratch_a.is_absolute(),
+        "the scratch worktree is not absolute: {}",
+        scratch_a.display()
+    );
+    for (id, port, scratch) in [
+        (first_id.as_str(), 20000u32, &scratch_a),
+        (second_id.as_str(), 20001u32, &scratch_b),
+    ] {
+        for prefix in ["a-setup", "a-teardown", "a-check"] {
+            assert_slot_env_recorded(&records_dir, prefix, id, port, scratch);
+        }
+        // The scratch worktree is gone.
+        assert!(
+            !scratch.exists(),
+            "the scratch worktree was not removed: {}",
+            scratch.display()
+        );
+    }
+
+    // Both records pass with their teardown run.
+    for id in [&first_id, &second_id] {
+        let record_path = state_root
+            .join("state")
+            .join("qa")
+            .join(format!("{id}.json"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(
+            record["state"],
+            json!("passed"),
+            "the record is not `passed`: {record:?}"
+        );
+        assert_eq!(record["verdict"], json!("pass"));
+        let checks = record["checks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no `checks` on the record: {record:?}"));
+        assert_eq!(checks.len(), 1, "expected one check, got {checks:?}");
+        assert_eq!(checks[0]["name"], json!("test"));
+        assert_eq!(checks[0]["status"], json!("pass"));
+    }
+
+    // Scenario B: a failing setup entry fails the run with an excerpt
+    // `qa.env setup failed: <entry>` (the failed entry's argv,
+    // space-joined), skips the checks and jobs, and every teardown
+    // entry still runs — the setup excerpt is kept when the teardown
+    // fails too.
+    let state_root_b = root.join("state-b");
+    let cfg_b = env_slots_config(
+        &state_root_b,
+        &checkout,
+        "qa-check-b.sh",
+        r#"
+[qa.env]
+setup = [["sh", "qa-setup-fail-b.sh"]]
+teardown = [["sh", "qa-teardown-fail-b.sh"], ["sh", "qa-teardown-b.sh"]]
+"#,
+    );
+    let disp_b = Dispatcher::open(&cfg_b).unwrap();
+    let setup_fail_id = submit_land(&state_root_b, "first-branch");
+    let _reports_b = settle(&cfg_b, &disp_b);
+
+    let record_path_b = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{setup_fail_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path_b).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("failed"),
+        "a failing setup must fail the run: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("fail"));
+    assert_eq!(
+        record_b["excerpt"],
+        json!("qa.env setup failed: sh qa-setup-fail-b.sh"),
+        "the excerpt is not `qa.env setup failed: <entry>`: {record_b:?}"
+    );
+    // The checks and jobs are skipped: the check never ran, and no
+    // check result is stored.
+    assert!(
+        !slot_env_record(&records_dir, "b-check", &setup_fail_id).exists(),
+        "the check ran although the setup failed"
+    );
+    if let Some(checks) = record_b.get("checks") {
+        let arr = checks
+            .as_array()
+            .unwrap_or_else(|| panic!("`checks` is not an array: {record_b:?}"));
+        assert!(
+            arr.is_empty(),
+            "the skipped checks are stored: {record_b:?}"
+        );
+    }
+    // The failed setup entry ran in the slot environment ...
+    let scratch_setup_fail = cfg_b.worktrees_root().join(format!("qa-{setup_fail_id}"));
+    assert_slot_env_recorded(
+        &records_dir,
+        "b-setupfail",
+        &setup_fail_id,
+        20000,
+        &scratch_setup_fail,
+    );
+    // ... and every teardown entry still ran, even though the first
+    // failed: the setup excerpt is kept, not the teardown's.
+    assert_slot_env_recorded(
+        &records_dir,
+        "b-teardownfail",
+        &setup_fail_id,
+        20000,
+        &scratch_setup_fail,
+    );
+    assert_slot_env_recorded(
+        &records_dir,
+        "b-teardown",
+        &setup_fail_id,
+        20000,
+        &scratch_setup_fail,
+    );
+    assert!(
+        !scratch_setup_fail.exists(),
+        "the scratch worktree was not removed: {}",
+        scratch_setup_fail.display()
+    );
+
+    // Scenario C: only the teardown entry fails: an otherwise passing
+    // run fails with an excerpt `qa.env teardown failed: <entry>`.
+    let state_root_c = root.join("state-c");
+    let cfg_c = env_slots_config(
+        &state_root_c,
+        &checkout,
+        "qa-check-c.sh",
+        r#"
+[qa.env]
+setup = [["sh", "qa-setup-c.sh"]]
+teardown = [["sh", "qa-teardown-fail-c.sh"]]
+"#,
+    );
+    let disp_c = Dispatcher::open(&cfg_c).unwrap();
+    let teardown_fail_id = submit_land(&state_root_c, "first-branch");
+    let _reports_c = settle(&cfg_c, &disp_c);
+
+    let record_path_c = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{teardown_fail_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path_c).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("failed"),
+        "a failing teardown must fail an otherwise passing run: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("fail"));
+    assert_eq!(
+        record_c["excerpt"],
+        json!("qa.env teardown failed: sh qa-teardown-fail-c.sh"),
+        "the excerpt is not `qa.env teardown failed: <entry>`: {record_c:?}"
+    );
+    // The run was otherwise passing: the setup and the check ran and
+    // passed, in the slot environment.
+    let scratch_teardown_fail = cfg_c
+        .worktrees_root()
+        .join(format!("qa-{teardown_fail_id}"));
+    assert_slot_env_recorded(
+        &records_dir,
+        "c-setup",
+        &teardown_fail_id,
+        20000,
+        &scratch_teardown_fail,
+    );
+    assert_slot_env_recorded(
+        &records_dir,
+        "c-check",
+        &teardown_fail_id,
+        20000,
+        &scratch_teardown_fail,
+    );
+    let checks_c = record_c["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_c:?}"));
+    assert_eq!(checks_c.len(), 1, "expected one check, got {checks_c:?}");
+    assert_eq!(checks_c[0]["name"], json!("test"));
+    assert_eq!(checks_c[0]["status"], json!("pass"));
+    // The failing teardown entry ran, in the slot environment.
+    assert_slot_env_recorded(
+        &records_dir,
+        "c-teardownfail",
+        &teardown_fail_id,
+        20000,
+        &scratch_teardown_fail,
+    );
+    assert!(
+        !scratch_teardown_fail.exists(),
+        "the scratch worktree was not removed: {}",
+        scratch_teardown_fail.display()
+    );
+}
+
+/// A setup/teardown/check script in `checkout`: it records
+/// `FABRICATE_SLOT_PORT` and `FABRICATE_WORKTREE` to
+/// `<records_dir>/<prefix>-<scratch worktree dir>` — outside the
+/// scratch worktree, which is removed after the run — then exits with
+/// `exit`. Invoked as `["sh", <path>]`, so it needs no execute bit.
+fn write_slot_env_script(
+    checkout: &std::path::Path,
+    name: &str,
+    records_dir: &std::path::Path,
+    prefix: &str,
+    exit: u8,
+) {
+    let script = format!(
+        "#!/bin/sh\nid=$(basename \"$FABRICATE_WORKTREE\")\n{{\necho \"FABRICATE_SLOT_PORT=$FABRICATE_SLOT_PORT\"\necho \"FABRICATE_WORKTREE=$FABRICATE_WORKTREE\"\n}} > \"{dir}/{prefix}-$id\"\nexit {exit}\n",
+        dir = records_dir.display(),
+        prefix = prefix,
+        exit = exit,
+    );
+    std::fs::write(checkout.join(name), script).unwrap();
+}
+
+/// The `<records_dir>/<prefix>-qa-<request_id>` file the slot-env
+/// script wrote for the record.
+fn slot_env_record(
+    records_dir: &std::path::Path,
+    prefix: &str,
+    request_id: &str,
+) -> std::path::PathBuf {
+    records_dir.join(format!("{prefix}-qa-{request_id}"))
+}
+
+/// The slot-env script ran for the record: its file carries the slot's
+/// port and the record's own absolute scratch worktree.
+fn assert_slot_env_recorded(
+    records_dir: &std::path::Path,
+    prefix: &str,
+    request_id: &str,
+    port: u32,
+    scratch: &std::path::Path,
+) {
+    let path = slot_env_record(records_dir, prefix, request_id);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the {prefix} command did not record its slot env ({e})"));
+    assert!(
+        text.contains(&format!("FABRICATE_SLOT_PORT={port}\n")),
+        "the {prefix} command did not see the slot port {port}:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("FABRICATE_WORKTREE={}\n", scratch.display())),
+        "the {prefix} command did not see its own scratch worktree:\n{text}"
+    );
+}
+
+/// A factory config for the `[qa.env]` slot-environment test: the git
+/// `checkout`, `[qa] slots = 2`, `fuzz` as the only background job, one
+/// reserved land slot, one `[[qa.checks]]` entry running the given
+/// check script in the worktree, and the given `[qa.env]` TOML fragment
+/// (`setup` and `teardown` are lists of one-argv entries, like
+/// `[qa] deps_cmd`). The scenarios keep separate state roots beside one
+/// checkout.
+fn env_slots_config(
+    state_root: &std::path::Path,
+    checkout: &std::path::Path,
+    check_script: &str,
+    env_toml: &str,
+) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-env-slots"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+background = ["fuzz"]
+reserve_land_slots = 1
+{env}
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "{check}"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+        env = env_toml,
+        check = check_script,
+    ))
+    .unwrap()
 }
 
 /// A factory config for the deps job test: the same shape as

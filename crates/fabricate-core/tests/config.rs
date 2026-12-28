@@ -323,8 +323,8 @@ fn parses_full_additive_qa_deploy_and_reporters_schema() {
          security_checks = [\"cargo-audit\"]\n\
          \n\
          [qa.env]\n\
-         setup = [\"make\", \"env\"]\n\
-         teardown = [\"make\", \"clean\"]\n\
+         setup = [[\"make\", \"env\"]]\n\
+         teardown = [[\"make\", \"clean\"]]\n\
          \n\
          [[qa.targets]]\n\
          name = \"linux-x86_64\"\n\
@@ -428,8 +428,8 @@ fn parses_full_additive_qa_deploy_and_reporters_schema() {
     assert_eq!(
         cfg.qa.env,
         QaEnvConfig {
-            setup: vec!["make".to_owned(), "env".to_owned()],
-            teardown: vec!["make".to_owned(), "clean".to_owned()],
+            setup: vec![vec!["make".to_owned(), "env".to_owned()]],
+            teardown: vec![vec!["make".to_owned(), "clean".to_owned()]],
         }
     );
     assert_eq!(

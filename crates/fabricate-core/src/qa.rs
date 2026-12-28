@@ -1141,16 +1141,23 @@ impl QaGrinderConfig {
     }
 }
 
-/// The `[qa.env]` section: the environment around a QA run.
+/// The `[qa.env]` section: the slot environment around a QA run
+/// (specs/qa-init-config.md, GH-119).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QaEnvConfig {
-    /// Commands run before the QA run.
+    /// One argv per entry (like `[qa] deps_cmd`): each entry runs in
+    /// order in the scratch worktree under the slot environment before
+    /// the checks and jobs, stopping at the first failure. Empty means
+    /// none.
     #[serde(default)]
-    pub setup: Vec<String>,
-    /// Commands run after the QA run.
+    pub setup: Vec<Vec<String>>,
+    /// One argv per entry (like `[qa] deps_cmd`): each entry runs in
+    /// order in the scratch worktree under the slot environment before
+    /// the scratch worktree is removed — all of them, even after one
+    /// fails. Empty means none.
     #[serde(default)]
-    pub teardown: Vec<String>,
+    pub teardown: Vec<Vec<String>>,
 }
 
 /// How a `[[qa.targets]]` entry is built and tested.
@@ -1326,6 +1333,18 @@ pub fn validate_config(cfg: &crate::config::Config) -> Result<(), String> {
             return Err(format!(
                 "`[[qa.browser]]` entry {i} (`{}`) has an empty `command`",
                 suite.name
+            ));
+        }
+    }
+    for (i, entry) in qa.env.setup.iter().enumerate() {
+        if entry.is_empty() {
+            return Err(format!("`[qa.env] setup` entry {i} has an empty command"));
+        }
+    }
+    for (i, entry) in qa.env.teardown.iter().enumerate() {
+        if entry.is_empty() {
+            return Err(format!(
+                "`[qa.env] teardown` entry {i} has an empty command"
             ));
         }
     }
@@ -1847,6 +1866,26 @@ pub fn propose_onboarding(root: &Path, cfg: &crate::config::Config) -> Onboardin
     }
 }
 
+/// The minimal drop-in `fabricate.toml` for the repo at `root`
+/// (specs/qa-init-config.md, GH-119): the `[factory]` placeholders, a
+/// `[qa]` section with `enabled = true` and `mode = "qa-only"`, and one
+/// `[[qa.checks]]` per [`propose_checks`] proposal, rendered by
+/// [`propose_onboarding_toml`] with the `qa-only` profile. Pure: it
+/// reads the repo and writes nothing. The returned text loads with
+/// [`crate::config::Config::load_resolved`] as a `qa-only` config whose
+/// checks are exactly the proposed ones.
+pub fn init_config(root: &Path) -> String {
+    // The minimal config `propose_checks` needs: a `[factory]` with a
+    // name and state root and no operator checks, so the proposed
+    // checks are the detected ones.
+    let cfg = crate::config::Config::from_toml_str(
+        "[factory]\nname = \"onboarding\"\nstate_root = \"state\"\n",
+    )
+    .expect("the minimal config is always valid");
+    let checks = propose_checks(root, &cfg);
+    propose_onboarding_toml("qa-only", &checks)
+}
+
 // ----------------------------------------------------------------------
 // The repo onboarding probe (specs/repo-onboarding-probe.md, GH-102,
 // L18b): the live dry-run probe. Take the L18a onboarding proposal for
@@ -1961,8 +2000,9 @@ fn env_bound_reason(output: &str, cannot_start: Option<&str>) -> Option<String> 
 /// than `"."` runs in `<scratch>/<path>`, and a path missing from the
 /// worktree is reported with `ran = false` and an excerpt naming the
 /// missing path. Otherwise the command runs via
-/// [`crate::worker::run_watched`] (stdin closed, under the deploy
-/// hook's watchdog process) with `cfg.deploy.timeout_secs()`. Returns
+/// [`crate::worker::run_watched_env`] (stdin closed, under the deploy
+/// hook's watchdog process, with each `(key, value)` of `env` set on
+/// the child) with `cfg.deploy.timeout_secs()`. Returns
 /// `(ran, exit_code, scrubbed, cannot_start)`: `exit_code` is the
 /// command's exit code (`None` when it was killed after the timeout or
 /// could not start), `scrubbed` is the combined stdout+stderr scrubbed
@@ -1975,6 +2015,7 @@ fn run_check(
     name: &str,
     path: &Option<String>,
     command: &[String],
+    env: &[(String, String)],
 ) -> (bool, Option<i32>, String, Option<String>) {
     // The check's working directory: its `path` under the scratch
     // worktree, or the worktree itself. A path missing from the
@@ -1991,7 +2032,7 @@ fn run_check(
         return (false, None, excerpt, None);
     }
     let (exit_code, text, cannot_start) =
-        match crate::worker::run_watched(command, &check_dir, cfg.deploy.timeout_secs()) {
+        match crate::worker::run_watched_env(command, &check_dir, cfg.deploy.timeout_secs(), env) {
             crate::worker::WatchedOutcome::Done { exit_code, output }
             | crate::worker::WatchedOutcome::Failed { exit_code, output } => (
                 Some(i32::try_from(exit_code).unwrap_or(i32::MAX)),
@@ -2143,7 +2184,7 @@ pub fn probe_onboarding(
     let mut checks = Vec::new();
     for check in &proposal.checks {
         let (ran, exit_code, scrubbed, cannot_start) =
-            run_check(cfg, &scratch, &check.name, &check.path, &check.command);
+            run_check(cfg, &scratch, &check.name, &check.path, &check.command, &[]);
         let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
         let (status, reason) = if !ran {
             (PROBE_FAILED, None)
@@ -2595,6 +2636,7 @@ fn run_fuzz_job(
     scratch: &Path,
     rec: &QaRecord,
     sha: &str,
+    env: &[(String, String)],
 ) -> (QaFuzzResult, Option<Vec<String>>) {
     let runs = cfg.qa.fuzz_runs();
     if cfg.qa.fuzz_cmd.is_empty() {
@@ -2626,7 +2668,8 @@ fn run_fuzz_job(
     {
         cmd.push(runs_arg);
     }
-    let (ran, exit_code, scrubbed, cannot_start) = run_check(cfg, scratch, "fuzz", &None, &cmd);
+    let (ran, exit_code, scrubbed, cannot_start) =
+        run_check(cfg, scratch, "fuzz", &None, &cmd, env);
     if cannot_start.is_some() {
         return (
             QaFuzzResult {
@@ -2736,6 +2779,7 @@ fn run_testgen_job(
     scratch: &Path,
     rec: &QaRecord,
     changed: &[String],
+    env: &[(String, String)],
 ) -> QaTestgenResult {
     if cfg.qa.testgen.is_empty() {
         return QaTestgenResult {
@@ -2749,7 +2793,8 @@ fn run_testgen_job(
     // appended as extra arguments.
     let mut cmd = cfg.qa.testgen.clone();
     cmd.extend(changed.iter().cloned());
-    let (ran, exit_code, scrubbed, cannot_start) = run_check(cfg, scratch, "testgen", &None, &cmd);
+    let (ran, exit_code, scrubbed, cannot_start) =
+        run_check(cfg, scratch, "testgen", &None, &cmd, env);
     if cannot_start.is_some() {
         return QaTestgenResult {
             status: "skipped".to_owned(),
@@ -2808,14 +2853,63 @@ fn run_testgen_job(
     }
 }
 
+/// [`crate::calibration::run_reviewer_in`] with each `(key, value)` of
+/// `env` set on the spawned child (the eval job's slot environment,
+/// specs/qa-init-config.md, GH-119): the prompt on its stdin (fed from
+/// a thread, as `calibration::run_reviewer_in` does), its stdout back.
+/// A missing or failing reviewer is an error that names the command
+/// (the same error texts).
+fn run_reviewer_in_env(
+    reviewer: &[String],
+    prompt: &str,
+    dir: &Path,
+    env: &[(String, String)],
+) -> Result<String, String> {
+    use std::io::Write;
+    let (cmd, args) = reviewer
+        .split_first()
+        .ok_or("no `[grill] reviewer` is configured")?;
+    let mut spawn = std::process::Command::new(cmd);
+    spawn.args(args).current_dir(dir);
+    for (key, value) in env {
+        spawn.env(key, value);
+    }
+    let mut child = spawn
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run reviewer `{cmd}`: {e}"))?;
+    // Feed stdin from a thread, so a reviewer that writes before it has
+    // read everything cannot deadlock us.
+    let mut stdin = child.stdin.take().expect("piped");
+    let body = prompt.to_owned();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(body.as_bytes());
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("reviewer `{cmd}` failed: {e}"))?;
+    let _ = writer.join();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "reviewer `{cmd}` exited with {}: {err}",
+            out.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Run the eval job (specs/qa-eval-job.md, GH-115): load the sealed
 /// calibration set at `[qa] eval_set` (a path relative to the scratch
 /// worktree; default
 /// `recipes/sbak-assurance/calibration.json`) with
 /// `calibration::check_set`, run the configured `[grill] reviewer`
 /// once, blind, in the scratch worktree with `calibration::blind_prompt`
-/// on its stdin (`calibration::run_reviewer_in` feeds stdin, unlike the
-/// check runner), keep the verdict lines with
+/// on its stdin and each `(key, value)` of `env` set on the spawned
+/// child ([`run_reviewer_in_env`] feeds stdin, unlike the check
+/// runner), keep the verdict lines with
 /// `calibration::verdict_lines`, and score them with
 /// `calibration::score`. Success stores `{"status": "scored", "set":
 /// <eval_set path>, ...}` with the score's fields; a set file that does
@@ -2825,7 +2919,11 @@ fn run_testgen_job(
 /// reviewer that cannot start or exits non-zero, or verdicts `score`
 /// rejects store `skipped` with the error text as the reason. No skip
 /// fails the run, and eval never changes the verdict.
-fn run_eval_job(cfg: &crate::config::Config, scratch: &Path) -> QaEvalResult {
+fn run_eval_job(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    env: &[(String, String)],
+) -> QaEvalResult {
     let eval_set = cfg.qa.eval_set();
     let skipped = |reason: String| QaEvalResult {
         status: "skipped".to_owned(),
@@ -2851,7 +2949,7 @@ fn run_eval_job(cfg: &crate::config::Config, scratch: &Path) -> QaEvalResult {
         Err(errors) => return skipped(errors.join("; ")),
     };
     let prompt = crate::calibration::blind_prompt(&set);
-    let reply = match crate::calibration::run_reviewer_in(&cfg.grill.reviewer, &prompt, scratch) {
+    let reply = match run_reviewer_in_env(&cfg.grill.reviewer, &prompt, scratch, env) {
         Ok(reply) => reply,
         Err(e) => return skipped(e),
     };
@@ -2900,7 +2998,12 @@ fn run_eval_job(cfg: &crate::config::Config, scratch: &Path) -> QaEvalResult {
 /// job's `reason` is `Some("no [[qa.browser]] configured")` when
 /// unconfigured, `Some("missing tool: <command[0]>")` (the first skipped
 /// suite's `command[0]`) when every suite was skipped, else `None`.
-fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) -> QaBrowserResult {
+fn run_browser_job(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    rec: &QaRecord,
+    env: &[(String, String)],
+) -> QaBrowserResult {
     if cfg.qa.browser.is_empty() {
         return QaBrowserResult {
             status: "skipped".to_owned(),
@@ -2921,8 +3024,10 @@ fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) 
             .join(&rec.request_id)
             .join("browser")
             .join(&suite.name);
-        // The suite's settings, passed in its environment.
-        let env = [
+        // The suite's settings, passed in its environment, with the
+        // run's slot environment merged in.
+        let mut suite_env: Vec<(String, String)> = env.to_vec();
+        suite_env.extend([
             ("FABRICATE_QA_BROWSER_SUITE".to_owned(), suite.name.clone()),
             ("FABRICATE_QA_BROWSERS".to_owned(), suite.browsers.join(",")),
             (
@@ -2937,7 +3042,7 @@ fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) 
                 "FABRICATE_QA_ARTIFACT_DIR".to_owned(),
                 artifact_dir.display().to_string(),
             ),
-        ];
+        ]);
         let mut result = QaBrowserSuiteResult {
             name: suite.name.clone(),
             status: String::new(),
@@ -2955,7 +3060,7 @@ fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) 
                 &suite.command,
                 scratch,
                 cfg.deploy.timeout_secs(),
-                &env,
+                &suite_env,
             ),
             Err(e) => crate::worker::WatchedOutcome::CannotStart {
                 reason: format!("cannot create the artifact dir: {e}"),
@@ -3056,6 +3161,47 @@ fn run_browser_job(cfg: &crate::config::Config, scratch: &Path, rec: &QaRecord) 
     }
 }
 
+/// Run every `[qa.env] teardown` entry in order in `scratch` under
+/// `env` — all of them, even after one fails (specs/qa-init-config.md,
+/// GH-119) — and return the first failed entry's argv (space-joined),
+/// when any failed.
+fn run_teardown_entries(
+    cfg: &crate::config::Config,
+    scratch: &Path,
+    env: &[(String, String)],
+) -> Option<String> {
+    let mut failed: Option<String> = None;
+    for entry in &cfg.qa.env.teardown {
+        let (ran, exit_code, _scrubbed, _cannot_start) =
+            run_check(cfg, scratch, "qa.env teardown", &None, entry, env);
+        if !(ran && exit_code == Some(0)) && failed.is_none() {
+            failed = Some(entry.join(" "));
+        }
+    }
+    failed
+}
+
+/// Fold a teardown failure into the run's result (specs/qa-init-config.md,
+/// GH-119): a failing teardown entry fails an otherwise passing run with
+/// an excerpt `qa.env teardown failed: <entry>` (the entry's argv,
+/// space-joined), and keeps the earlier excerpt of a run that already
+/// failed.
+fn fold_teardown(
+    state: QaState,
+    excerpt: Option<String>,
+    teardown_failed: Option<String>,
+) -> (QaState, Option<String>) {
+    if excerpt.is_none() {
+        if let Some(entry) = teardown_failed {
+            return (
+                QaState::Failed,
+                Some(format!("qa.env teardown failed: {entry}")),
+            );
+        }
+    }
+    (state, excerpt)
+}
+
 /// Run one started `ci`, `impact`, `testgen`, `deps`, `fuzz`, `eval` or
 /// `browser` record to completion and store the result. The record
 /// always ends `passed` or `failed` with its `slot` cleared and one
@@ -3142,11 +3288,68 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         }
     }
 
+    // The slot environment (specs/qa-init-config.md, GH-119): every
+    // command the run spawns — the `[qa.env] setup` and `teardown`
+    // entries, the checks and the jobs — sees the run's slot port
+    // (`20000 + <the record's 0-based slot>`, 0 when absent) and its
+    // own scratch worktree.
+    let slot_env: Vec<(String, String)> = vec![
+        (
+            "FABRICATE_SLOT_PORT".to_owned(),
+            (20000 + rec.slot.unwrap_or(0)).to_string(),
+        ),
+        (
+            "FABRICATE_WORKTREE".to_owned(),
+            scratch.display().to_string(),
+        ),
+    ];
+
+    // The `[qa.env] setup` entries, in order, in the scratch worktree
+    // under the slot environment, stopping at the first failure.
+    let setup_failed: Option<String> = cfg.qa.env.setup.iter().find_map(|entry| {
+        let (ran, exit_code, _scrubbed, _cannot_start) =
+            run_check(cfg, &scratch, "qa.env setup", &None, entry, &slot_env);
+        if ran && exit_code == Some(0) {
+            None
+        } else {
+            Some(entry.join(" "))
+        }
+    });
+
+    let has_ci = rec.request.jobs.iter().any(|j| j == "ci");
+    let has_testgen = rec.request.jobs.iter().any(|j| j == "testgen");
+
+    // A setup failure skips the checks and jobs and fails the run with
+    // an excerpt naming the failed entry (its argv, space-joined). The
+    // teardown entries still run (all of them) before the worktree is
+    // removed; the setup excerpt is kept, even when a teardown entry
+    // fails too.
+    if let Some(entry) = setup_failed {
+        run_teardown_entries(cfg, &scratch, &slot_env);
+        return finish_run(
+            cfg,
+            checkout,
+            rec,
+            &scratch,
+            &RunOutcome {
+                state: QaState::Failed,
+                commit: Some(sha),
+                checks: has_ci.then(Vec::new),
+                excerpt: Some(format!("qa.env setup failed: {entry}")),
+                impact: None,
+                deps: None,
+                fuzz: None,
+                repro_tests: None,
+                testgen: None,
+                eval: None,
+                browser: None,
+            },
+        );
+    }
+
     // The impact job (specs/qa-impact-job.md, GH-106): the blast radius
     // of the files the record changes, from the module graph of the
     // checked-out commit. Impact never fails a run.
-    let has_ci = rec.request.jobs.iter().any(|j| j == "ci");
-    let has_testgen = rec.request.jobs.iter().any(|j| j == "testgen");
     // The record's changed files (the impact job's changed-file rule),
     // computed when the impact or the testgen job runs.
     let changed = (rec.request.jobs.iter().any(|j| j == "impact") || has_testgen)
@@ -3177,7 +3380,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             }];
         }
         let (ran, _exit_code, scrubbed, cannot_start) =
-            run_check(cfg, &scratch, "deps", &None, &cfg.qa.deps_cmd);
+            run_check(cfg, &scratch, "deps", &None, &cfg.qa.deps_cmd, &slot_env);
         if cannot_start.is_some() {
             return vec![QaDepsFinding {
                 status: "skipped".to_owned(),
@@ -3211,7 +3414,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // record without a `ci` job and never changes the verdict of a
     // record with `ci`.
     let (fuzz, repro_tests) = if rec.request.jobs.iter().any(|j| j == "fuzz") {
-        let (fuzz, repro_tests) = run_fuzz_job(cfg, &scratch, rec, &sha);
+        let (fuzz, repro_tests) = run_fuzz_job(cfg, &scratch, rec, &sha, &slot_env);
         (Some(fuzz), repro_tests)
     } else {
         (None, None)
@@ -3230,8 +3433,15 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // run, a non-zero exit or a kill, or an I/O error writing the
     // artifact stores a `skipped` result. Testgen never fails a run and
     // never changes the verdict.
-    let testgen =
-        has_testgen.then(|| run_testgen_job(cfg, &scratch, rec, changed.as_deref().unwrap_or(&[])));
+    let testgen = has_testgen.then(|| {
+        run_testgen_job(
+            cfg,
+            &scratch,
+            rec,
+            changed.as_deref().unwrap_or(&[]),
+            &slot_env,
+        )
+    });
 
     // The eval job (specs/qa-eval-job.md, GH-115): the sealed
     // calibration set at `[qa] eval_set` (relative to the scratch
@@ -3243,7 +3453,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // verdicts `score` rejects store a `skipped` result. Eval never
     // fails a run and never changes the verdict.
     let has_eval = rec.request.jobs.iter().any(|j| j == "eval");
-    let eval = has_eval.then(|| run_eval_job(cfg, &scratch));
+    let eval = has_eval.then(|| run_eval_job(cfg, &scratch, &slot_env));
 
     // The browser job (specs/qa-browser-job.md, GH-117): every
     // `[[qa.browser]]` suite once, headless, in the scratch worktree,
@@ -3257,7 +3467,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     // a record without a `ci` job and never changes the verdict of a
     // record with `ci`; skipped suites never fail the run.
     let has_browser = rec.request.jobs.iter().any(|j| j == "browser");
-    let browser = has_browser.then(|| run_browser_job(cfg, &scratch, rec));
+    let browser = has_browser.then(|| run_browser_job(cfg, &scratch, rec, &slot_env));
 
     // Without a `ci` job the run stores no checks: a fuzz crash ends it
     // `failed` with verdict `fail` and an excerpt naming the crash
@@ -3285,6 +3495,8 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
                 None => (QaState::Passed, None),
             },
         };
+        let teardown_failed = run_teardown_entries(cfg, &scratch, &slot_env);
+        let (state, excerpt) = fold_teardown(state, excerpt, teardown_failed);
         return finish_run(
             cfg,
             checkout,
@@ -3342,7 +3554,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
     }
     for (name, path, command) in checks {
         let (ran, exit_code, scrubbed, _cannot_start) =
-            run_check(cfg, &scratch, &name, &path, &command);
+            run_check(cfg, &scratch, &name, &path, &command, &slot_env);
         // The check's excerpt: the combined stdout+stderr scrubbed of
         // every secret, cut to at most the last 3 KB on a char boundary.
         let excerpt = crate::worker::tail_3kb(&scrubbed).to_owned();
@@ -3363,6 +3575,13 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
         None => QaState::Passed,
         Some(_) => QaState::Failed,
     };
+    // The `[qa.env] teardown` entries, in order, in the scratch worktree
+    // under the slot environment — all of them, even after one fails —
+    // before the scratch worktree is removed. A teardown failure fails
+    // an otherwise passing run with an excerpt naming the failed entry
+    // and keeps the earlier excerpt of a run that already failed.
+    let teardown_failed = run_teardown_entries(cfg, &scratch, &slot_env);
+    let (state, excerpt) = fold_teardown(state, failing, teardown_failed);
     finish_run(
         cfg,
         checkout,
@@ -3372,7 +3591,7 @@ fn run_one(cfg: &crate::config::Config, checkout: &Path, rec: &QaRecord) -> Resu
             state,
             commit: Some(sha),
             checks: Some(results),
-            excerpt: failing,
+            excerpt,
             impact,
             deps,
             fuzz,

@@ -123,6 +123,16 @@ Makefile-only repo) gets none. Each proposed check carries only `name`
 and `command` (`results` and `format` unset), and the function is pure:
 it reads the repo and writes nothing.
 
+**Drop-in config (L13a).** `qa::init_config(root)` builds the minimal
+drop-in `fabricate.toml` for the repo at `root`: the `[factory]`
+placeholders, a `[qa]` section with `enabled = true` and
+`mode = "qa-only"`, and one `[[qa.checks]]` per `qa::propose_checks`
+proposal, rendered by the onboarding TOML renderer with the `qa-only`
+profile. It is pure: it reads the repo and writes nothing. The returned
+text loads with `Config::load_resolved` as a `qa-only` config whose
+checks are exactly the proposed ones. The `fabricated qa init` CLI that
+writes it is L13b.
+
 **Local CI runner.** When the `[repo] checkout` is a git repository, the
 qa stage runs every started `ci` run to completion (`qa::run_started`);
 with no checkout, or a checkout that is not a git repository, it is a
@@ -166,6 +176,26 @@ over all records after its runs, so with one slot the second queued run
 starts and finishes in the same qa-stage claim. The stage's announcement
 is chosen from the record and slot captured before the runner ran, so
 `land.queued`, `qa.started` and `qa.deferred` keep their payload rules.
+
+**[qa.env] slot environment (L13a).** Every command a run spawns — the
+`[qa.env] setup` entries, the `[qa.env] teardown` entries, the checks
+and the jobs — runs under the run's slot environment:
+`FABRICATE_SLOT_PORT = 20000 + <the record's 0-based slot>` (0 when the
+record has no slot) and `FABRICATE_WORKTREE = <the absolute scratch
+worktree>`. `setup` and `teardown` are lists of one-argv entries (like
+`[qa] deps_cmd`); an empty list means none. The `setup` entries run in
+order in the scratch worktree before the checks and jobs, stopping at
+the first failure: a failing entry skips the checks and jobs, fails the
+run with an excerpt `qa.env setup failed: <entry>` (the failed entry's
+argv, space-joined), and the run stores no checks. The `teardown`
+entries run in order in the scratch worktree before the scratch
+worktree is removed — all of them, even after one fails: a failing
+entry fails an otherwise passing run with an excerpt `qa.env teardown
+failed: <entry>` and keeps the earlier excerpt of a run that already
+failed. A run-level git failure (an unresolvable `ref`, a `worktree
+add` failure, or a `git apply` failure) runs neither the `setup` nor
+the `teardown` entries. With both lists empty the run behaves as
+before, plus the two environment variables.
 
 **Impact job (L9).** When a started record's `jobs` include `impact`,
 the runner also computes the blast radius of the files the record
