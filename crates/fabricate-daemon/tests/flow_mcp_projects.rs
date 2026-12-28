@@ -6,7 +6,11 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use common::*;
 
@@ -746,4 +750,74 @@ fn f_mcp_add_project_audits_projects_changed_in_the_project_inbox() {
     assert_eq!(changed[0].payload["action"], "added");
     assert_eq!(changed[0].payload["name"], "beta");
     assert_eq!(changed[0].payload["selected"], "beta");
+}
+
+/// Run `fabricated --all-projects mcp` (no factory config) from `cwd`
+/// with `FABRICATE_PROJECTS` set to `registry`, with the given stdin
+/// lines, and return the parsed stdout lines. Dropping stdin closes it:
+/// the server must exit 0 at EOF. A server that has not finished after
+/// 30s is killed, the way `common::mcp` bounds a command that must not
+/// block.
+fn mcp_all_projects(cwd: &Path, registry: &Path, input: &[&str]) -> Vec<serde_json::Value> {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--all-projects");
+    cmd.arg("mcp");
+    cmd.current_dir(cwd);
+    cmd.env("FABRICATE_PROJECTS", registry.as_os_str());
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn fabricated --all-projects mcp");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        for line in input {
+            stdin.write_all(line.as_bytes()).expect("write to stdin");
+            stdin.write_all(b"\n").expect("write to stdin");
+        }
+        stdin.flush().expect("flush stdin");
+    }
+    let (tx, rx) = mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(out) => out.expect("wait for the server"),
+        Err(_) => {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            panic!("fabricated --all-projects mcp blocked for 30s");
+        }
+    };
+    assert!(
+        out.status.success(),
+        "fabricated --all-projects mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("stdout is utf-8")
+        .lines()
+        .map(json)
+        .collect()
+}
+
+#[test]
+fn f_all_projects_mcp_answers_initialize_and_routes_a_call() {
+    let (dir, _cfg_a, _cfg_b, registry) = rig();
+    let lines = mcp_all_projects(
+        dir.path(),
+        &registry,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_config","arguments":{"project":"beta"}}}"#,
+        ],
+    );
+    assert_eq!(lines.len(), 2);
+
+    // initialize answers as the single-project server does.
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fabricate");
+
+    // The call routes to the named registered project's config: there is
+    // no server config at all, so only the registry could answer.
+    assert_eq!(lines[1]["result"]["isError"], false);
+    assert_eq!(text(&lines, 1)["factory"]["name"], "beta-factory");
 }
