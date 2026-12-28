@@ -2099,6 +2099,21 @@ pub(crate) enum WatchedOutcome {
 /// timeout lives in the watchdog process, so the factory keeps no timer
 /// (RULES.md §1). The deploy hook and the local CI runner share this.
 pub(crate) fn run_watched(command: &[String], dir: &Path, timeout_secs: u64) -> WatchedOutcome {
+    run_watched_env(command, dir, timeout_secs, &[])
+}
+
+/// Spawn `command` (argv, never through a shell) in `dir` with stdin
+/// closed and stdout+stderr captured, under a watchdog process that kills
+/// it after `timeout_secs`, wait for it, and classify its outcome, with
+/// each `(key, value)` set in the child's environment. The timeout lives
+/// in the watchdog process, so the factory keeps no timer (RULES.md §1).
+/// The local CI runner's browser job shares this.
+pub(crate) fn run_watched_env(
+    command: &[String],
+    dir: &Path,
+    timeout_secs: u64,
+    env: &[(String, String)],
+) -> WatchedOutcome {
     let mut spawn = Command::new(&command[0]);
     spawn
         .args(&command[1..])
@@ -2106,6 +2121,9 @@ pub(crate) fn run_watched(command: &[String], dir: &Path, timeout_secs: u64) -> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        spawn.env(key, value);
+    }
     let child = match spawn.spawn() {
         Ok(child) => child,
         Err(e) => {

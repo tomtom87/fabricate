@@ -282,6 +282,46 @@ run that also runs `ci`, where the checks decide and the eval
 result is only stored; records whose jobs do not include `eval`
 carry no `eval` field.
 
+**Browser job (L12c).** When a started record's `jobs` include
+`browser`, the runner runs every configured `[[qa.browser]]` suite
+(`name`, `command`, `browsers`, `viewports`, `visual_diff_baseline`)
+once, headless, in the scratch worktree, with the suite's settings in
+its environment (`FABRICATE_QA_BROWSER_SUITE`, `FABRICATE_QA_BROWSERS`
+(the comma-joined `browsers`), `FABRICATE_QA_VIEWPORTS` (the
+comma-joined `viewports`), `FABRICATE_QA_VISUAL_DIFF_BASELINE` (the
+`visual_diff_baseline`, the empty string when absent), and
+`FABRICATE_QA_ARTIFACT_DIR`), the artifact directory
+`<state_root>/state/qa/<request_id>/browser/<suite name>/` created
+first so the suite stores its screenshots and traces there, through
+the watchdog process with `[deploy] timeout_secs` and the output
+scrubbed of every secret. After the suite exits, the runner reads
+`visual-diffs.json` in that directory (a JSON array of
+`{ "viewport", "browser", "diff_pct", "artifact_url" }`) and lists the
+other files in it (sorted, full paths) as the suite's `artifacts`. The
+record carries `browser: {"status": "ran" | "failed" | "skipped",
+"suites": [{"name", "status": "passed" | "failed" | "skipped",
+"exit_code", "visual_diffs": [...], "artifacts": [...], "reason"}],
+"visual_diffs": [...], "reason"}` — the job's `visual_diffs` is the
+suites' diffs concatenated in suite order. No `[[qa.browser]]` entry
+records `browser: {"status": "skipped", "reason": "no
+[[qa.browser]] configured"}` (with `suites` and `visual_diffs`
+absent); a suite whose command cannot start records that suite
+`skipped` with `exit_code` null and reason `missing tool:
+<command[0]>`; a suite that exits non-zero or is killed records that
+suite `failed`; a `visual-diffs.json` that is not valid records that
+suite `failed` with reason `invalid visual-diffs.json: <error>`; a
+missing `visual-diffs.json` means no visual diffs. The job's `status`
+is `failed` when any suite failed, `skipped` when every suite was
+skipped (with the job's `reason` the first skipped suite's `missing
+tool: <command[0]>`), else `ran`. A failed browser job fails a record
+without a `ci` job (state `failed`, verdict `fail`, an excerpt
+`browser suite failed: <name>` naming the first failed suite) and never
+changes the verdict of a record with `ci`, where the checks decide and
+the browser result is only stored; skipped suites never fail the run; a
+record without a `ci` job and without a failed browser suite ends
+`passed` with verdict `pass`; records whose jobs do not include
+`browser` carry no `browser` field.
+
 The announcements: for `land.requested`, `land.queued` with at least
 `request_id` (plus `slot` when that record is running, and
 `shared_with` when it was deduplicated); for `qa.requested`,

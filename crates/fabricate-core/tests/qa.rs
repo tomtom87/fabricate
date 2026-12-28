@@ -255,6 +255,7 @@ fn land_runs_on_the_reserved_slot_when_background_holds_the_rest() {
         repro_tests: None,
         testgen: None,
         eval: None,
+        browser: None,
     };
     std::fs::write(
         qa_dir.join("qa-000001.json"),
@@ -3459,6 +3460,601 @@ fn eval_job_records_the_calibration_score_and_skips_missing_set() {
     );
 }
 
+/// Browser job (specs/qa-browser-job.md, GH-117, L12c): a started QA
+/// record whose `jobs` include `browser` runs every configured
+/// `[[qa.browser]]` suite once, headless, in the scratch worktree, with
+/// the suite's settings in its environment
+/// (`FABRICATE_QA_BROWSER_SUITE`, `FABRICATE_QA_BROWSERS`,
+/// `FABRICATE_QA_VIEWPORTS`, `FABRICATE_QA_VISUAL_DIFF_BASELINE`,
+/// `FABRICATE_QA_ARTIFACT_DIR`), the artifact directory
+/// `<state_root>/state/qa/<request_id>/browser/<suite name>/` created
+/// first. After the suite exits, the runner reads `visual-diffs.json`
+/// in that directory (a JSON array of
+/// `{ "viewport", "browser", "diff_pct", "artifact_url" }`) and lists
+/// the other files in it as artifacts; it records
+/// `browser: { "status": "ran" | "failed" | "skipped", "suites": [...],
+/// "visual_diffs": [...], "reason" }`. No `[[qa.browser]]` entry
+/// records `browser: { "status": "skipped", "reason": "no
+/// [[qa.browser]] configured" }`; a suite whose command cannot start
+/// records that suite `skipped` with reason `missing tool:
+/// <command[0]>`; a suite that exits non-zero or is killed records that
+/// suite `failed`; a `visual-diffs.json` that is not valid records that
+/// suite `failed` with reason `invalid visual-diffs.json: <error>`; a
+/// missing `visual-diffs.json` means no visual diffs. The job's
+/// `status` is `failed` when any suite failed, else `skipped` when
+/// every suite was skipped, else `ran`. A failed browser job fails a
+/// record without a `ci` job (state `failed`, verdict `fail`, excerpt
+/// naming the failed suite) and never changes the verdict of a record
+/// with `ci`; skipped suites never fail the run; a record without a
+/// `ci` job and without a failed browser suite ends `passed` with
+/// verdict `pass`; records whose jobs do not include `browser` are
+/// unchanged.
+#[test]
+fn browser_job_captures_viewport_diffs_and_skips_unconfigured_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // The env and cwd files the fake suites record, outside the
+    // checkout (the suites run in the scratch worktree, which is
+    // removed after the run).
+    let env_file = root.join("browser-env.txt");
+    let cwd_file = root.join("browser-cwd.txt");
+
+    // A git checkout holding the passing check script and the fake
+    // browser-suite scripts. Each suite records the five
+    // `FABRICATE_QA_*` env vars to `env_file` and its working directory
+    // to `cwd_file`, then behaves per its name.
+    let checkout = root.join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    std::fs::write(checkout.join("run_test.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    write_browser_suite(
+        &checkout,
+        "suite_pass.sh",
+        &env_file,
+        &cwd_file,
+        BROWSER_BODY_PASS,
+    );
+    write_browser_suite(
+        &checkout,
+        "suite_no_diffs.sh",
+        &env_file,
+        &cwd_file,
+        BROWSER_BODY_NO_DIFFS,
+    );
+    write_browser_suite(
+        &checkout,
+        "suite_fail.sh",
+        &env_file,
+        &cwd_file,
+        BROWSER_BODY_FAIL,
+    );
+    write_browser_suite(
+        &checkout,
+        "suite_bad_diffs.sh",
+        &env_file,
+        &cwd_file,
+        BROWSER_BODY_BAD_DIFFS,
+    );
+    git_run(&checkout, &["init", "-q", "-b", "main"]);
+    git_run(&checkout, &["add", "."]);
+    git_run(&checkout, &["commit", "-q", "-m", "fixture"]);
+    git_run(&checkout, &["branch", "browser-branch"]);
+
+    // Submit a request with the given jobs against `browser-branch` on
+    // `state_root` and return its request id. A browser-only request is
+    // a background-class request under `submit`'s default background
+    // list (the config has no `background` key), so it emits no wake
+    // event and must be started by the scheduler; a `ci`-only or
+    // `ci`+`browser` request is an agent check.
+    let submit_jobs = |state_root: &std::path::Path, jobs: Vec<String>| {
+        submit(
+            state_root,
+            &QaRequest {
+                mode: QaMode::Check,
+                r#ref: Some("browser-branch".to_owned()),
+                patch: None,
+                jobs,
+                targets: vec![],
+                project: "qa-browser".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+
+    // The `visual-diffs.json` entries the passing suite writes.
+    let diffs = json!([
+        {
+            "viewport": "1280x800",
+            "browser": "chromium",
+            "diff_pct": 0.42,
+            "artifact_url": "diffs/home-chromium-1280x800.png"
+        },
+        {
+            "viewport": "390x844",
+            "browser": "firefox",
+            "diff_pct": 1.7,
+            "artifact_url": "diffs/home-firefox-390x844.png"
+        }
+    ]);
+
+    // Scenario A: a configured passing suite (browser-only record) ends
+    // the record `passed` with verdict `pass`, the `browser` result with
+    // the suite's and the job's `visual_diffs` equal to the file's
+    // entries (the job's concatenated in suite order) and `artifacts`
+    // the other files in the artifact dir, the env file carrying the
+    // suite's settings, and the suite having run in the scratch
+    // worktree. The slot is cleared and the scratch worktree removed.
+    let state_root = root.join("state");
+    let cfg = browser_job_config(
+        &checkout,
+        &state_root,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_pass.sh"]
+browsers = ["chromium", "firefox"]
+viewports = ["1280x800", "390x844"]
+visual_diff_baseline = "baselines"
+"#,
+    );
+    let browser_id = submit_jobs(&state_root, vec!["browser".to_owned()]);
+
+    // Start the queued record and run every started run to completion.
+    schedule_qa(&state_root, &cfg.qa, 2).unwrap();
+    run_started(&cfg).unwrap();
+
+    // The record ends passed with the stored result. Read it as raw
+    // JSON: the runner's result fields are asserted against the on-disk
+    // contract.
+    let record_path = state_root
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_id}.json"));
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        record["state"],
+        json!("passed"),
+        "the browser record is not `passed`: {record:?}"
+    );
+    assert_eq!(record["verdict"], json!("pass"));
+
+    // The artifact dir is `<state_root>/state/qa/<id>/browser/<suite
+    // name>/`; the suite's `artifacts` are the other files in it (the
+    // two screenshot/trace files, sorted), and the suite's and the
+    // job's `visual_diffs` are the file's entries.
+    let artifact_dir = state_root
+        .join("state")
+        .join("qa")
+        .join(&browser_id)
+        .join("browser")
+        .join("web");
+    let artifacts = json!([
+        artifact_dir
+            .join("home-chromium-1280x800.png")
+            .display()
+            .to_string(),
+        artifact_dir
+            .join("home-chromium-1280x800.trace")
+            .display()
+            .to_string(),
+    ]);
+    assert_eq!(
+        record["browser"],
+        json!({
+            "status": "ran",
+            "suites": [{
+                "name": "web",
+                "status": "passed",
+                "exit_code": 0,
+                "visual_diffs": diffs.clone(),
+                "artifacts": artifacts
+            }],
+            "visual_diffs": diffs
+        }),
+        "the `browser` result differs: {record:?}"
+    );
+
+    // The artifact dir was created and holds the suite's files.
+    assert!(
+        artifact_dir.is_dir(),
+        "the artifact dir was not created: {}",
+        artifact_dir.display()
+    );
+    assert!(
+        artifact_dir.join("visual-diffs.json").is_file(),
+        "the suite did not write `visual-diffs.json`: {}",
+        artifact_dir.display()
+    );
+
+    // The env file carries the suite's settings: the suite name, the
+    // comma-joined browsers, the comma-joined viewports, the baseline,
+    // and the artifact dir.
+    let env = std::fs::read_to_string(&env_file)
+        .unwrap_or_else(|e| panic!("cannot read the env file: {e}"));
+    assert!(
+        env.contains("FABRICATE_QA_BROWSER_SUITE=web\n"),
+        "the env file does not carry the suite name:\n{env}"
+    );
+    assert!(
+        env.contains("FABRICATE_QA_BROWSERS=chromium,firefox\n"),
+        "the env file does not carry the comma-joined browsers:\n{env}"
+    );
+    assert!(
+        env.contains("FABRICATE_QA_VIEWPORTS=1280x800,390x844\n"),
+        "the env file does not carry the comma-joined viewports:\n{env}"
+    );
+    assert!(
+        env.contains("FABRICATE_QA_VISUAL_DIFF_BASELINE=baselines\n"),
+        "the env file does not carry the baseline:\n{env}"
+    );
+    assert!(
+        env.contains(&format!(
+            "FABRICATE_QA_ARTIFACT_DIR={}\n",
+            artifact_dir.display()
+        )),
+        "the env file does not carry the artifact dir:\n{env}"
+    );
+
+    // The suite ran in the scratch worktree.
+    let cwd = std::fs::read_to_string(&cwd_file)
+        .unwrap_or_else(|e| panic!("cannot read the cwd file: {e}"))
+        .trim()
+        .to_owned();
+    let scratch = cfg.worktrees_root().join(format!("qa-{browser_id}"));
+    assert_eq!(
+        cwd,
+        scratch.display().to_string(),
+        "the suite did not run in the scratch worktree: {cwd}"
+    );
+
+    // The slot is cleared and the scratch worktree removed.
+    assert!(
+        record["slot"].is_null(),
+        "the slot is not cleared: {record:?}"
+    );
+    assert!(
+        !scratch.exists(),
+        "the scratch worktree was not removed: {}",
+        scratch.display()
+    );
+
+    // Scenario B: a passing suite that writes no `visual-diffs.json`
+    // ends the record `passed` with verdict `pass`, the suite `passed`
+    // with `visual_diffs == []`.
+    let state_root_b = root.join("state-b");
+    let cfg_b = browser_job_config(
+        &checkout,
+        &state_root_b,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_no_diffs.sh"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let browser_b_id = submit_jobs(&state_root_b, vec!["browser".to_owned()]);
+
+    schedule_qa(&state_root_b, &cfg_b.qa, 2).unwrap();
+    run_started(&cfg_b).unwrap();
+
+    let record_b_path = state_root_b
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_b_id}.json"));
+    let record_b: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_b_path).unwrap()).unwrap();
+    assert_eq!(
+        record_b["state"],
+        json!("passed"),
+        "a passing suite with no diffs must end the record `passed`: {record_b:?}"
+    );
+    assert_eq!(record_b["verdict"], json!("pass"));
+    assert_eq!(
+        record_b["browser"],
+        json!({
+            "status": "ran",
+            "suites": [{
+                "name": "web",
+                "status": "passed",
+                "exit_code": 0,
+                "visual_diffs": [],
+                "artifacts": []
+            }],
+            "visual_diffs": []
+        }),
+        "the `browser` result differs: {record_b:?}"
+    );
+
+    // Scenario C: no `[[qa.browser]]` configured records
+    // `browser == {"status": "skipped", "reason": "no [[qa.browser]]
+    // configured"}` (with `suites` and `visual_diffs` absent), and the
+    // record ends `passed` with verdict `pass`.
+    let state_root_c = root.join("state-c");
+    let cfg_c = browser_job_config(&checkout, &state_root_c, "");
+    let browser_c_id = submit_jobs(&state_root_c, vec!["browser".to_owned()]);
+
+    schedule_qa(&state_root_c, &cfg_c.qa, 2).unwrap();
+    run_started(&cfg_c).unwrap();
+
+    let record_c_path = state_root_c
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_c_id}.json"));
+    let record_c: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_c_path).unwrap()).unwrap();
+    assert_eq!(
+        record_c["state"],
+        json!("passed"),
+        "an unconfigured browser job must not fail the run: {record_c:?}"
+    );
+    assert_eq!(record_c["verdict"], json!("pass"));
+    assert_eq!(
+        record_c["browser"],
+        json!({
+            "status": "skipped",
+            "reason": "no [[qa.browser]] configured"
+        }),
+        "the `browser` result differs: {record_c:?}"
+    );
+    assert!(
+        record_c["browser"].get("suites").is_none(),
+        "an unconfigured browser job carries `suites`: {record_c:?}"
+    );
+    assert!(
+        record_c["browser"].get("visual_diffs").is_none(),
+        "an unconfigured browser job carries `visual_diffs`: {record_c:?}"
+    );
+
+    // Scenario D: a suite whose command cannot start (a missing binary)
+    // records the suite `skipped` with `exit_code` null and reason
+    // `missing tool: <command[0]>`, the job `skipped`, and the record
+    // ends `passed` with verdict `pass` (skipped suites never fail the
+    // run).
+    let state_root_d = root.join("state-d");
+    let cfg_d = browser_job_config(
+        &checkout,
+        &state_root_d,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["fabricate-no-such-browser-tool"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let browser_d_id = submit_jobs(&state_root_d, vec!["browser".to_owned()]);
+
+    schedule_qa(&state_root_d, &cfg_d.qa, 2).unwrap();
+    run_started(&cfg_d).unwrap();
+
+    let record_d_path = state_root_d
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_d_id}.json"));
+    let record_d: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_d_path).unwrap()).unwrap();
+    assert_eq!(
+        record_d["state"],
+        json!("passed"),
+        "a suite that cannot start must not fail the run: {record_d:?}"
+    );
+    assert_eq!(record_d["verdict"], json!("pass"));
+    assert_eq!(
+        record_d["browser"],
+        json!({
+            "status": "skipped",
+            "suites": [{
+                "name": "web",
+                "status": "skipped",
+                "exit_code": null,
+                "visual_diffs": [],
+                "artifacts": [],
+                "reason": "missing tool: fabricate-no-such-browser-tool"
+            }],
+            "visual_diffs": [],
+            "reason": "missing tool: fabricate-no-such-browser-tool"
+        }),
+        "the `browser` result differs: {record_d:?}"
+    );
+
+    // Scenario E: a suite that exits 1 records the suite `failed`, the
+    // job `failed`, and the record ends `failed` with verdict `fail`
+    // and an excerpt naming the failed suite.
+    let state_root_e = root.join("state-e");
+    let cfg_e = browser_job_config(
+        &checkout,
+        &state_root_e,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_fail.sh"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let browser_e_id = submit_jobs(&state_root_e, vec!["browser".to_owned()]);
+
+    schedule_qa(&state_root_e, &cfg_e.qa, 2).unwrap();
+    run_started(&cfg_e).unwrap();
+
+    let record_e_path = state_root_e
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_e_id}.json"));
+    let record_e: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_e_path).unwrap()).unwrap();
+    assert_eq!(
+        record_e["state"],
+        json!("failed"),
+        "a failing suite must fail the record: {record_e:?}"
+    );
+    assert_eq!(record_e["verdict"], json!("fail"));
+    assert_eq!(
+        record_e["browser"],
+        json!({
+            "status": "failed",
+            "suites": [{
+                "name": "web",
+                "status": "failed",
+                "exit_code": 1,
+                "visual_diffs": [],
+                "artifacts": []
+            }],
+            "visual_diffs": []
+        }),
+        "the `browser` result differs: {record_e:?}"
+    );
+    assert_eq!(
+        record_e["excerpt"],
+        json!("browser suite failed: web"),
+        "the excerpt does not name the failed suite: {record_e:?}"
+    );
+
+    // Scenario F: a suite that writes an invalid `visual-diffs.json`
+    // records the suite `failed` with reason `invalid visual-diffs.json:
+    // <error>`, and the record ends `failed` with verdict `fail`.
+    let state_root_f = root.join("state-f");
+    let cfg_f = browser_job_config(
+        &checkout,
+        &state_root_f,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_bad_diffs.sh"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let browser_f_id = submit_jobs(&state_root_f, vec!["browser".to_owned()]);
+
+    schedule_qa(&state_root_f, &cfg_f.qa, 2).unwrap();
+    run_started(&cfg_f).unwrap();
+
+    let record_f_path = state_root_f
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_f_id}.json"));
+    let record_f: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_f_path).unwrap()).unwrap();
+    assert_eq!(
+        record_f["state"],
+        json!("failed"),
+        "an invalid `visual-diffs.json` must fail the record: {record_f:?}"
+    );
+    assert_eq!(record_f["verdict"], json!("fail"));
+    assert_eq!(
+        record_f["browser"]["status"],
+        json!("failed"),
+        "the `browser` result differs: {record_f:?}"
+    );
+    assert_eq!(
+        record_f["browser"]["suites"][0]["status"],
+        json!("failed"),
+        "the suite is not `failed`: {record_f:?}"
+    );
+    let reason_f = record_f["browser"]["suites"][0]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no suite failure reason: {record_f:?}"));
+    assert!(
+        reason_f.starts_with("invalid visual-diffs.json:"),
+        "the reason is not `invalid visual-diffs.json: <error>`: {reason_f}"
+    );
+    assert_eq!(
+        record_f["excerpt"],
+        json!("browser suite failed: web"),
+        "the excerpt does not name the failed suite: {record_f:?}"
+    );
+
+    // Scenario G: a `ci` + `browser` record with a passing check and a
+    // failing suite ends `passed` with verdict `pass` (a failed browser
+    // job never changes the verdict of a record with `ci`) and stores
+    // the `browser` result; a `ci`-only record carries no `browser`
+    // field.
+    let state_root_g = root.join("state-g");
+    let cfg_g = browser_job_config(
+        &checkout,
+        &state_root_g,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_fail.sh"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let browser_g_id = submit_jobs(&state_root_g, vec!["ci".to_owned(), "browser".to_owned()]);
+
+    schedule_qa(&state_root_g, &cfg_g.qa, 2).unwrap();
+    run_started(&cfg_g).unwrap();
+
+    let record_g_path = state_root_g
+        .join("state")
+        .join("qa")
+        .join(format!("{browser_g_id}.json"));
+    let record_g: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_g_path).unwrap()).unwrap();
+    assert_eq!(
+        record_g["state"],
+        json!("passed"),
+        "a failed browser job must not change the verdict of a record with `ci`: {record_g:?}"
+    );
+    assert_eq!(record_g["verdict"], json!("pass"));
+    // The `ci` check ran and passed.
+    let checks_g = record_g["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `checks` on the record: {record_g:?}"));
+    assert_eq!(checks_g.len(), 1, "expected one check, got {checks_g:?}");
+    assert_eq!(checks_g[0]["name"], json!("test"));
+    assert_eq!(checks_g[0]["status"], json!("pass"));
+    // The failed `browser` result is stored.
+    assert_eq!(
+        record_g["browser"]["status"],
+        json!("failed"),
+        "the `browser` result differs: {record_g:?}"
+    );
+    assert_eq!(
+        record_g["browser"]["suites"][0]["status"],
+        json!("failed"),
+        "the suite is not `failed`: {record_g:?}"
+    );
+
+    // A `ci`-only record carries no `browser` field.
+    let state_root_g2 = root.join("state-g2");
+    let cfg_g2 = browser_job_config(
+        &checkout,
+        &state_root_g2,
+        r#"
+[[qa.browser]]
+name = "web"
+command = ["sh", "suite_fail.sh"]
+browsers = ["chromium"]
+viewports = ["1280x800"]
+"#,
+    );
+    let ci_g2_id = submit_jobs(&state_root_g2, vec!["ci".to_owned()]);
+
+    schedule_qa(&state_root_g2, &cfg_g2.qa, 2).unwrap();
+    run_started(&cfg_g2).unwrap();
+
+    let record_g2_path = state_root_g2
+        .join("state")
+        .join("qa")
+        .join(format!("{ci_g2_id}.json"));
+    let record_g2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_g2_path).unwrap()).unwrap();
+    assert_eq!(
+        record_g2["state"],
+        json!("passed"),
+        "the `ci`-only record is not `passed`: {record_g2:?}"
+    );
+    assert!(
+        record_g2.get("browser").is_none(),
+        "the `ci`-only record carries a `browser` field: {record_g2:?}"
+    );
+}
+
 /// A factory config for the deps job test: the same shape as
 /// `runner_config` — the git `checkout`, `fuzz` as the only background
 /// job, one reserved land slot, `slots = 2`, and one `[[qa.checks]]`
@@ -3680,6 +4276,116 @@ command = ["sh", "run_test.sh"]
         co = checkout.display(),
     ))
     .unwrap()
+}
+
+/// A factory config for the browser job test: the same shape as
+/// `eval_job_config` — the git `checkout`, `slots = 2`, one reserved
+/// land slot, one `[[qa.checks]]` entry running `sh run_test.sh` in the
+/// worktree — plus the given `[[qa.browser]]` entries (a TOML fragment,
+/// possibly empty) and the given state root, with no `background` key,
+/// so `browser` keeps its default background class. The scenarios keep
+/// separate state roots beside one checkout.
+fn browser_job_config(
+    checkout: &std::path::Path,
+    state_root: &std::path::Path,
+    browser: &str,
+) -> Config {
+    Config::from_toml_str(&format!(
+        r#"
+[factory]
+name = "qa-ci-runner"
+state_root = "{state}"
+
+[repo]
+forge = "github"
+owner = "o"
+name = "n"
+checkout = "{co}"
+
+[qa]
+enabled = true
+slots = 2
+reserve_land_slots = 1
+{browser}
+[[lanes]]
+name = "qa"
+slots = 2
+stage = "qa"
+
+[[routes]]
+kind = "land.requested"
+lane = "qa"
+
+[[routes]]
+kind = "qa.requested"
+lane = "qa"
+
+[[qa.checks]]
+name = "test"
+command = ["sh", "run_test.sh"]
+"#,
+        state = state_root.display(),
+        co = checkout.display(),
+        browser = browser,
+    ))
+    .unwrap()
+}
+
+/// The body of the passing browser-suite script: it writes
+/// `visual-diffs.json` (two `{viewport, browser, diff_pct,
+/// artifact_url}` entries) plus two screenshot/trace files into
+/// `$FABRICATE_QA_ARTIFACT_DIR`, and exits 0.
+const BROWSER_BODY_PASS: &str = r#"mkdir -p "$FABRICATE_QA_ARTIFACT_DIR"
+cat > "$FABRICATE_QA_ARTIFACT_DIR/visual-diffs.json" <<'JSON'
+[
+  {"viewport": "1280x800", "browser": "chromium", "diff_pct": 0.42, "artifact_url": "diffs/home-chromium-1280x800.png"},
+  {"viewport": "390x844", "browser": "firefox", "diff_pct": 1.7, "artifact_url": "diffs/home-firefox-390x844.png"}
+]
+JSON
+echo 'screenshot' > "$FABRICATE_QA_ARTIFACT_DIR/home-chromium-1280x800.png"
+echo 'trace' > "$FABRICATE_QA_ARTIFACT_DIR/home-chromium-1280x800.trace"
+exit 0"#;
+
+/// The body of the passing browser-suite script that writes no
+/// `visual-diffs.json`: it exits 0, leaving the artifact dir empty.
+const BROWSER_BODY_NO_DIFFS: &str = "exit 0";
+
+/// The body of the failing browser-suite script: it exits 1.
+const BROWSER_BODY_FAIL: &str = "exit 1";
+
+/// The body of the browser-suite script that writes an invalid
+/// `visual-diffs.json`: it writes a non-JSON file and exits 0.
+const BROWSER_BODY_BAD_DIFFS: &str = r#"mkdir -p "$FABRICATE_QA_ARTIFACT_DIR"
+echo '{ not valid json' > "$FABRICATE_QA_ARTIFACT_DIR/visual-diffs.json"
+exit 0"#;
+
+/// A fake browser-suite script in `checkout`: it records the five
+/// `FABRICATE_QA_*` env vars to `env_file` and its working directory to
+/// `cwd_file`, then runs `body`. Invoked as `["sh", <path>]`, so it
+/// needs no execute bit.
+fn write_browser_suite(
+    checkout: &std::path::Path,
+    name: &str,
+    env_file: &std::path::Path,
+    cwd_file: &std::path::Path,
+    body: &str,
+) {
+    let template = r#"#!/bin/sh
+{
+echo "FABRICATE_QA_BROWSER_SUITE=$FABRICATE_QA_BROWSER_SUITE"
+echo "FABRICATE_QA_BROWSERS=$FABRICATE_QA_BROWSERS"
+echo "FABRICATE_QA_VIEWPORTS=$FABRICATE_QA_VIEWPORTS"
+echo "FABRICATE_QA_VISUAL_DIFF_BASELINE=$FABRICATE_QA_VISUAL_DIFF_BASELINE"
+echo "FABRICATE_QA_ARTIFACT_DIR=$FABRICATE_QA_ARTIFACT_DIR"
+} > '__ENV_FILE__'
+pwd > '__CWD_FILE__'
+__BODY__
+"#;
+    let script = template
+        .replace("__ENV_FILE__", &env_file.display().to_string())
+        .replace("__CWD_FILE__", &cwd_file.display().to_string())
+        .replace("__BODY__", body);
+    std::fs::write(checkout.join(name), script).unwrap();
 }
 
 /// A fake blind reviewer script in `root` (beside the checkout): it
