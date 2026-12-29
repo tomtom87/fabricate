@@ -2,6 +2,38 @@
 
 Releases are listed newest first.
 
+## v0.3.1 — 2026-12-29
+
+Fabricate v0.3.1 ships the remaining /land QA jobs — fuzz, testgen, eval,
+headless browser, drop-in QA, baseline/flake tracking, staging & reporting,
+and the Grinder — the Expo/EAS and legacy/custom-stack onboarding, and the
+Pillar 2 live push stream and multiplexed control plane.
+
+- **/land and QA jobs (L6b, L6c, L11–L17)**
+  - L6b #133 (PR #134, `133ae79`): Expo/EAS auto-detect proposes `expo-doctor` and an eas target for Expo/EAS repos.
+  - L6c #135 (PR #136, `c4567c8`, docs `58bf369`): legacy & custom-stack onboarding — JUnit/TAP ingestion and the Jenkins adapter; TAP failure file/line read from the YAML diagnostic block.
+  - L11 #111 (PR #112, `c574f52`): fuzz / property job, runs `[qa] fuzz_cmd` bounded by `fuzz_runs`, saves the crash input and a repro test artifact.
+  - L12a #113 (PR #114, `2e7a574`, review fix `cab591d`): test-writing job, runs `[qa] testgen` for the changed files and stores proposed tests as uncommitted artifacts; `[qa] testgen` config key and a `testgen failed` skip reason.
+  - L12b #115 (PR #116, `28b2a97`): eval job, scores the grill-style eval set through `calibration::score` and records the calibration score.
+  - L12c #117 (PR #118, `34d8668`): headless browser job, runs `[[qa.browser]]` suites headless and records viewport visual diffs against the baseline.
+  - L13a #119 (PR #120, `6c726b1`): drop-in QA library and per-slot env isolation.
+  - L13b #121 (PR #122, `fb8475e`): `fabricated qa init` CLI writes the qa-only config from `qa::init_config`.
+  - L14 #123 (PR #124, `4e74546`): baseline and flake tracker with agent-native failure packets.
+  - L15 #125 (PR #126, `91342a4`): staging and deployment destinations with live verify and rollback hook.
+  - L16a #127 (PR #128, `69c402b`): pluggable reporting, email, webhooks and feed builders.
+  - L16b #129 (PR #130, `5082c1b`): HTTP feeds `GET /api/v1/feed.atom` and `GET /api/v1/notifications`.
+  - L17 #131 (PR #132, `ba5bdcb`, tests `fed747a`): Fabricate's Grinder — coverage + call-tree/DRY hotspots, bench vs main baseline, defensive security audit.
+- **Pillar 2 — live push stream & multiplexed control (1A–1F)**
+  - 1A #137 (PR #138, `2b39390`): SSE event stream with a pure-Rust broadcaster and daemon notify bridge.
+  - 1B #139 (PR #140, `7d22f9a`): wires the Tauri desktop UI to live SSE updates.
+  - 1B #141 (PR #142, `4ad2d84`): Tauri SSE bridge commands for live desktop updates.
+  - 1C #143 (PR #144, `49add06`): multiplexed `--all-projects` MCP routing across registered projects.
+  - 1D #145 (PR #146, `70a382b`): multiplexed control socket across registered projects.
+  - 1E #147 (PR #148, `af4dc59`): remote API principals, roles, project scope and stealth hardening; named `[[remote.principals]]` with roles viewer, agent, operator, super-admin and per-project scope.
+  - 1F #149 (PR #150, `14b83f0`, `b52ec0f`): serves `/healthz` and `/metrics` for systems and repo health, with JSONL telemetry logs.
+
+Pillar 2 slice 1G and pillars 3–5 are not in this release; 1G is deferred to v0.3.2.
+
 ## v0.3.0 — 2026-12-28
 
 Fabricate v0.3.0 ships `/land` with an asynchronous QA department, the impact
