@@ -51,6 +51,9 @@ stage = "plan-writer"
 kind = "spec.linted"
 lane = "plan-writer"
 [[routes]]
+kind = "plan.revise"
+lane = "plan-writer"
+[[routes]]
 kind = "plan.saved"
 lane = "grill"
 ```
@@ -62,3 +65,13 @@ passes the grill's static checks against the real checkout. On findings the
 command runs again with its previous output and the findings; when attempts run
 out nothing is written and `plan.write.escalated` is announced. An existing plan
 file is never overwritten. [flow/F17-plan-writer.md](flow/F17-plan-writer.md).
+
+A `plan.revise` (a failed grill round, with the reviewer's objections in the
+event) is handled by the same stage: the plan writer revises the plan **in
+place**, keeping its `## Grill history`, and re-saves it as `plan.saved` for
+another round. The revision keeps the plan's `Author:` and `Ticket:` (when it
+has them) and is checked the same way; on findings it retries, and when
+attempts run out it is `plan.write.escalated` and the plan is left as the grill
+left it. This is what keeps an unattended run moving: a defective plan is
+revised by the plan writer instead of stalling on the operator lane
+([flow/F6-spec-plan-grill.md](flow/F6-spec-plan-grill.md)).

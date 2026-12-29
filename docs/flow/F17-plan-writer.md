@@ -7,5 +7,11 @@ Code from specs on 2026-12-10. `spec.saved` goes to spec-lint, `spec.linted`
 `plan.approved` to the operator lane. A plan writer that never passes the check
 ends in `plan.write.escalated` with no plan file.
 
+The same `plan-writer` stage handles `plan.revise` too: a failed grill round
+revises the plan in place (keeping its `## Grill history`) and re-saves it as
+`plan.saved`, so an unattended run does not stall on a defective plan. See
+[docs/specs.md](../specs.md) "The grill" and
+[`crates/fabricate-core/tests/plan_revise.rs`](../../crates/fabricate-core/tests/plan_revise.rs).
+
 Not shown here: a real model as plan writer (see
 [qwen-coder.md](../qwen-coder.md) for the real run, if it has been done).

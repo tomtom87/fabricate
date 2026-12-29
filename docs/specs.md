@@ -87,10 +87,14 @@ Each `plan.saved` is one round, in this order:
 
 A failed round is **kept**: the round and its objections are appended to the
 plan's `## Grill history` and to `state/plans/<name>.json`, and the plan goes
-back as `plan.revise` to be **revised in place**, never discarded. After
-`max_rounds` failed rounds (default 2) it is `plan.escalated`. An escalated
-plan is `plan.blocked` until its spec changes (a re-spec), which starts the
-rounds again; the old rounds stay in the history.
+back as `plan.revise` to be **revised in place**, never discarded. Route
+`plan.revise` to a lane with `stage = "plan-writer"` and the plan writer
+revises the plan in place, with the objection in the event, and re-saves it
+as `plan.saved` for another round — an unattended run never stalls on a
+failed round. After `max_rounds` failed rounds (default 2) it is
+`plan.escalated`. An escalated plan is `plan.blocked` until its spec changes
+(a re-spec), which starts the rounds again; the old rounds stay in the
+history.
 
 ## Events and lanes
 
@@ -102,11 +106,12 @@ the job. A one-slot grill lane reviews one plan at a time.
 | Stage | Result events |
 |---|---|
 | `spec-lint` | `spec.linted`, `spec.rejected` (with `findings`) |
+| `plan-writer` | `plan.saved` (a fresh plan from `spec.linted`, or a plan revised in place from `plan.revise`), `plan.write.escalated` (with `findings`) |
 | `grill` | `plan.approved`, `plan.revise`, `plan.escalated`, `plan.oversized`, `plan.blocked`, `plan.reviewer.failed` (with `objections`, `round`, `tokens`, `reason`) |
 
-Route those on in `fabricate.toml`, for example `plan.revise` and
-`spec.rejected` to the planner lane, `plan.approved` to the coder lane,
-`plan.escalated` to an operator lane. See
+Route those on in `fabricate.toml`, for example `spec.linted` and
+`plan.revise` to the plan-writer lane, `spec.rejected` to the planner lane,
+`plan.approved` to the coder lane, `plan.escalated` to an operator lane. See
 `crates/fabricate-daemon/tests/flow_spec_grill.rs` for a full config.
 
 When a plan is approved or re-saved, its stale `plan.revise` and
