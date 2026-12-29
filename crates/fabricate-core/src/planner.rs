@@ -5,8 +5,10 @@
 //! prompt on stdin: the issue, the spec format, and — on a retry — the
 //! previous output and the lint findings under `## Fix these`, so the
 //! planner revises its own spec in place and never starts over. What the
-//! command prints is linted with the `[specs] limits` (timers included);
-//! a clean spec is saved to `<checkout>/<[specs] dir>/<name>.md` and an
+//! command prints is linted with the `[specs] limits` (timers included),
+//! and a guard entry that is marked (new) or is not in the checkout is a
+//! finding too: a guard is an existing test that must keep passing. A
+//! clean spec is saved to `<checkout>/<[specs] dir>/<name>.md` and an
 //! existing file is never overwritten. When `max_attempts` (default 2) run
 //! out, nothing is written and the findings escalate.
 
@@ -17,8 +19,9 @@ use std::process::{Command, Stdio};
 
 use crate::atomic::write_bytes_atomic;
 use crate::config::Config;
+use crate::grill::repo_path;
 use crate::readiness;
-use crate::spec::{lint, Spec};
+use crate::spec::{lint, Finding, Spec};
 
 /// The spec format the prompt hands to the planner: the template from
 /// docs/specs.md "Spec format" and the key limits in one paragraph.
@@ -175,6 +178,53 @@ pub(crate) fn retry_prompt(first: &str, previous: &str, findings: &[String]) -> 
     p
 }
 
+/// Guard entries the checkout cannot satisfy: a guard is an existing test
+/// that must keep passing, so it may not be marked (new), and its file
+/// must exist in the checkout. A `file::test` guard names the file part.
+/// The pure lint is repository-independent, so this check lives here.
+fn guard_findings(checkout: &Path, spec: &Spec) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for f in spec.files.iter().filter(|f| f.guard) {
+        if f.new {
+            out.push(Finding {
+                rule: "guard",
+                message: format!(
+                    "{} is marked (new): a guard is an existing test that must keep passing, \
+                     not a new file",
+                    f.path
+                ),
+            });
+            continue;
+        }
+        let file = f
+            .path
+            .split_once("::")
+            .map_or(f.path.as_str(), |(file, _)| file)
+            .trim_end_matches('/');
+        let path = match repo_path(checkout, file) {
+            Ok(p) => p,
+            Err(e) => {
+                out.push(Finding {
+                    rule: "guard",
+                    message: e,
+                });
+                continue;
+            }
+        };
+        if !path.exists() {
+            out.push(Finding {
+                rule: "guard",
+                message: format!(
+                    "{} does not exist in the checkout: a guard is an existing test that must \
+                     keep passing",
+                    f.path
+                ),
+            });
+        }
+    }
+    out
+}
+
 /// Turn `issue_file` into a spec: run the `[planner] command`, lint what it
 /// prints, retry with the findings, and save a clean spec.
 pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, PlannerError> {
@@ -212,7 +262,8 @@ pub fn plan_spec(cfg: &Config, issue_file: &Path) -> Result<PlannerOutcome, Plan
             continue;
         }
         let spec = Spec::parse(&text);
-        let bad = lint(&spec, &limits);
+        let mut bad = lint(&spec, &limits);
+        bad.extend(guard_findings(checkout, &spec));
         if bad.is_empty() {
             // The `title` rule guarantees a name when the lint is clean.
             let name = spec.name.expect("a clean spec has a name");
