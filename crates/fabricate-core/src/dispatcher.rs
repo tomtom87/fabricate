@@ -187,6 +187,9 @@ impl Dispatcher {
         if event::is_system_kind(&event.kind) {
             return self.handle_scheduler(path, &file, &event);
         }
+        // GH-19: a plan.approved or plan.saved supersedes the plan's stale
+        // operator jobs before the event is routed (or rejected).
+        self.clear_superseded_plan_jobs(&event)?;
         let Some(lane) = self
             .router
             .lane_for(&event.kind)
@@ -223,6 +226,89 @@ impl Dispatcher {
             .iter()
             .find(|l| l.name == "operator" && l.stage.is_none())
             .map(|l| l.name.as_str())
+    }
+
+    /// GH-19: a `plan.approved` or `plan.saved` supersedes the plan's stale
+    /// `plan.revise` and `plan.escalated` jobs on the stageless `operator`
+    /// lane. A job is removed only if its archived original event is
+    /// readable, is the job's own, and names the same plan; everything else
+    /// (other plans, other lanes, other kinds) is left untouched. A replay
+    /// of the triggering event clears nothing. When a running job is
+    /// removed and queued jobs remain, the freed slot is filled through the
+    /// normal scheduler.
+    fn clear_superseded_plan_jobs(&self, event: &Event) -> Result<(), DispatchError> {
+        if !matches!(event.kind.as_str(), "plan.approved" | "plan.saved") {
+            return Ok(());
+        }
+        // The triggering event must name a plan.
+        let Some(plan) = event
+            .payload
+            .get("plan")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        // A replay of an already-processed event clears nothing.
+        if self
+            .inbox
+            .processed_dir()
+            .join(format!("event-{}.json", event.id))
+            .exists()
+        {
+            return Ok(());
+        }
+        // Only a stageless operator lane is cleared.
+        if !self
+            .cfg
+            .lanes
+            .iter()
+            .any(|l| l.name == "operator" && l.stage.is_none())
+        {
+            return Ok(());
+        }
+        let state = self.lanes.load("operator")?;
+        let mut stale = Vec::new();
+        for job in state
+            .queued
+            .iter()
+            .chain(state.running.iter().map(|r| &r.job))
+        {
+            if !matches!(job.kind.as_str(), "plan.revise" | "plan.escalated") {
+                continue;
+            }
+            // The job's original event, archived when it was routed.
+            let file = self
+                .inbox
+                .processed_dir()
+                .join(format!("event-{}.json", job.event_id));
+            let Ok(orig) = self.inbox.read(&file) else {
+                continue;
+            };
+            // The file must be this job's own event.
+            if orig.id != job.event_id || orig.kind != job.kind {
+                continue;
+            }
+            if orig.payload.get("plan").and_then(|v| v.as_str()) == Some(plan) {
+                stale.push(job.event_id.clone());
+            }
+        }
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let freed_slot = state
+            .running
+            .iter()
+            .any(|r| stale.contains(&r.job.event_id));
+        self.lanes.remove_jobs("operator", &stale)?;
+        if freed_slot {
+            // The freed slot is the event: the scheduler fills it.
+            if let Some(first) = self.lanes.load("operator")?.queued.first() {
+                self.inbox
+                    .emit(&Event::job_queued("operator", &first.event_id))?;
+            }
+        }
+        Ok(())
     }
 
     fn reject(&self, path: &Path, file: &str, reason: String) -> Result<Outcome, DispatchError> {

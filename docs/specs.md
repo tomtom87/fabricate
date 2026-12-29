@@ -109,6 +109,14 @@ Route those on in `fabricate.toml`, for example `plan.revise` and
 `plan.escalated` to an operator lane. See
 `crates/fabricate-daemon/tests/flow_spec_grill.rs` for a full config.
 
+When a plan is approved or re-saved, its stale `plan.revise` and
+`plan.escalated` jobs on the stageless `operator` lane are cleared: the
+`plan.approved` or `plan.saved` event (matched by its `plan` payload)
+removes those jobs before the event is routed or rejected, so an approved
+plan does not leave its superseded revisions waiting for an operator. Jobs
+for other plans, other lanes, or other kinds are untouched, and a freed
+slot is filled through the normal scheduler.
+
 ## Not built yet
 
 - Fabricate does not write specs or plans, or commit them: a planner does

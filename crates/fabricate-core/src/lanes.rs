@@ -273,6 +273,22 @@ impl LaneStore {
         Ok(fin)
     }
 
+    /// Remove the jobs with the given event ids from `lane` in one atomic
+    /// save, preserving the order of the remaining jobs. Writes nothing if
+    /// none of the ids is present.
+    pub fn remove_jobs(&self, lane: &str, event_ids: &[String]) -> Result<(), LaneError> {
+        let mut state = self.load(lane)?;
+        let before = state.queued.len() + state.running.len();
+        state.queued.retain(|j| !event_ids.contains(&j.event_id));
+        state
+            .running
+            .retain(|r| !event_ids.contains(&r.job.event_id));
+        if state.queued.len() + state.running.len() == before {
+            return Ok(());
+        }
+        self.save(&state)
+    }
+
     /// Every lane's state, in config order.
     pub fn snapshot(&self) -> Result<Vec<LaneState>, LaneError> {
         self.reader.snapshot()

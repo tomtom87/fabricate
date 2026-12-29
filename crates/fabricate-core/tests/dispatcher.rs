@@ -185,6 +185,16 @@ fn running_ids(disp: &Dispatcher, lane: &str) -> Vec<String> {
         .collect()
 }
 
+fn queued_ids(disp: &Dispatcher, lane: &str) -> Vec<String> {
+    disp.lanes()
+        .load(lane)
+        .unwrap()
+        .queued
+        .iter()
+        .map(|j| j.event_id.clone())
+        .collect()
+}
+
 #[test]
 fn a_queued_job_is_claimed_when_the_slot_is_free() {
     let (_d, disp) = setup();
@@ -595,4 +605,102 @@ fn other_unrouted_kinds_stay_rejected_even_with_an_operator_lane() {
         "only watchdog.stuck falls back: {out:?}"
     );
     assert!(lane_job_ids(&disp, "operator").is_empty());
+}
+
+// ---- GH-19: plan.approved / plan.saved clear superseded plan jobs from operator ----
+
+const PLAN_A: &str = "plans/a.md";
+const PLAN_B: &str = "plans/b.md";
+
+/// Routes that send the superseded plan kinds to the operator lane.
+const PLAN_ROUTES: &str = "\
+[[routes]]
+kind = \"plan.escalated\"
+lane = \"operator\"
+[[routes]]
+kind = \"plan.revise\"
+lane = \"operator\"";
+
+fn emit_plan(disp: &Dispatcher, kind: &str, plan: &str) -> String {
+    let ev = Event::new(kind, "grill", json!({ "plan": plan })).unwrap();
+    disp.inbox().emit(&ev).unwrap();
+    ev.id
+}
+
+#[test]
+fn approval_clears_superseded_plan_jobs_from_operator() {
+    let routes = format!(
+        "{PLAN_ROUTES}\n\
+         [[routes]]\nkind = \"pm.review.requested\"\nlane = \"operator\"\n\
+         [[routes]]\nkind = \"plan.approved\"\nlane = \"coder\""
+    );
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{OPERATOR_LANE}"), &routes);
+    let esc_a = emit_plan(&disp, "plan.escalated", PLAN_A);
+    let rev_a = emit_plan(&disp, "plan.revise", PLAN_A);
+    let rev_b = emit_plan(&disp, "plan.revise", PLAN_B);
+    let pm_a = emit_plan(&disp, "pm.review.requested", PLAN_A);
+    disp.drain().unwrap();
+    // One slot: the first runs, the rest wait, in emit order.
+    assert_eq!(running_ids(&disp, "operator"), vec![esc_a.clone()]);
+    assert_eq!(
+        queued_ids(&disp, "operator"),
+        vec![rev_a.clone(), rev_b.clone(), pm_a.clone()]
+    );
+
+    let app_id = emit_plan(&disp, "plan.approved", PLAN_A);
+    disp.drain().unwrap();
+
+    // A's stale jobs are gone; B's revise and the pm.review job remain.
+    let jobs = lane_job_ids(&disp, "operator");
+    assert!(
+        !jobs.contains(&esc_a),
+        "the escalated job is gone: {jobs:?}"
+    );
+    assert!(!jobs.contains(&rev_a), "the revise job is gone: {jobs:?}");
+    assert!(jobs.contains(&rev_b), "plan B's revise remains: {jobs:?}");
+    assert!(
+        jobs.contains(&pm_a),
+        "pm.review.requested remains: {jobs:?}"
+    );
+    // The freed slot is filled through the normal scheduler.
+    assert_eq!(running_ids(&disp, "operator"), vec![rev_b.clone()]);
+    assert_eq!(queued_ids(&disp, "operator"), vec![pm_a.clone()]);
+    // The approval itself is routed to the coder lane, untouched.
+    assert!(lane_job_ids(&disp, "coder").contains(&app_id));
+}
+
+#[test]
+fn plan_saved_clears_the_same_way_even_without_a_route() {
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{OPERATOR_LANE}"), PLAN_ROUTES);
+    let esc_a = emit_plan(&disp, "plan.escalated", PLAN_A);
+    let rev_a = emit_plan(&disp, "plan.revise", PLAN_A);
+    disp.drain().unwrap();
+    assert_eq!(running_ids(&disp, "operator"), vec![esc_a.clone()]);
+    assert_eq!(queued_ids(&disp, "operator"), vec![rev_a.clone()]);
+
+    // plan.saved has no route: it is rejected, but the cleanup still runs.
+    let saved = Event::new("plan.saved", "grill", json!({ "plan": PLAN_A })).unwrap();
+    disp.inbox().emit(&saved).unwrap();
+    disp.drain().unwrap();
+    assert!(disp.inbox().rejected_dir().join(saved.file_name()).exists());
+    // A's stale jobs are gone.
+    assert!(lane_job_ids(&disp, "operator").is_empty());
+}
+
+#[test]
+fn an_approval_missing_a_plan_clears_nothing() {
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{OPERATOR_LANE}"), PLAN_ROUTES);
+    let esc_a = emit_plan(&disp, "plan.escalated", PLAN_A);
+    let rev_a = emit_plan(&disp, "plan.revise", PLAN_A);
+    disp.drain().unwrap();
+    assert_eq!(running_ids(&disp, "operator"), vec![esc_a.clone()]);
+    assert_eq!(queued_ids(&disp, "operator"), vec![rev_a.clone()]);
+
+    // An approval with no plan in the payload clears nothing.
+    let app = Event::new("plan.approved", "grill", json!({})).unwrap();
+    disp.inbox().emit(&app).unwrap();
+    disp.drain().unwrap();
+    // Both jobs are still there.
+    assert_eq!(running_ids(&disp, "operator"), vec![esc_a.clone()]);
+    assert_eq!(queued_ids(&disp, "operator"), vec![rev_a.clone()]);
 }
