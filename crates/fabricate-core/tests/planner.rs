@@ -122,6 +122,10 @@ fn rig(body: Option<&str>) -> Rig {
     let tools = tempfile::tempdir().unwrap();
     let checkout = dir.path().join("checkout");
     std::fs::create_dir(&checkout).unwrap();
+    // The fixtures' guard file: a guard is an existing test, so the rig
+    // creates it on disk.
+    std::fs::create_dir_all(checkout.join("tests")).unwrap();
+    std::fs::write(checkout.join("tests/worktree.rs"), "// the rig's guard\n").unwrap();
     let issue = dir.path().join("issue.md");
     std::fs::write(
         &issue,
@@ -342,4 +346,217 @@ fn the_planner_prompt_names_the_factory_test_runner() {
     let p = r.prompt(1);
     assert!(p.contains("Language: rust"), "{p}");
     assert!(p.contains("cargo test --test {stem} {test}"), "{p}");
+}
+
+/// A spec whose `Guard:` line is marked (new), in every marker order: a
+/// guard is an existing test, so the planner rejects it and retries with
+/// the finding.
+#[test]
+fn a_guard_marked_new_is_retried_and_then_saved() {
+    for guard in [
+        "Guard: tests/beam.test.js (new)",
+        "Guard: tests/beam.test.js (new) (guard)",
+    ] {
+        let bad = GOOD.replace("Guard: tests/worktree.rs", guard);
+        let r = rig(Some(&retry_body(&bad, GOOD)));
+        let out = r.plan().unwrap();
+        assert_eq!(
+            out,
+            PlannerOutcome::Saved {
+                spec: "specs/close-ticket.md".into(),
+                name: "close-ticket".into(),
+                attempts: 2,
+            },
+            "guard line {guard:?}"
+        );
+        let p2 = r.prompt(2);
+        assert!(
+            p2.contains("- guard: tests/beam.test.js is marked (new)"),
+            "{p2}"
+        );
+    }
+}
+
+/// A `Files:` entry marked (guard) and (new), in either marker order.
+#[test]
+fn a_guard_file_entry_marked_new_in_either_order_is_retried_and_then_saved() {
+    for entry in [
+        "- tests/beam.test.js (new) (guard)",
+        "- tests/beam.test.js (guard) (new)",
+    ] {
+        let bad = GOOD.replace(
+            "- tests/tickets.rs",
+            &format!("{entry}\n- tests/tickets.rs"),
+        );
+        let r = rig(Some(&retry_body(&bad, GOOD)));
+        let out = r.plan().unwrap();
+        assert_eq!(
+            out,
+            PlannerOutcome::Saved {
+                spec: "specs/close-ticket.md".into(),
+                name: "close-ticket".into(),
+                attempts: 2,
+            },
+            "entry {entry:?}"
+        );
+        let p2 = r.prompt(2);
+        assert!(
+            p2.contains("- guard: tests/beam.test.js is marked (new)"),
+            "{p2}"
+        );
+    }
+}
+
+/// The observed bug: the spec lists the guard as (new) under `Files:` and
+/// names it on the `Guard:` line, so the guard is not in the checkout.
+#[test]
+fn a_new_file_that_is_also_a_guard_is_retried_and_then_saved() {
+    let bad = GOOD.replace(
+        "- tests/tickets.rs\nGuard: tests/worktree.rs",
+        "- tests/tickets.rs\n- tests/beam.test.js (new)\nGuard: tests/beam.test.js",
+    );
+    let r = rig(Some(&retry_body(&bad, GOOD)));
+    let out = r.plan().unwrap();
+    assert_eq!(
+        out,
+        PlannerOutcome::Saved {
+            spec: "specs/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 2,
+        }
+    );
+    let p2 = r.prompt(2);
+    assert!(
+        p2.contains("- guard: tests/beam.test.js does not exist in the checkout"),
+        "{p2}"
+    );
+}
+
+#[test]
+fn a_guard_that_is_not_in_the_checkout_is_retried_and_then_saved() {
+    let bad = GOOD.replace("Guard: tests/worktree.rs", "Guard: tests/beam.test.js");
+    let r = rig(Some(&retry_body(&bad, GOOD)));
+    let out = r.plan().unwrap();
+    assert_eq!(
+        out,
+        PlannerOutcome::Saved {
+            spec: "specs/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 2,
+        }
+    );
+    let p2 = r.prompt(2);
+    assert!(p2.contains("## Fix these"), "{p2}");
+    // Revise in place: the retry prompt carries the previous attempt.
+    assert!(p2.contains(bad.trim()), "{p2}");
+    assert!(
+        p2.contains("- guard: tests/beam.test.js does not exist in the checkout"),
+        "{p2}"
+    );
+}
+
+#[test]
+fn a_persistent_guard_finding_escalates_and_writes_nothing() {
+    let bad = GOOD.replace("Guard: tests/worktree.rs", "Guard: tests/beam.test.js");
+    let r = rig(Some(&echo_body(&bad)));
+    match r.plan().unwrap() {
+        PlannerOutcome::Escalated { attempts, findings } => {
+            assert_eq!(attempts, 2);
+            assert_eq!(findings.len(), 2);
+            for f in &findings {
+                assert_eq!(f.len(), 1);
+                assert!(
+                    f[0].starts_with("guard: tests/beam.test.js does not exist in the checkout"),
+                    "{}",
+                    f[0]
+                );
+            }
+        }
+        other => panic!("expected escalation, got {other:?}"),
+    }
+    assert!(!r.checkout.join("specs").exists(), "nothing is written");
+    assert_eq!(r.n_prompts(), 2);
+}
+
+#[test]
+fn a_guard_outside_the_checkout_is_rejected() {
+    let bad = GOOD.replace("Guard: tests/worktree.rs", "Guard: ../outside.js");
+    let r = rig(Some(&retry_body(&bad, GOOD)));
+    let out = r.plan().unwrap();
+    assert_eq!(
+        out,
+        PlannerOutcome::Saved {
+            spec: "specs/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 2,
+        }
+    );
+    let p2 = r.prompt(2);
+    assert!(
+        p2.contains("guard: `../outside.js` must be a relative path inside the repo"),
+        "{p2}"
+    );
+}
+
+#[test]
+fn valid_existing_guards_pass_on_the_first_attempt() {
+    for guard in [
+        "Guard: tests/worktree.rs",
+        "Guard: none",
+        "Guard: tests/worktree.rs, tests/worktree.rs",
+    ] {
+        let spec = GOOD.replace("Guard: tests/worktree.rs", guard);
+        let r = rig(Some(&echo_body(&spec)));
+        let out = r.plan().unwrap();
+        assert_eq!(
+            out,
+            PlannerOutcome::Saved {
+                spec: "specs/close-ticket.md".into(),
+                name: "close-ticket".into(),
+                attempts: 1,
+            },
+            "guard line {guard:?}"
+        );
+        assert_eq!(r.n_prompts(), 1, "guard line {guard:?}");
+    }
+}
+
+#[test]
+fn equivalent_guard_paths_are_normalized() {
+    for guard in [
+        "Guard: ./tests/worktree.rs",
+        "Guard: `tests/worktree.rs`",
+        "Guard: `./tests/worktree.rs`",
+    ] {
+        let spec = GOOD.replace("Guard: tests/worktree.rs", guard);
+        let r = rig(Some(&echo_body(&spec)));
+        let out = r.plan().unwrap();
+        assert_eq!(
+            out,
+            PlannerOutcome::Saved {
+                spec: "specs/close-ticket.md".into(),
+                name: "close-ticket".into(),
+                attempts: 1,
+            },
+            "guard line {guard:?}"
+        );
+    }
+}
+
+#[test]
+fn a_guard_naming_an_existing_file_test_passes() {
+    let spec = GOOD.replace(
+        "Guard: tests/worktree.rs",
+        "Guard: tests/worktree.rs::keeps_passing",
+    );
+    let r = rig(Some(&echo_body(&spec)));
+    let out = r.plan().unwrap();
+    assert_eq!(
+        out,
+        PlannerOutcome::Saved {
+            spec: "specs/close-ticket.md".into(),
+            name: "close-ticket".into(),
+            attempts: 1,
+        }
+    );
 }
