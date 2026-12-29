@@ -110,7 +110,13 @@ pending_grace_secs = 300   # 0 = do not look for unserved lanes
 ```
 
 Route `watchdog.stuck` to a lane (for example an `operator` lane, which has no
-`stage` and only holds the job) to see it in `fabricated state`.
+`stage` and only holds the job) to see it in `fabricated state`. If no route
+matches it, the dispatcher falls back to a lane named `operator` with no
+`stage` when the config defines one: the event is enqueued there and
+announced `job.queued` like any routed event, then archived as processed.
+An explicit route or a glob (such as `watchdog.*` or `*`) always wins over
+the fallback. With no such operator lane, or one that has a `stage`, the
+event is rejected as before with a "no route" reason.
 
 ## Not built
 

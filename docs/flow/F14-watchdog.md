@@ -14,6 +14,7 @@ Design: [docs/watchdog.md](../watchdog.md).
 | `f14_orders_waiting_with_no_worker_running_are_reported_and_a_worker_clears_it` | a queued order with no worker is fine inside the grace and `unserved` after it (lane, count, kinds, no worker running), exit non-zero, announced once, shown in `state`, left untouched; `--pending-grace 0` turns it off; a `work --drain` takes the order and leaves no registration, and the next check is clean |
 | `f14_a_running_worker_is_on_record_and_serves_its_lane` | `fabricated work coder` writes its pid and start time under `state/work/coder/workers/`; with it running the check is clean |
 | `f14_a_healthy_factory_is_a_clean_check_and_the_threshold_is_configurable` | nothing active is a clean check (exit zero, no event); a bad `--max-age` is refused |
+| `unrouted_watchdog_stuck_defaults_to_operator` and its siblings, in [`crates/fabricate-core/tests/dispatcher.rs`](../../crates/fabricate-core/tests/dispatcher.rs) | with no route for `watchdog.stuck`, the dispatcher falls back to a stageless `operator` lane: the event is enqueued there, announced `job.queued`, and archived processed; an explicit route or a glob (`watchdog.*`) still wins over the fallback, and without such a lane (or with a staged `operator` lane) `watchdog.stuck` is rejected as before, as are other unrouted kinds |
 
 The slow-worker and unserved-lane cases each wait about two seconds in the test harness, past a
 one second threshold; the watchdog itself, like every other part of the

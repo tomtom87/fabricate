@@ -187,7 +187,11 @@ impl Dispatcher {
         if event::is_system_kind(&event.kind) {
             return self.handle_scheduler(path, &file, &event);
         }
-        let Some(lane) = self.router.lane_for(&event.kind) else {
+        let Some(lane) = self
+            .router
+            .lane_for(&event.kind)
+            .or_else(|| self.watchdog_fallback(&event.kind))
+        else {
             let reason = format!("no route for kind `{}`", event.kind);
             self.inbox.mark_rejected(path, &reason)?;
             return Ok(Outcome::Rejected { file, reason });
@@ -203,6 +207,22 @@ impl Dispatcher {
             lane: lane.to_owned(),
             new_job,
         })
+    }
+
+    /// GH-18: an unrouted `watchdog.stuck` still reaches the operator. When
+    /// the kind is exactly `watchdog.stuck`, no configured route matched,
+    /// and the config names a lane `operator` with no stage, that lane takes
+    /// the event through the normal path. A staged or absent operator lane,
+    /// or any other kind, leaves it to the "no route" rejection.
+    fn watchdog_fallback(&self, kind: &str) -> Option<&str> {
+        if kind != "watchdog.stuck" {
+            return None;
+        }
+        self.cfg
+            .lanes
+            .iter()
+            .find(|l| l.name == "operator" && l.stage.is_none())
+            .map(|l| l.name.as_str())
     }
 
     fn reject(&self, path: &Path, file: &str, reason: String) -> Result<Outcome, DispatchError> {

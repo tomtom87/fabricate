@@ -465,3 +465,134 @@ fn apply_config_changed_with_an_invalid_file_rejects_and_keeps_the_config() {
     let p = disp.inbox().emit(&old).unwrap();
     assert!(matches!(disp.handle(&p).unwrap(), Outcome::Routed { .. }));
 }
+
+// ---- GH-18: an unrouted watchdog.stuck falls back to a stageless operator lane ----
+
+const CODE_LANE: &str = "[[lanes]]\nname = \"coder\"\nslots = 1";
+const OPERATOR_LANE: &str = "[[lanes]]\nname = \"operator\"\nslots = 1";
+const STAGED_OPERATOR_LANE: &str = "[[lanes]]\nname = \"operator\"\nslots = 1\nstage = \"code\"";
+const SPEC_ROUTE: &str = "[[routes]]\nkind = \"spec.saved\"\nlane = \"coder\"";
+
+/// A dispatcher built from arbitrary lane and route TOML, so the fallback
+/// can be tested with or without an operator lane, staged or not.
+fn setup_lanes(lanes: &str, routes: &str) -> (tempfile::TempDir, Dispatcher) {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        r#"
+[factory]
+name = "t"
+state_root = "{}"
+
+{lanes}
+
+{routes}
+"#,
+        dir.path().display()
+    );
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let d = Dispatcher::open(&cfg).unwrap();
+    (dir, d)
+}
+
+/// Every job id on `lane`, running or queued.
+fn lane_job_ids(disp: &Dispatcher, lane: &str) -> Vec<String> {
+    let st = disp.lanes().load(lane).unwrap();
+    st.running
+        .iter()
+        .map(|r| r.job.event_id.clone())
+        .chain(st.queued.iter().map(|j| j.event_id.clone()))
+        .collect()
+}
+
+#[test]
+fn unrouted_watchdog_stuck_defaults_to_operator() {
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{OPERATOR_LANE}"), SPEC_ROUTE);
+    let ev = Event::new("watchdog.stuck", "watchdog", json!({"count": 1})).unwrap();
+    disp.inbox().emit(&ev).unwrap();
+    let outs = disp.drain().unwrap();
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Outcome::Routed { ref lane, .. } if lane == "operator")),
+        "an unrouted watchdog.stuck falls back to the operator lane: {outs:?}"
+    );
+    // Archived as processed, not rejected.
+    assert!(disp.inbox().processed_dir().join(ev.file_name()).exists());
+    assert!(!disp.inbox().rejected_dir().join(ev.file_name()).exists());
+    // Visible on the operator lane.
+    assert!(lane_job_ids(&disp, "operator").contains(&ev.id));
+}
+
+#[test]
+fn an_explicit_route_wins_over_the_operator_fallback() {
+    let (_d, disp) = setup_lanes(
+        &format!("{CODE_LANE}\n{OPERATOR_LANE}"),
+        &format!("{SPEC_ROUTE}\n[[routes]]\nkind = \"watchdog.stuck\"\nlane = \"coder\""),
+    );
+    let ev = Event::new("watchdog.stuck", "watchdog", json!({})).unwrap();
+    disp.inbox().emit(&ev).unwrap();
+    let outs = disp.drain().unwrap();
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Outcome::Routed { ref lane, .. } if lane == "coder")),
+        "an explicit route wins over the fallback: {outs:?}"
+    );
+    assert!(lane_job_ids(&disp, "operator").is_empty());
+    assert!(lane_job_ids(&disp, "coder").contains(&ev.id));
+}
+
+#[test]
+fn a_glob_route_wins_over_the_operator_fallback() {
+    let (_d, disp) = setup_lanes(
+        &format!("{CODE_LANE}\n{OPERATOR_LANE}"),
+        &format!("{SPEC_ROUTE}\n[[routes]]\nkind = \"watchdog.*\"\nlane = \"coder\""),
+    );
+    let ev = Event::new("watchdog.stuck", "watchdog", json!({})).unwrap();
+    disp.inbox().emit(&ev).unwrap();
+    let outs = disp.drain().unwrap();
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Outcome::Routed { ref lane, .. } if lane == "coder")),
+        "a glob route wins over the fallback: {outs:?}"
+    );
+    assert!(lane_job_ids(&disp, "operator").is_empty());
+    assert!(lane_job_ids(&disp, "coder").contains(&ev.id));
+}
+
+#[test]
+fn watchdog_stuck_is_rejected_without_an_operator_lane() {
+    let (_d, disp) = setup(); // only a coder lane, no operator
+    let ev = Event::new("watchdog.stuck", "watchdog", json!({})).unwrap();
+    let path = disp.inbox().emit(&ev).unwrap();
+    let out = disp.handle(&path).unwrap();
+    assert!(
+        matches!(out, Outcome::Rejected { ref reason, .. } if reason.contains("no route")),
+        "without an operator lane watchdog.stuck is still rejected: {out:?}"
+    );
+    assert!(disp.inbox().rejected_dir().join(ev.file_name()).exists());
+}
+
+#[test]
+fn watchdog_stuck_is_rejected_when_the_operator_lane_has_a_stage() {
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{STAGED_OPERATOR_LANE}"), SPEC_ROUTE);
+    let ev = Event::new("watchdog.stuck", "watchdog", json!({})).unwrap();
+    let path = disp.inbox().emit(&ev).unwrap();
+    let out = disp.handle(&path).unwrap();
+    assert!(
+        matches!(out, Outcome::Rejected { ref reason, .. } if reason.contains("no route")),
+        "a staged operator lane does not take the fallback: {out:?}"
+    );
+    assert!(disp.inbox().rejected_dir().join(ev.file_name()).exists());
+}
+
+#[test]
+fn other_unrouted_kinds_stay_rejected_even_with_an_operator_lane() {
+    let (_d, disp) = setup_lanes(&format!("{CODE_LANE}\n{OPERATOR_LANE}"), SPEC_ROUTE);
+    let ev = Event::new("issue.opened", "t", json!({})).unwrap();
+    let path = disp.inbox().emit(&ev).unwrap();
+    let out = disp.handle(&path).unwrap();
+    assert!(
+        matches!(out, Outcome::Rejected { ref reason, .. } if reason.contains("no route")),
+        "only watchdog.stuck falls back: {out:?}"
+    );
+    assert!(lane_job_ids(&disp, "operator").is_empty());
+}
