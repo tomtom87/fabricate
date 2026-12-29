@@ -8,7 +8,15 @@ yolo`); `QWEN_CODER_CMD` names the CLI (default `qwen`) and `QWEN_CODER_ARGS`
 adds flags. [`remote-coder`](../examples/qwen-coder/remote-coder) runs any coder
 command on another machine over ssh: it ships the worktree (tracked and untracked files git does not ignore, plus `.fabricate/` with the brief; not `.git` and not gitignored build output such as `target/`),
 runs the command there with the brief and the `FABRICATE_*` env, and copies
-changed, new and deleted files back. Their tests are
+changed, new and deleted files back. For a grill review (when
+`FABRICATE_GRILL_ROUND` is set), it first appends a short report on the factory
+host — the machine it runs on, where tests and gates run — under a
+`## Factory host` heading: the OS/arch and which of a fixed list of commands
+and python3 modules are available. The reviewer is told to judge tool
+availability from that report, not from the remote host it reviews on, so an
+older separately installed reviewer still receives the facts; no env contents,
+PATH values, hostnames, paths, or probe output are included, and every other
+run forwards stdin byte-for-byte. Their tests are
 `examples/qwen-coder/test.sh` and `test-remote.sh` (fake CLI, fake ssh; no model,
 no network). A working config is
 [`fabricate.example.toml`](../examples/qwen-coder/fabricate.example.toml).
