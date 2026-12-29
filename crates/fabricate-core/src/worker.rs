@@ -460,33 +460,93 @@ pub fn run_stage(
             ))
         }
         Stage::PlanWriter => {
-            let spec = arg("spec")?;
-            let ticket = arg("ticket")?;
-            let outcome =
-                crate::planwriter::write_plan(cfg, &spec, &ticket).map_err(|e| e.to_string())?;
-            match outcome {
-                crate::planwriter::PlanWriterOutcome::Saved {
-                    plan,
-                    name,
-                    attempts,
-                } => Ok((
-                    "plan.saved",
-                    json!({
-                        "plan": plan,
-                        "name": name,
-                        "ticket": ticket,
-                        "attempts": attempts,
-                    }),
-                )),
-                crate::planwriter::PlanWriterOutcome::Escalated { attempts, findings } => Ok((
-                    "plan.write.escalated",
-                    json!({
-                        "ticket": ticket,
-                        "spec": spec,
-                        "attempts": attempts,
-                        "findings": findings,
-                    }),
-                )),
+            // A `plan.revise` (a failed grill round) is revised in place by
+            // the plan writer, with the reviewer's objections, and re-saved
+            // as `plan.saved` (GH-15). A `spec.linted` writes a fresh plan.
+            if job.kind == "plan.revise" {
+                let plan = arg("plan")?;
+                let objections = job
+                    .payload
+                    .get("objections")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|o| o.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let ticket = job
+                    .payload
+                    .get("ticket")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let spec = job
+                    .payload
+                    .get("spec")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let outcome = crate::planwriter::revise_plan(cfg, &plan, &objections)
+                    .map_err(|e| e.to_string())?;
+                match outcome {
+                    crate::planwriter::PlanWriterOutcome::Saved {
+                        plan,
+                        name,
+                        attempts,
+                    } => {
+                        let mut payload = json!({
+                            "plan": plan,
+                            "name": name,
+                            "attempts": attempts,
+                        });
+                        if let Some(t) = ticket {
+                            payload["ticket"] = json!(t);
+                        }
+                        Ok(("plan.saved", payload))
+                    }
+                    crate::planwriter::PlanWriterOutcome::Escalated { attempts, findings } => {
+                        let mut payload = json!({
+                            "plan": plan,
+                            "attempts": attempts,
+                            "findings": findings,
+                        });
+                        if let Some(t) = ticket {
+                            payload["ticket"] = json!(t);
+                        }
+                        if let Some(s) = spec {
+                            payload["spec"] = json!(s);
+                        }
+                        Ok(("plan.write.escalated", payload))
+                    }
+                }
+            } else {
+                let spec = arg("spec")?;
+                let ticket = arg("ticket")?;
+                let outcome = crate::planwriter::write_plan(cfg, &spec, &ticket)
+                    .map_err(|e| e.to_string())?;
+                match outcome {
+                    crate::planwriter::PlanWriterOutcome::Saved {
+                        plan,
+                        name,
+                        attempts,
+                    } => Ok((
+                        "plan.saved",
+                        json!({
+                            "plan": plan,
+                            "name": name,
+                            "ticket": ticket,
+                            "attempts": attempts,
+                        }),
+                    )),
+                    crate::planwriter::PlanWriterOutcome::Escalated { attempts, findings } => Ok((
+                        "plan.write.escalated",
+                        json!({
+                            "ticket": ticket,
+                            "spec": spec,
+                            "attempts": attempts,
+                            "findings": findings,
+                        }),
+                    )),
+                }
             }
         }
         Stage::Grill => {
