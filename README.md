@@ -201,14 +201,16 @@ Building, running and the current limitations are in
 
 ## Roadmap
 
-Fabricate v0.1.0 is released. Linux x86_64 is the verified platform.
+[Fabricate v0.3.1](https://github.com/tomtom87/fabricate/releases/tag/v0.3.1)
+is the latest release. See [CHANGELOG.md](CHANGELOG.md) for release history.
+Linux x86_64 is the verified platform.
 
-| Shipped in v0.1 | Planned for v0.2 |
+| Shipped in v0.1 | Since v0.1, and still open |
 |---|---|
-| Daemon core and event lanes | CI / merge-train / deploy module |
-| Specs, plans and grill | macOS and Windows desktop packaging |
-| Coder hooks | Telemetry (not started) |
-| Gates | |
+| Daemon core and event lanes | Shipped: CI watcher and merge train |
+| Specs, plans and grill | Shipped: /land QA, repo onboarding, and the live push stream and control plane (v0.3) |
+| Coder hooks | Started: factory telemetry (health and metrics endpoints); opt-in local telemetry metrics remain open |
+| Gates | Open: macOS and Windows desktop packaging |
 | Merge and pull requests | |
 | Plant Manager review | |
 | Outside watchdog | |
