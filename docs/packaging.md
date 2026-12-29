@@ -1,10 +1,11 @@
 # Packaging and distribution
 
-Status (21 December 2026): `tomtom87/fabricate` is public, and v0.1.0 is
-released with the Linux x86_64 tarball and checksum on the
-[v0.1.0 release](https://github.com/tomtom87/fabricate/releases/tag/v0.1.0).
-Desktop bundles, macOS and the Homebrew tap are not published yet. See
-[PLAN.md](PLAN.md) section 8.
+Status (29 December 2026): `tomtom87/fabricate` is public, and v0.3.1 is
+released with Linux and Windows CLI archives, checksums, and Linux desktop
+bundles on the
+[v0.3.1 release](https://github.com/tomtom87/fabricate/releases/tag/v0.3.1).
+macOS builds, macOS and Windows desktop bundles, and the Homebrew tap are
+not published yet. See [PLAN.md](PLAN.md) section 8.
 
 ## Release archive layout
 
@@ -34,11 +35,11 @@ target triple, for example `x86_64-unknown-linux-gnu`.
 
 ## Headless Linux: install script
 
-`packaging/install.sh` is portable POSIX `sh`. A release exists (v0.1.0), so
-the one-line form is:
+`packaging/install.sh` is portable POSIX `sh`. The v0.3.1 release does not
+attach `install.sh`, so run the script from a clone:
 
 ```sh
-curl -fsSL <release-url>/install.sh | sh
+sh packaging/install.sh --version 0.3.1
 ```
 
 Options:
@@ -78,8 +79,8 @@ targets `deb`, `rpm` and `appimage`, MIT licence, category
 `DeveloperTool`, descriptions, and `.deb`/`.rpm` dependencies on
 WebKitGTK 4.1 and GTK 3. Bundles are produced with the Tauri CLI
 (`cargo tauri build`) on a machine with the bundler tools; a plain
-`cargo build --release` does not bundle. No bundles have been produced or
-published.
+`cargo build --release` does not bundle. The Linux `.deb`, `.rpm` and
+`.AppImage` bundles are published on the v0.3.1 release.
 
 ## Tests
 

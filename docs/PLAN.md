@@ -647,8 +647,9 @@ Still open:
 
 ### Distribution target (confirmed by Tom, 2026-12-13)
 
-How Fabricate is installed. The repository is public and v0.1.0 is released
-(Linux x86_64 tarball); the other channels remain templates and unpublished.
+How Fabricate is installed. The repository is public and v0.3.1 is released
+(Linux and Windows CLI archives, and Linux desktop bundles); the macOS
+Homebrew tap remains a template and unpublished.
 The packaging config and scripts for these channels were prepared in s49
 (see [packaging.md](packaging.md)): Tauri `.deb`/`.rpm`/`.AppImage` bundle
 config, the headless Linux `install.sh`, the release tarball builder, the
