@@ -2,6 +2,8 @@
 //! contract, routing and lanes. Event-driven; no timers (docs/RULES.md §1).
 
 pub mod atomic;
+#[cfg(feature = "auth-builtin")]
+pub mod auth;
 pub mod bench;
 pub mod calibration;
 pub mod code_graph;
